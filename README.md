@@ -35,6 +35,13 @@ or clone this project and write code in **main.lisp**
 cargo run
 ```
 
+build wasm bundle
+
+```bash
+wasm-pack build --target nodejs --out-dir pkg/node
+wasm-pack build --target web --out-dir pkg/web
+```
+
 ---
 
 ### Hindley–Milner Type Inference
