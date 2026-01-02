@@ -411,10 +411,10 @@
     out))) 
 
 (let std/vector/count-of (lambda xs fn? (length (std/vector/filter xs fn?))))
-(let std/vector/int/count (lambda input item (std/vector/count-of input (lambda x (= x item)))))
-(let std/vector/float/count (lambda input item (std/vector/count-of input (lambda x (=. x item)))))
-(let std/vector/char/count (lambda input item (std/vector/count-of input (lambda x (=# x item)))))
-(let std/vector/bool/count (lambda input item (std/vector/count-of input (lambda x (=? x item)))))
+(let std/vector/int/count (lambda xs item (std/vector/count-of xs (lambda x (= x item)))))
+(let std/vector/float/count (lambda xs item (std/vector/count-of xs (lambda x (=. x item)))))
+(let std/vector/char/count (lambda xs item (std/vector/count-of xs (lambda x (=# x item)))))
+(let std/vector/bool/count (lambda xs item (std/vector/count-of xs (lambda x (=? x item)))))
 
 (let std/vector/2d/count-of std/vector/count-of)
 (let std/vector/2d/int/count std/vector/int/count)
@@ -666,10 +666,10 @@
 (let std/int/delta (lambda a b (std/int/abs (- a b))))
 (let std/float/delta (lambda a b (std/float/abs (-. a b))))
 
-(let std/vector/map/adjacent (lambda xs cb (if (std/vector/empty? xs) [] (do 
+(let std/vector/map/adjacent (lambda xs fn (if (std/vector/empty? xs) [] (do 
   (do 
     (let out [])
-    (loop 1 (length xs) (lambda i (std/vector/push! out (cb (get xs (- i 1)) (get xs i)))))
+    (loop 1 (length xs) (lambda i (std/vector/push! out (fn (get xs (- i 1)) (get xs i)))))
     out)))))
 ; 2d Vectors
 (let std/vector/2d/int/set! (lambda vec [ x y . ] (do (set! vec 0 x) (set! vec 1 y) nil)))
@@ -782,8 +782,15 @@ nil)))
 
 (let std/vector/tuple/zip (lambda xs (std/vector/tuple/zipper (fst xs) (snd xs))))
 (let std/vector/tuple/unzip (lambda xs { (std/vector/map xs (lambda x (fst x))) (std/vector/map xs (lambda x (snd x))) }))
-
-
+; for rest macro
+(let std/vector/rest (lambda xs start (if (std/vector/empty? xs) xs (do
+     (let end (length xs))
+     (let bounds (- end start))
+     (let out [])
+     (let process (lambda i (std/vector/set! out (length out) (get xs (+ start i)))))
+     (loop 0 bounds process)
+     out))))
+     
 (let std/vector/slice (lambda xs start end (if (std/vector/empty? xs) xs (do
      (let bounds (- end start))
      (let out [])
@@ -1074,15 +1081,15 @@ nil)))
             (std/vector/tuple/hash/table/set! table key (+ v 1)))
             (std/vector/tuple/hash/table/set! table key 1)))) (std/vector/buckets 64)))))
 
-(let std/vector/tuple/hash/table/entries (lambda table (map (flat table) (lambda x { (fst (get x)) (snd (get x))}))))
-(let std/vector/tuple/hash/table/keys (lambda table (map (flat table) (lambda x (fst (get x))))))
-(let std/vector/tuple/hash/table/values (lambda table (map (flat table) (lambda x (snd (get x))))))
-(let std/vector/tuple/hash/set/keys (lambda table (map (flat table) (lambda x (get x)))))
+(let std/vector/tuple/hash/table/entries (lambda table (std/vector/map (flat table) (lambda x { (fst (get x)) (snd (get x))}))))
+(let std/vector/tuple/hash/table/keys (lambda table (std/vector/map (flat table) (lambda x (fst (get x))))))
+(let std/vector/tuple/hash/table/values (lambda table (std/vector/map (flat table) (lambda x (snd (get x))))))
+(let std/vector/tuple/hash/set/keys (lambda table (std/vector/map (flat table) (lambda x (get x)))))
 
 (let std/vector/tuple/hash/table/drop! (lambda table keys (loop 0 (length keys) (lambda i (std/vector/tuple/hash/table/remove! table (get keys i))))))
 (let std/vector/tuple/hash/table/keep (lambda table keys (do 
   (let t2 (std/vector/buckets 32))
-  (loop 0 (length keys) (lambda i (Table/set! t2 (get keys i) (fst (first (std/vector/tuple/hash/table/get table (get keys i)))))))
+  (loop 0 (length keys) (lambda i (std/vector/tuple/hash/table/set! t2 (get keys i) (fst (first (std/vector/tuple/hash/table/get table (get keys i)))))))
   t2)))
 (let std/vector/tuple/hash/table/omit (lambda table keys (do 
   (let t2 (std/vector/map table (lambda x (std/vector/map x identity))))
@@ -1091,14 +1098,14 @@ nil)))
 
 (let std/vector/tuple/hash/table/merge! (lambda a b (do 
   (let entries (std/vector/tuple/hash/table/entries b))
-  (for entries (lambda { key value } (std/vector/tuple/hash/table/set! a key value))))))
+  (std/vector/for entries (lambda { key value } (std/vector/tuple/hash/table/set! a key value))))))
 
 (let std/vector/tuple/hash/table/merge (lambda a b (do 
   (let A (std/vector/tuple/hash/table/entries a))
   (let B (std/vector/tuple/hash/table/entries b))
   (let out (std/vector/buckets 32))
-  (for A (lambda { key value } (std/vector/tuple/hash/table/set! out key value)))
-  (for B (lambda { key value } (std/vector/tuple/hash/table/set! out key value)))
+  (std/vector/for A (lambda { key value } (std/vector/tuple/hash/table/set! out key value)))
+  (std/vector/for B (lambda { key value } (std/vector/tuple/hash/table/set! out key value)))
   out)))
 
 
@@ -1531,9 +1538,9 @@ q)))
    (std/vector/3d/for/i matrix (lambda cell y x (if (fn? cell) (do (std/vector/push! coords [ y x ]) nil)))) 
     coords)))
 
-(let std/vector/reduce/until (lambda xs cb untill? initial (do
+(let std/vector/reduce/until (lambda xs fn untill? initial (do
                   (let~ tail-call/reduce/until (lambda i out (unless (std/vector/in-bounds? xs i) out (do 
-                        (let next (cb out (get xs i)))
+                        (let next (fn out (get xs i)))
                         (cond 
                             (untill? next) next 
                             (> (length xs) i) (tail-call/reduce/until (+ i 1) next)
@@ -1927,21 +1934,21 @@ q)))
         (std/vector/reverse digits)))))
 
 (let std/convert/integer->digits (lambda num (std/convert/integer->digits-base num 10)))
-(let std/vector/adjacent-difference (lambda xsi cb (do
+(let std/vector/adjacent-difference (lambda xsi fn (do
   (let len (length xsi))
   (let xs (std/vector/copy xsi))
   (if (= len 1) xs
     (do
       (let~ tail-call/vector/adjacent-difference (lambda i result (if (< i len) (do
-        (tail-call/vector/adjacent-difference (+ i 1) (std/vector/update! result i (cb (get xs (- i 1)) (get xs i))))) result)))
+        (tail-call/vector/adjacent-difference (+ i 1) (std/vector/update! result i (fn (get xs (- i 1)) (get xs i))))) result)))
         (tail-call/vector/adjacent-difference 1 xs))))))
 
-(let std/vector/adjacent-difference! (lambda xs cb (do
+(let std/vector/adjacent-difference! (lambda xs fn (do
   (let len (length xs))
   (unless (= len 1)
     (do
       (let~ tail-call/vector/adjacent-difference (lambda i result (if (< i len) (do
-        (tail-call/vector/adjacent-difference (+ i 1) (std/vector/update! result i (cb (get xs (- i 1)) (get xs i))))) result)))
+        (tail-call/vector/adjacent-difference (+ i 1) (std/vector/update! result i (fn (get xs (- i 1)) (get xs i))))) result)))
         (tail-call/vector/adjacent-difference 1 xs)
         nil)))))
 
@@ -2057,38 +2064,6 @@ q)))
                           (tail-call/loop/some-range? start false))))
 
 (let loop/some-n? (lambda n predicate? (loop/some-range? 0 n predicate?)))
-; Start of more fake keywords
-(let /flat-map std/vector/flat-map)
-(let /reduce std/vector/reduce)
-(let /map std/vector/map)
-(let /filter std/vector/filter)
-(let /every? std/vector/every?)
-(let /some? std/vector/some?)
-(let /sort! std/vector/sort!)
-(let /find std/vector/find-index)
-(let /count std/vector/count-of)
-(let /for std/vector/for)
-(let /scan std/vector/adjacent-difference)
-(let /map/tuple std/tuple/map)
-(let /map/fst std/tuple/map/fst)
-(let /map/snd std/tuple/map/snd)
-(let /partition std/vector/partition)
-
-(let \reduce (lambda fn a xs (std/vector/reduce xs fn a)))
-(let \map (lambda fn xs (std/vector/map xs fn)))
-(let \filter (lambda fn? xs (std/vector/filter xs fn?)))
-(let \every? (lambda fn? xs (std/vector/every? xs fn?)))
-(let \some? (lambda fn? xs (std/vector/some? xs fn?)))
-(let \sort! (lambda fn xs (std/vector/sort! xs fn)))
-(let \find (lambda fn? xs (std/vector/find-index xs fn?)))
-(let \count (lambda fn? xs (std/vector/count-of xs fn?)))
-(let \flat-map (lambda fn xs (std/vector/flat-map xs fn)))
-(let \for (lambda fn xs (std/vector/for xs fn)))
-(let \scan (lambda fn xs (std/vector/adjacent-difference xs fn)))
-(let \map/tuple (lambda fn xs (std/tuple/map xs fn)))
-(let \map/fst (lambda fn xs (std/tuple/map/fst xs fn)))
-(let \map/snd (lambda fn xs (std/tuple/map/snd xs fn)))
-(let \partition (lambda n xs (std/vector/partition xs n)))
 
 (let Tuple/swap std/tuple/swap)
 (let Tuple/map/fst std/tuple/map/fst)
@@ -2097,29 +2072,17 @@ q)))
 (let Tuple/map/fst std/tuple/map/fst)
 (let Tuple/map/snd std/tuple/map/snd)
 
-(let \Tuple/map/fst (lambda fn xs (std/tuple/map/fst xs fn)))
-(let \Tuple/map/snd (lambda fn xs (std/tuple/map/snd xs fn)))
-(let /Tuple/map/fst (lambda fn xs (std/tuple/map/fst xs fn)))
-(let /Tuple/map/snd (lambda fn xs (std/tuple/map/snd xs fn)))
 
-(let /Tuple/map std/tuple/map)
-(let \Tuple/map (lambda fn xs (std/tuple/map xs fn)))
+; Start of more fake keywords
 
 (let Vector->Tuple std/convert/vector->tuple)
-(let \Vector->Tuple (lambda fn2 fn1 xs (std/convert/vector->tuple xs fn1 fn2)))
 (let Tuple/int/add std/tuple/int/add)
 (let Tuple/int/sub std/tuple/int/sub)
 (let Tuple/int/mul std/tuple/int/mul)
 (let Tuple/int/div std/tuple/int/div)
 
 (let Int->Alphabet std/convert/int->char/alphabet)
-(let /Int->Alphabet std/convert/int->char/alphabet)
-(let \Int->Alphabet (lambda offset x (std/convert/int->char/alphabet x offset)))
 
-(let /String->Vector std/convert/string->vector)
-(let /Vector->String std/convert/vector->string)
-(let \String->Vector (lambda ch x (std/convert/string->vector x ch)))
-(let \Vector->String (lambda ch x (std/convert/vector->string x ch)))
 
 (let floor std/float/floor)
 (let ceil std/float/ceil)
@@ -2133,8 +2096,8 @@ q)))
 (let for std/vector/for)
 (let for/i std/vector/for/i)
 
-(let each (lambda xs cb (do (std/vector/for xs cb) xs)))
-(let each/i (lambda xs cb (do (std/vector/for/i xs cb) xs)))
+(let each (lambda xs fn (do (std/vector/for xs fn) xs)))
+(let each/i (lambda xs fn (do (std/vector/for/i xs fn) xs)))
 
 (let filter std/vector/filter)
 (let reduce std/vector/reduce)
@@ -2193,18 +2156,6 @@ q)))
 (let some/i? std/vector/some/i?)
 (let every/i? std/vector/every/i?)
 
-(let /map/i std/vector/map/i)
-(let /reduce/i std/vector/reduce/i)
-(let /filter/i std/vector/filter/i)
-(let /some/i? std/vector/some/i?)
-(let /every/i? std/vector/every/i?)
-
-(let \map/i (lambda fn xs (std/vector/map/i xs fn)))
-(let \reduce/i (lambda fn a xs (std/vector/reduce/i xs fn a)))
-(let \filter/i (lambda fn xs (std/vector/filter/i xs fn)))
-(let \some/i? (lambda fn xs (std/vector/some/i? xs fn)))
-(let \every/i? (lambda fn xs (std/vector/every/i? xs fn)))
-
 (let ones std/vector/int/ones)
 (let zeroes std/vector/int/zeroes)
 (let ones/int std/vector/int/ones)
@@ -2256,6 +2207,11 @@ q)))
 (let minimum/float std/vector/float/minimum)
 
 (let push! (lambda xs x (set! xs (length xs) x)))
+
+(let gt? (lambda a b (and (=? a true) (=? b false))))
+(let lt? (lambda a b (and (=? a false) (=? b true))))
+(let and? (lambda a b (and (=? a true) (=? b true))))
+(let or? (lambda a b (or (=? a true) (=? b true))))
 
 (let abs std/int/abs)
 (let abs/int std/int/abs)
@@ -2312,8 +2268,6 @@ q)))
 (let delta/float std/float/delta)
 
 (let map/adjacent std/vector/map/adjacent)
-(let /map/adjacent std/vector/map/adjacent)
-(let \map/adjacent (lambda cb xs (std/vector/map/adjacent xs cb)))
 
 (let buckets std/vector/buckets)
 
@@ -2400,20 +2354,15 @@ q)))
 (let take/last std/vector/take/last)
 (let drop/last std/vector/drop/last)
 
+
 (let true/option std/true/option)
 (let false/option std/false/option)
 (let resolve/option std/vector/option/resolve)
 
 (let call std/fn/exec)
-(let \call (lambda fn xs (std/fn/exec xs fn)))
-
-(let \drop/last (lambda n xs (std/vector/drop/last xs n)))
-(let \drop/first (lambda n xs (std/vector/drop xs n)))
 
 (let copy std/vector/copy)
 (let sort (lambda xs fn (std/vector/sort! (std/vector/copy xs) fn)))
-(let /sort (lambda xs fn (std/vector/sort! (std/vector/copy xs) fn)))
-(let \sort (lambda fn xs (std/vector/sort! (std/vector/copy xs) fn)))
 
 (let Que/new std/vector/deque/new)
 (let Que/empty? std/vector/deque/empty?)
@@ -2430,7 +2379,7 @@ q)))
 (let Que/tail! (lambda queue (do (std/vector/deque/tail! queue) nil)))
 (let Que/append! (lambda xs v (do (std/vector/deque/append! xs v) nil)))
 
-(let Vector->Que (lambda xs (std/convert/vector->deque xs)))
+(let Vector->Que std/convert/vector->deque)
 (let Que->Vector std/convert/deque->vector)
 (let Que/get std/vector/deque/get)
 (let Que/length std/vector/deque/length)
@@ -2504,46 +2453,3 @@ q)))
 (let Vector/3d/norm! std/vector/3d/int/normalize!)
 (let Vector/3d/limit! std/vector/3d/int/limit!)
 (let Vector/3d/mag! std/vector/3d/int/mag!)
-
-; End of more fake words
-
-; Unsafe code 
-; (let !std/list/pair (lambda a b (vector a b)))
-; (let !std/list/car (lambda pair (get pair 0)))
-; (let !std/list/cdr (lambda pair (get pair 1)))
-; (let !std/list/head (lambda pair (get pair 0)))
-; (let !std/list/tail (lambda pair (get pair 1)))
-; (let !std/list/nil? (lambda pair (= (length pair) 0)))
-; (let !std/list/map (lambda xs f (if (!std/list/nil? xs) [] (!std/list/pair (f (!std/list/head xs)) (!std/list/map (!std/list/tail xs) f)))))
-; (let !std/list/filter (lambda xs f? (if (!std/list/nil? xs) [] (if (f? (!std/list/head xs)) (!std/list/pair (!std/list/head xs) (!std/list/filter (!std/list/tail xs) f?)) (!std/list/filter (!std/list/tail xs) f?)))))
-; (let !std/list/fold (lambda xs f out (if (!std/list/nil? xs) out (!std/list/fold (!std/list/tail xs) f (f out (!std/list/head xs))))))
-; (let !std/list/transform (lambda xs f out (if (!std/list/nil? xs) out (!std/list/transform (!std/list/tail xs) f (f out (!std/list/head xs))))))
-; (let !std/list/zip (lambda a b (if (!std/list/nil? a) [] (!std/list/pair (!std/list/pair (!std/list/head a) (!std/list/pair (!std/list/head b) [])) (!std/list/zip (!std/list/tail a) (!std/list/tail b))))))
-; (let !std/list/unzip (lambda xs (list (!std/list/map xs (lambda x (!std/list/head x))) (!std/list/map xs (lambda x (!std/list/head (!std/list/tail x)))))))
-; (let !std/list/length (lambda list (!std/list/fold list (lambda a . (+ a 1)) 0)))
-; (let !std/list/reverse (lambda list (!std/list/transform list (lambda a b (!std/list/pair b a)) [])))
-; (let !std/list/some? (lambda xs f? (cond 
-;                                 (!std/list/nil? xs) false
-;                                 (f? (!std/list/head xs)) true
-;                                 (!std/list/some? (!std/list/tail xs) f?))))
-; (let !std/list/every? (lambda xs f? (cond 
-;                                   (!std/list/nil? xs) true
-;                                   (not (f? (!std/list/head xs))) false
-;                                   (!std/list/every? (!std/list/tail xs) f?))))
-
-; (let !std/vector/permutations (lambda arr
-;   (if (<= (length arr) 1)
-;       [arr]
-;       (do
-;         (let out [])
-;         (variable i 0)
-;         (loop (< (get i) (length arr)) (lambda (do
-;             (let x (get arr (get i)))
-;             (let rest (std/vector/filter arr (lambda y (!= y x))))
-;             (let perms (!std/vector/permutations rest))
-;             (variable j 0)
-;             (loop (< (get j) (length perms)) (lambda (do
-;                 (set! out (length out) (std/vector/cons! [x] (get perms (get j))))
-;                 (++ j))))
-;             (++ i))))
-;         out))))
