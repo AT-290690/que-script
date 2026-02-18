@@ -1,2 +1,4 @@
 #!/bin/bash
-./target/release/fez-rs --py && python3 ./example/dist/main.py
+SRC="${1:-./example/main.lisp}"
+DST="${2:-./example/dist/main.py}"
+./target/release/fez-rs --py --s "$SRC" --d "$DST"
