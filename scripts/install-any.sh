@@ -46,4 +46,5 @@ for app in "${TARGETS[@]}"; do
   fi
 done
 
-echo "Done."
+echo "Done (binaries only; std library not installed)."
+echo "Install std separately with: scripts/install-std-only.sh"
