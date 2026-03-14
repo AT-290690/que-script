@@ -1,23 +1,24 @@
 #!/bin/bash
 set -euo pipefail
 
-RAW_BASE="https://raw.githubusercontent.com/AT-290690/que-script/refs/heads/main/scripts"
-SCRIPT_DIR=""
+APP_NAME="que"
+BIN_URL="https://github.com/AT-290690/que-script/releases/latest/download/$APP_NAME"
+LIB_URL="https://github.com/AT-290690/que-script/releases/latest/download/que-lib.lisp"
+BIN_PATH="/usr/local/bin/$APP_NAME"
+LIB_DIR="/usr/local/share/que"
+LIB_PATH="$LIB_DIR/que-lib.lisp"
 
-if [ -n "${BASH_SOURCE[0]-}" ] && [ -e "${BASH_SOURCE[0]}" ]; then
-  SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-fi
+echo "Installing $APP_NAME..."
 
-run_step() {
-  local step="$1"
-  if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/$step" ]; then
-    bash "$SCRIPT_DIR/$step"
-    return 0
-  fi
-  curl -fsSL "$RAW_BASE/$step" | bash
-}
+curl -fsSL "$BIN_URL" -o "/tmp/$APP_NAME"
+chmod +x "/tmp/$APP_NAME"
+sudo mv "/tmp/$APP_NAME" "$BIN_PATH"
+echo "Installed binary: $BIN_PATH"
 
-run_step "install-minimal.sh"
-run_step "install-lib-only.sh"
+echo "Installing que-lib.lisp..."
+curl -fsSL "$LIB_URL" -o "/tmp/que-lib.lisp"
+sudo mkdir -p "$LIB_DIR"
+sudo mv "/tmp/que-lib.lisp" "$LIB_PATH"
+echo "Installed library: $LIB_PATH"
 
-echo "Done (binary + const/std/fp/ds library installed)."
+echo "Done (que + que-lib.lisp)."
