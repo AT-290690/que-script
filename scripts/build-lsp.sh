@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # WebAssembly LSP module (exports from src/wasm_api.rs).
-cargo build --release --target wasm32-unknown-unknown --lib --no-default-features
+cargo build --release --target wasm32-unknown-unknown --lib --no-default-features --features wasm-lsp
 
 mkdir -p dist
 wasm-bindgen \

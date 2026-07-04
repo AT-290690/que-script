@@ -5,9 +5,10 @@ edition = "2021"
 
 [features]
 default = ["io"]
-compiler = ["dep:wat"]
+compiler = ["dep:wat", "wasm-lsp"]
 runtime = ["compiler", "dep:wasmtime"]
 io = ["runtime", "dep:wasmtime-wasi"]
+wasm-lsp = []
 debug-rc = []
 repo-tools = []
 

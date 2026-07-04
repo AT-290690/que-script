@@ -12,6 +12,7 @@ pub mod runtime;
 #[cfg(test)]
 mod tests;
 pub mod types;
+#[cfg(feature = "wasm-lsp")]
 pub mod wasm_api;
 #[cfg(feature = "compiler")]
 pub mod wat;
