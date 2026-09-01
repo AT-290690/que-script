@@ -49,7 +49,7 @@ fi
 
 if [ "$BUILD" -eq 1 ]; then
   echo "Building local ${APP_NAME} release binary..."
-  cargo build --release --no-default-features --features io --bin queio
+  cargo build --release --no-default-features --features shell-runtime --bin queio
 fi
 
 if [ ! -x "$BIN_SOURCE" ]; then
