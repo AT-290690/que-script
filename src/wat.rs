@@ -182,9 +182,30 @@ pub struct SplitWatModules {
     pub user_wat: String,
 }
 
+/// A concrete top-level Calque function exposed from a compiled module.
+///
+/// The Wasm ABI represents every parameter and result as `i32`: scalar values
+/// are immediate and managed values are pointers into Calque linear memory.
+/// The richer Rust-facing conversion layer is intentionally built above this
+/// compiler-level description.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModuleExport {
+    pub name: String,
+    pub params: Vec<Type>,
+    pub result: Type,
+}
+
+/// WAT plus the inferred interface for a Calque module with selected exports.
+#[derive(Clone, Debug)]
+pub struct CompiledWatModule {
+    pub wat: String,
+    pub exports: Vec<ModuleExport>,
+}
+
 struct WatBuildOutput {
     monolithic_wat: String,
     split: SplitWatModules,
+    exports: Vec<ModuleExport>,
 }
 
 #[derive(Clone)]
@@ -1113,6 +1134,18 @@ fn function_parts(typ: &Type) -> (Vec<Type>, Type) {
                 return (params, other);
             }
         }
+    }
+}
+
+/// Module exports are a concrete Wasm boundary. Polymorphic values and
+/// first-class functions need specialization or a callback ABI, neither of
+/// which belongs in the first embedding surface.
+fn is_concrete_module_boundary_type(typ: &Type) -> bool {
+    match typ {
+        Type::Int | Type::Dec | Type::Bool | Type::Char | Type::Enum(_) | Type::Unit => true,
+        Type::List(inner) => is_concrete_module_boundary_type(inner),
+        Type::Tuple(items) => items.iter().all(is_concrete_module_boundary_type),
+        Type::Var(_) | Type::Function(_, _) => false,
     }
 }
 
@@ -15924,6 +15957,7 @@ fn compile_dynamic_partial_helper_func(h: &DynamicPartialHelper) -> String {
 fn compile_program_to_wat_build_typed_with_opts(
     typed_ast: &TypedExpression,
     enable_optimizer: bool,
+    requested_exports: &[String],
 ) -> Result<WatBuildOutput, String> {
     // Validate devirtualization mode early so invalid env values fail deterministically.
     let _ = devirtualize_mode_from_env()?;
@@ -16180,6 +16214,58 @@ fn compile_program_to_wat_build_typed_with_opts(
         }
         wasm_val_type(&ret)?;
         fn_sigs.insert(extern_decl.local_name.clone(), (ps, ret));
+    }
+
+    let mut seen_requested_exports = HashSet::new();
+    let mut module_exports = Vec::with_capacity(requested_exports.len());
+    for name in requested_exports {
+        if !seen_requested_exports.insert(name.as_str()) {
+            return Err(format!("duplicate module export '{name}'"));
+        }
+        if name == "main" {
+            return Err(
+                "module export 'main' is reserved for the standalone program entry point"
+                    .to_string(),
+            );
+        }
+        let def = top_defs
+            .get(name)
+            .ok_or_else(|| format!("module export '{name}' is not a top-level binding"))?;
+        let is_direct_lambda = matches!(
+            &def.expr,
+            Expression::Apply(items)
+                if matches!(items.first(), Some(Expression::Word(word)) if word == "lambda")
+        );
+        if !is_direct_lambda {
+            return Err(format!(
+                "module export '{name}' must be a direct top-level lambda; aliases, values, and partial applications are not callable module exports yet"
+            ));
+        }
+        let declared_type = def
+            .node
+            .typ
+            .as_ref()
+            .ok_or_else(|| format!("Missing inferred type for module export '{name}'"))?;
+        let (declared_params, declared_result) = function_parts(declared_type);
+        if declared_params.is_empty()
+            || !declared_params
+                .iter()
+                .all(is_concrete_module_boundary_type)
+            || !is_concrete_module_boundary_type(&declared_result)
+        {
+            return Err(format!(
+                "module export '{name}' has non-concrete type '{declared_type}'; select a monomorphic function for the Rust/Wasm boundary"
+            ));
+        }
+        let (params, result) = fn_sigs
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("Missing Wasm signature for module export '{name}'"))?;
+        module_exports.push(ModuleExport {
+            name: name.clone(),
+            params,
+            result,
+        });
     }
     let mut lambda_nodes = Vec::new();
     collect_lambda_nodes(typed_ast, &mut lambda_nodes);
@@ -16943,6 +17029,16 @@ fn compile_program_to_wat_build_typed_with_opts(
     for func in &emitted_funcs {
         emitted_funcs_body.push_str(func);
     }
+    let module_export_decls = module_exports
+        .iter()
+        .map(|export| {
+            format!(
+                "  (export \"{}\" (func ${}))\n",
+                export.name,
+                ident(&export.name)
+            )
+        })
+        .collect::<String>();
 
     let mut monolithic_wat = String::new();
     monolithic_wat.push_str(&format!(";; Type: {}\n", abi_type_descriptor(main_ret_ty)));
@@ -16952,6 +17048,7 @@ fn compile_program_to_wat_build_typed_with_opts(
     monolithic_wat.push_str(&runtime_body);
     monolithic_wat.push_str(&emitted_funcs_body);
     monolithic_wat.push_str(&main_func);
+    monolithic_wat.push_str(&module_export_decls);
     monolithic_wat.push_str(")\n");
 
     let mut runtime_wat = String::new();
@@ -16975,6 +17072,7 @@ fn compile_program_to_wat_build_typed_with_opts(
     user_wat.push_str(&emit_runtime_imports(generic_runtime_body, &user_body));
     user_wat.push_str(&cached_globals);
     user_wat.push_str(&user_body);
+    user_wat.push_str(&module_export_decls);
     user_wat.push_str(")\n");
 
     Ok(WatBuildOutput {
@@ -16983,6 +17081,7 @@ fn compile_program_to_wat_build_typed_with_opts(
             runtime_wat,
             user_wat,
         },
+        exports: module_exports,
     })
 }
 
@@ -16990,7 +17089,7 @@ pub fn compile_program_to_wat_typed_with_opts(
     typed_ast: &TypedExpression,
     enable_optimizer: bool,
 ) -> Result<String, String> {
-    compile_program_to_wat_build_typed_with_opts(typed_ast, enable_optimizer)
+    compile_program_to_wat_build_typed_with_opts(typed_ast, enable_optimizer, &[])
         .map(|output| output.monolithic_wat)
 }
 
@@ -16998,8 +17097,26 @@ pub fn compile_program_to_split_wat_typed_with_opts(
     typed_ast: &TypedExpression,
     enable_optimizer: bool,
 ) -> Result<SplitWatModules, String> {
-    compile_program_to_wat_build_typed_with_opts(typed_ast, enable_optimizer)
+    compile_program_to_wat_build_typed_with_opts(typed_ast, enable_optimizer, &[])
         .map(|output| output.split)
+}
+
+/// Compile selected direct top-level lambdas as callable Wasm exports.
+///
+/// Names are chosen by the embedding host, not by source syntax. Their
+/// inferred types are returned alongside the module so a host can construct
+/// typed bindings without re-parsing Calque source.
+pub fn compile_program_to_wat_typed_module_with_opts(
+    typed_ast: &TypedExpression,
+    exports: &[String],
+    enable_optimizer: bool,
+) -> Result<CompiledWatModule, String> {
+    compile_program_to_wat_build_typed_with_opts(typed_ast, enable_optimizer, exports).map(
+        |output| CompiledWatModule {
+            wat: output.monolithic_wat,
+            exports: output.exports,
+        },
+    )
 }
 
 pub fn compile_program_to_wat_typed(typed_ast: &TypedExpression) -> Result<String, String> {
