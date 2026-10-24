@@ -201,7 +201,54 @@ user host modules from command-line configuration. A program containing a
 custom `extern` therefore needs an embedding/application that instantiates the
 generated Wasm module and supplies the declared import.
 
-For example, a Rust Wasmtime host conceptually registers:
+## Rust embedding with Wasmtime
+
+The `que` crate has an optional `embed-wasmtime` feature for a Rust application
+that owns Calque execution:
+
+```toml
+[dependencies]
+que = { path = "../que-script", features = ["embed-wasmtime"] }
+```
+
+Rust selects which ordinary top-level functions to expose. Calque infers their
+types; `sig` is optional and remains useful only when the Calque author wants
+to lock a source-level contract. There is no `export` keyword.
+
+```rust
+use que::embed_wasmtime::Engine;
+
+let mut engine = Engine::new()?;
+engine.register_i32("app", "discount", 1, |args| args[0] / 10);
+
+let source = r#"
+  (extern app discount app/discount! (Int -> Int))
+
+  (let final-price
+    (lambda price
+      (- price (app/discount! price))))
+"#;
+
+let module = engine.compile_module(source, &["final-price"], true)?;
+let mut instance = engine.instantiate(&module)?;
+
+assert_eq!(instance.call_i32("final-price", &[120])?, 108);
+```
+
+`register_i32` and `call_i32` are the initial scalar ABI. They support
+`Int`, `Bool`, `Char`, `Dec`, and zero-payload enum values, all represented as
+Wasm `i32`. Strings, vectors, and tuples already have a defined internal
+linear-memory representation, but ergonomic Rust conversion helpers for those
+managed values are the next embedding layer rather than an implicit unsafe
+conversion.
+
+The compiler returns a module interface containing each selected function's
+inferred Calque parameter and result types. It rejects a polymorphic function
+at this boundary because `T -> T` has no single concrete Rust/Wasm ABI until a
+host chooses a specialization.
+
+For example, a Rust Wasmtime host can also register imports directly at the
+raw Wasm level:
 
 ```rust
 linker.func_wrap("env", "add_one", |x: i32| -> i32 { x + 1 })?;

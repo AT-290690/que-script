@@ -115,8 +115,11 @@ fn load_from_external_paths() -> Result<Option<Expression>, String> {
     Ok(None)
 }
 
-#[cfg(target_arch = "wasm32")]
-fn load_embedded_wasm_library() -> Result<Expression, String> {
+/// Load the library sources compiled into this Calque crate.
+///
+/// Embedders use this instead of a machine-wide `que-lib.lisp` so a Rust host
+/// always compiles against the exact library version it was built with.
+pub fn load_embedded_ast() -> Result<Expression, String> {
     let combined = format!(
         "{}\n{}\n{}\n{}",
         include_str!("../lisp/const.lisp"),
@@ -124,19 +127,17 @@ fn load_embedded_wasm_library() -> Result<Expression, String> {
         include_str!("../lisp/fp.lisp"),
         include_str!("../lisp/ds.lisp")
     );
-    parse_ast_source(&combined, "embedded wasm library")
+    parse_ast_source(&combined, "embedded Calque library")
+}
+
+#[cfg(target_arch = "wasm32")]
+fn load_embedded_wasm_library() -> Result<Expression, String> {
+    load_embedded_ast()
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 fn load_embedded_test_library() -> Result<Expression, String> {
-    let combined = format!(
-        "{}\n{}\n{}\n{}",
-        include_str!("../lisp/const.lisp"),
-        include_str!("../lisp/macros.lisp"),
-        include_str!("../lisp/fp.lisp"),
-        include_str!("../lisp/ds.lisp")
-    );
-    parse_ast_source(&combined, "embedded test library")
+    load_embedded_ast()
 }
 
 pub fn load_ast() -> Expression {
