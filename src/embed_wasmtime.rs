@@ -5,10 +5,33 @@
 //! asynchronous host functions for a later layer.
 
 use crate::embed::{self, CompiledModule};
+use crate::types::Type;
+use std::collections::HashMap;
 use std::sync::Arc;
 use wasmtime::{FuncType, Instance as WasmtimeInstance, Linker, Module, Store, Val, ValType};
 
 type I32HostCallback = Arc<dyn Fn(&[i32]) -> i32 + Send + Sync + 'static>;
+
+/// A value that can cross the safe Rust/Calque embedding boundary.
+///
+/// `Dec` deliberately exposes Calque's current fixed-point storage value; the
+/// scale is a language/runtime detail, so applications that need decimal
+/// domain values should keep their own conversion policy at the edge.
+/// `EnumTag` is the runtime integer tag of a zero-payload enum variant.
+/// Variant-name metadata is not yet part of [`CompiledModule`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Unit,
+    Int(i32),
+    Dec(i32),
+    Bool(bool),
+    Char(char),
+    EnumTag(i32),
+    /// Calque `[Char]`. Calque currently treats strings as vectors of chars.
+    String(String),
+    Vector(Vec<Value>),
+    Tuple(Vec<Value>),
+}
 
 #[derive(Clone)]
 struct I32HostFunction {
@@ -110,20 +133,82 @@ impl Engine {
         let instance = linker
             .instantiate(&mut store, &module)
             .map_err(|error| format!("failed to instantiate Calque module: {error}"))?;
-        Ok(Instance { store, instance })
+        Ok(Instance {
+            store,
+            instance,
+            exports: compiled
+                .exports
+                .iter()
+                .cloned()
+                .map(|export| (export.name.clone(), export))
+                .collect(),
+        })
     }
 }
 
-/// An instantiated Calque module. Its methods are intentionally restricted to
-/// the raw scalar ABI for this first embedding layer.
+/// An instantiated Calque module.
+///
+/// [`Self::call`] is the normal typed API. [`Self::call_i32`] remains available
+/// for hosts that deliberately use the raw scalar Wasm ABI.
 pub struct Instance {
     store: Store<()>,
     instance: WasmtimeInstance,
+    exports: HashMap<String, crate::wat::ModuleExport>,
 }
 
 impl Instance {
     /// Call a selected Calque export using the raw scalar `i32` ABI.
     pub fn call_i32(&mut self, export: &str, args: &[i32]) -> Result<i32, String> {
+        self.call_raw_i32(export, args)
+    }
+
+    /// Call a selected Calque export with values checked against its inferred
+    /// boundary type. Managed values are built and decoded through Calque's
+    /// exported runtime helpers, and are released on every return path.
+    pub fn call(&mut self, export: &str, args: &[Value]) -> Result<Value, String> {
+        let interface = self
+            .exports
+            .get(export)
+            .cloned()
+            .ok_or_else(|| format!("Calque module has no exported function '{export}'"))?;
+        if interface.params.len() != args.len() {
+            return Err(format!(
+                "Calque export '{export}' expects {} argument(s), got {}",
+                interface.params.len(),
+                args.len()
+            ));
+        }
+
+        let mut encoded = Vec::with_capacity(args.len());
+        for (value, typ) in args.iter().zip(&interface.params) {
+            match self.encode_value(typ, value) {
+                Ok(raw) => encoded.push((raw, typ)),
+                Err(error) => {
+                    self.release_encoded_values(&encoded);
+                    return Err(error);
+                }
+            }
+        }
+
+        let raw_args = encoded.iter().map(|(raw, _)| *raw).collect::<Vec<_>>();
+        let raw_result = self.call_raw_i32(export, &raw_args);
+        match raw_result {
+            Ok(raw_result) => {
+                let decoded = self.decode_value(&interface.result, raw_result);
+                self.release_encoded_values(&encoded);
+                if is_managed_type(&interface.result) {
+                    let _ = self.release(raw_result);
+                }
+                decoded
+            }
+            Err(error) => {
+                self.release_encoded_values(&encoded);
+                Err(error)
+            }
+        }
+    }
+
+    fn call_raw_i32(&mut self, export: &str, args: &[i32]) -> Result<i32, String> {
         let function = self
             .instance
             .get_func(&mut self.store, export)
@@ -140,6 +225,150 @@ impl Instance {
             )),
         }
     }
+
+    fn encode_value(&mut self, typ: &Type, value: &Value) -> Result<i32, String> {
+        match (typ, value) {
+            (Type::Unit, Value::Unit) => Ok(0),
+            (Type::Int, Value::Int(value)) => Ok(*value),
+            (Type::Dec, Value::Dec(value)) => Ok(*value),
+            (Type::Bool, Value::Bool(value)) => Ok(i32::from(*value)),
+            (Type::Char, Value::Char(value)) => Ok(*value as i32),
+            (Type::Enum(_), Value::EnumTag(value)) => Ok(*value),
+            (Type::List(inner), Value::String(value)) if matches!(**inner, Type::Char) => {
+                let chars = value.chars().map(Value::Char).collect::<Vec<_>>();
+                self.encode_vector(inner, &chars)
+            }
+            (Type::List(inner), Value::Vector(values)) => self.encode_vector(inner, values),
+            (Type::Tuple(types), Value::Tuple(values)) => {
+                if types.len() != values.len() {
+                    return Err(format!(
+                        "Calque tuple expects {} field(s), got {}",
+                        types.len(),
+                        values.len()
+                    ));
+                }
+                self.encode_values_as_vector(types, values, true)
+            }
+            (Type::Var(_) | Type::Function(_, _), _) => Err(format!(
+                "Calque embedding cannot pass non-concrete type '{typ}'"
+            )),
+            _ => Err(format!(
+                "Calque value does not match expected type '{typ}': {value:?}"
+            )),
+        }
+    }
+
+    fn encode_vector(&mut self, element_type: &Type, values: &[Value]) -> Result<i32, String> {
+        let types = std::iter::repeat_n(element_type.clone(), values.len()).collect::<Vec<_>>();
+        self.encode_values_as_vector(&types, values, is_managed_type(element_type))
+    }
+
+    fn encode_values_as_vector(
+        &mut self,
+        types: &[Type],
+        values: &[Value],
+        elements_are_references: bool,
+    ) -> Result<i32, String> {
+        let vector = self.call_raw_i32("make_vec", &[i32::from(elements_are_references)])?;
+        for (typ, value) in types.iter().zip(values) {
+            let encoded = match self.encode_value(typ, value) {
+                Ok(encoded) => encoded,
+                Err(error) => {
+                    let _ = self.release(vector);
+                    return Err(error);
+                }
+            };
+            if let Err(error) = self.call_raw_i32("vec_push", &[vector, encoded]) {
+                if is_managed_type(typ) {
+                    let _ = self.release(encoded);
+                }
+                let _ = self.release(vector);
+                return Err(error);
+            }
+            // vec_push retains reference elements. Drop the temporary host
+            // ownership acquired while recursively constructing this value.
+            if is_managed_type(typ) {
+                let _ = self.release(encoded);
+            }
+        }
+        Ok(vector)
+    }
+
+    fn decode_value(&mut self, typ: &Type, raw: i32) -> Result<Value, String> {
+        match typ {
+            Type::Unit => Ok(Value::Unit),
+            Type::Int => Ok(Value::Int(raw)),
+            Type::Dec => Ok(Value::Dec(raw)),
+            Type::Bool => Ok(Value::Bool(raw != 0)),
+            Type::Char => char::from_u32(raw as u32)
+                .map(Value::Char)
+                .ok_or_else(|| format!("Calque returned invalid Char code point {raw}")),
+            Type::Enum(_) => Ok(Value::EnumTag(raw)),
+            Type::List(inner) if matches!(**inner, Type::Char) => {
+                let values = self.decode_vector(inner, raw)?;
+                let mut out = String::with_capacity(values.len());
+                for value in values {
+                    let Value::Char(character) = value else {
+                        return Err("Calque string contained a non-character value".to_string());
+                    };
+                    out.push(character);
+                }
+                Ok(Value::String(out))
+            }
+            Type::List(inner) => Ok(Value::Vector(self.decode_vector(inner, raw)?)),
+            Type::Tuple(types) => Ok(Value::Tuple(self.decode_tuple(types, raw)?)),
+            Type::Var(_) | Type::Function(_, _) => Err(format!(
+                "Calque embedding cannot decode non-concrete type '{typ}'"
+            )),
+        }
+    }
+
+    fn decode_vector(&mut self, element_type: &Type, pointer: i32) -> Result<Vec<Value>, String> {
+        let len = self.call_raw_i32("vec_len", &[pointer])?;
+        if len < 0 {
+            return Err(format!("Calque vector reported negative length {len}"));
+        }
+        let mut out = Vec::with_capacity(len as usize);
+        for index in 0..len {
+            let raw = self.call_raw_i32("vec_get", &[pointer, index])?;
+            out.push(self.decode_value(element_type, raw)?);
+        }
+        Ok(out)
+    }
+
+    fn decode_tuple(&mut self, types: &[Type], pointer: i32) -> Result<Vec<Value>, String> {
+        let len = self.call_raw_i32("vec_len", &[pointer])?;
+        if len != types.len() as i32 {
+            return Err(format!(
+                "Calque tuple expected {} field(s), runtime returned {len}",
+                types.len()
+            ));
+        }
+        types
+            .iter()
+            .enumerate()
+            .map(|(index, typ)| {
+                self.call_raw_i32("vec_get", &[pointer, index as i32])
+                    .and_then(|raw| self.decode_value(typ, raw))
+            })
+            .collect()
+    }
+
+    fn release_encoded_values(&mut self, values: &[(i32, &Type)]) {
+        for (raw, typ) in values {
+            if is_managed_type(typ) {
+                let _ = self.release(*raw);
+            }
+        }
+    }
+
+    fn release(&mut self, pointer: i32) -> Result<(), String> {
+        self.call_raw_i32("release", &[pointer]).map(|_| ())
+    }
+}
+
+fn is_managed_type(typ: &Type) -> bool {
+    matches!(typ, Type::List(_) | Type::Tuple(_))
 }
 
 #[cfg(test)]
@@ -181,5 +410,67 @@ mod tests {
             .instantiate(&module)
             .expect("Calque module should instantiate");
         assert_eq!(instance.call_i32("final-price", &[120]).unwrap(), 108);
+    }
+
+    #[test]
+    fn typed_calls_round_trip_strings_vectors_and_tuples() {
+        let engine = Engine::new().expect("Wasmtime engine should initialize");
+        let module = engine
+            .compile_module(
+                r#"
+                    (sig greet ([Char] -> [Char]))
+                    (let greet
+                      (lambda name
+                        (join "" ["hello, " name])))
+
+                    (let add-one
+                      (lambda xs
+                        (map (lambda x (+ x 1)) xs)))
+
+                    (let sum-pair
+                      (lambda pair
+                        (+ (fst pair) (snd pair))))
+
+                    (let duplicate
+                      (lambda n {n (+ n 1)}))
+                "#,
+                &["greet", "add-one", "sum-pair", "duplicate"],
+                true,
+            )
+            .expect("module should compile");
+        let mut instance = engine
+            .instantiate(&module)
+            .expect("module should instantiate");
+
+        assert_eq!(
+            instance.call("greet", &[Value::String("Calque".to_string())]),
+            Ok(Value::String("hello, Calque".to_string()))
+        );
+        assert_eq!(
+            instance.call(
+                "add-one",
+                &[Value::Vector(vec![
+                    Value::Int(1),
+                    Value::Int(4),
+                    Value::Int(9)
+                ])]
+            ),
+            Ok(Value::Vector(vec![
+                Value::Int(2),
+                Value::Int(5),
+                Value::Int(10)
+            ]))
+        );
+        assert_eq!(
+            instance.call(
+                "sum-pair",
+                &[Value::Tuple(vec![Value::Int(7), Value::Int(9)])]
+            ),
+            Ok(Value::Int(16))
+        );
+        assert_eq!(
+            instance.call("duplicate", &[Value::Int(7)]),
+            Ok(Value::Tuple(vec![Value::Int(7), Value::Int(8)]))
+        );
     }
 }

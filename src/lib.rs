@@ -2,11 +2,11 @@ pub mod baked;
 #[cfg(feature = "compiler")]
 pub mod compiler_cli;
 #[cfg(feature = "compiler")]
-pub mod explain;
-#[cfg(feature = "compiler")]
 pub mod embed;
 #[cfg(feature = "embed-wasmtime")]
 pub mod embed_wasmtime;
+#[cfg(feature = "compiler")]
+pub mod explain;
 #[path = "../miscs/formatter.rs"]
 pub mod formatter;
 pub mod lsp_native_core;
