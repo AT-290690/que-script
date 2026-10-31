@@ -8,9 +8,12 @@ use crate::embed::{self, CompiledModule};
 use crate::types::Type;
 use std::collections::HashMap;
 use std::sync::Arc;
-use wasmtime::{FuncType, Instance as WasmtimeInstance, Linker, Module, Store, Val, ValType};
+use wasmtime::{
+    Caller, Extern, FuncType, Instance as WasmtimeInstance, Linker, Module, Store, Val, ValType,
+};
 
 type I32HostCallback = Arc<dyn Fn(&[i32]) -> i32 + Send + Sync + 'static>;
+type StringHostCallback = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync + 'static>;
 
 /// A value that can cross the safe Rust/Calque embedding boundary.
 ///
@@ -41,6 +44,13 @@ struct I32HostFunction {
     callback: I32HostCallback,
 }
 
+#[derive(Clone)]
+struct StringHostFunction {
+    module: String,
+    name: String,
+    callback: StringHostCallback,
+}
+
 /// A Rust-owned Calque execution engine backed by Wasmtime.
 ///
 /// The engine owns the allowed host imports. Calque source has no ambient
@@ -49,6 +59,7 @@ struct I32HostFunction {
 pub struct Engine {
     engine: wasmtime::Engine,
     i32_host_functions: Vec<I32HostFunction>,
+    string_host_functions: Vec<StringHostFunction>,
 }
 
 impl Engine {
@@ -57,6 +68,7 @@ impl Engine {
         Ok(Self {
             engine,
             i32_host_functions: Vec::new(),
+            string_host_functions: Vec::new(),
         })
     }
 
@@ -74,6 +86,23 @@ impl Engine {
             module: module.to_string(),
             name: name.to_string(),
             arity,
+            callback: Arc::new(callback),
+        });
+    }
+
+    /// Register a `[Char] -> [Char]` host import.
+    ///
+    /// Calque strings are marshalled through its managed-vector runtime; the
+    /// callback receives normal Rust UTF-8 text and returns newly owned text.
+    /// This is the first rich host-import shape and is suitable for paths,
+    /// JSON, HTTP bodies, database query text, and similar integrations.
+    pub fn register_string<F>(&mut self, module: &str, name: &str, callback: F)
+    where
+        F: Fn(&str) -> Result<String, String> + Send + Sync + 'static,
+    {
+        self.string_host_functions.push(StringHostFunction {
+            module: module.to_string(),
+            name: name.to_string(),
             callback: Arc::new(callback),
         });
     }
@@ -125,6 +154,38 @@ impl Engine {
                 .map_err(|error| {
                     format!(
                         "failed to register Calque host import {}.{}: {error}",
+                        host.module, host.name
+                    )
+                })?;
+        }
+
+        for host in &self.string_host_functions {
+            let callback = Arc::clone(&host.callback);
+            let signature = FuncType::new(&self.engine, [ValType::I32], [ValType::I32]);
+            linker
+                .func_new(
+                    &host.module,
+                    &host.name,
+                    signature,
+                    move |mut caller, params, results| {
+                        let input = match params {
+                            [Val::I32(pointer)] => caller_decode_string(&mut caller, *pointer),
+                            _ => {
+                                Err("Calque string host import received a non-i32 argument".into())
+                            }
+                        }
+                        .map_err(wasmtime::Error::msg)?;
+                        let output = callback(&input).map_err(wasmtime::Error::msg)?;
+                        results[0] = Val::I32(
+                            caller_encode_string(&mut caller, &output)
+                                .map_err(wasmtime::Error::msg)?,
+                        );
+                        Ok(())
+                    },
+                )
+                .map_err(|error| {
+                    format!(
+                        "failed to register Calque string host import {}.{}: {error}",
                         host.module, host.name
                     )
                 })?;
@@ -371,6 +432,50 @@ fn is_managed_type(typ: &Type) -> bool {
     matches!(typ, Type::List(_) | Type::Tuple(_))
 }
 
+fn caller_call_i32(caller: &mut Caller<'_, ()>, export: &str, args: &[i32]) -> Result<i32, String> {
+    let function = match caller.get_export(export) {
+        Some(Extern::Func(function)) => function,
+        _ => return Err(format!("Calque runtime does not export '{export}'")),
+    };
+    let params = args.iter().copied().map(Val::I32).collect::<Vec<_>>();
+    let mut results = [Val::I32(0)];
+    function
+        .call(&mut *caller, &params, &mut results)
+        .map_err(|error| format!("Calque runtime helper '{export}' trapped: {error}"))?;
+    match results[0] {
+        Val::I32(value) => Ok(value),
+        _ => Err(format!(
+            "Calque runtime helper '{export}' did not return i32"
+        )),
+    }
+}
+
+fn caller_decode_string(caller: &mut Caller<'_, ()>, pointer: i32) -> Result<String, String> {
+    let len = caller_call_i32(caller, "vec_len", &[pointer])?;
+    if len < 0 {
+        return Err(format!("Calque string reported negative length {len}"));
+    }
+    let mut output = String::with_capacity(len as usize);
+    for index in 0..len {
+        let code_point = caller_call_i32(caller, "vec_get", &[pointer, index])?;
+        let character = char::from_u32(code_point as u32)
+            .ok_or_else(|| format!("Calque string contains invalid Char {code_point}"))?;
+        output.push(character);
+    }
+    Ok(output)
+}
+
+fn caller_encode_string(caller: &mut Caller<'_, ()>, value: &str) -> Result<i32, String> {
+    let pointer = caller_call_i32(caller, "make_vec", &[0])?;
+    for character in value.chars() {
+        if let Err(error) = caller_call_i32(caller, "vec_push", &[pointer, character as i32]) {
+            let _ = caller_call_i32(caller, "release", &[pointer]);
+            return Err(error);
+        }
+    }
+    Ok(pointer)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,6 +515,29 @@ mod tests {
             .instantiate(&module)
             .expect("Calque module should instantiate");
         assert_eq!(instance.call_i32("final-price", &[120]).unwrap(), 108);
+    }
+
+    #[test]
+    fn calque_extern_can_call_a_registered_rust_string_function() {
+        let mut engine = Engine::new().expect("Wasmtime engine should initialize");
+        engine.register_string("app", "greet", |name| Ok(format!("hello, {name}")));
+        let module = engine
+            .compile_module(
+                r#"
+                    (extern app greet app/greet! ([Char] -> [Char]))
+                    (let welcome (lambda name (app/greet! name)))
+                "#,
+                &["welcome"],
+                true,
+            )
+            .expect("module should compile");
+        let mut instance = engine
+            .instantiate(&module)
+            .expect("module should instantiate");
+        assert_eq!(
+            instance.call("welcome", &[Value::String("Ada".to_string())]),
+            Ok(Value::String("hello, Ada".to_string()))
+        );
     }
 
     #[test]
