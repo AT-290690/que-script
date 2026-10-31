@@ -235,12 +235,55 @@ let mut instance = engine.instantiate(&module)?;
 assert_eq!(instance.call_i32("final-price", &[120])?, 108);
 ```
 
-`register_i32` and `call_i32` are the initial scalar ABI. They support
-`Int`, `Bool`, `Char`, `Dec`, and zero-payload enum values, all represented as
-Wasm `i32`. Strings, vectors, and tuples already have a defined internal
-linear-memory representation, but ergonomic Rust conversion helpers for those
-managed values are the next embedding layer rather than an implicit unsafe
-conversion.
+`register_i32` is the low-level scalar host-import API. It supports `Int`,
+`Bool`, `Char`, `Dec`, and zero-payload enum values, all represented as Wasm
+`i32`.
+
+For calling Calque exports, prefer `Instance::call`. It checks the inferred
+Calque boundary type and safely marshals scalar values, strings, vectors, and
+tuples through Calque's own exported runtime helpers:
+
+```rust
+use que::embed_wasmtime::{Engine, Value};
+
+let engine = Engine::new()?;
+let module = engine.compile_module(
+    r#"
+      (sig greet ([Char] -> [Char]))
+      (let greet (lambda name (join "" ["hello, " name])))
+
+      (let add-one
+        (lambda xs (map (lambda x (+ x 1)) xs)))
+    "#,
+    &["greet", "add-one"],
+    true,
+)?;
+let mut instance = engine.instantiate(&module)?;
+
+assert_eq!(
+    instance.call("greet", &[Value::String("Ada".into())])?,
+    Value::String("hello, Ada".into()),
+);
+assert_eq!(
+    instance.call(
+        "add-one",
+        &[Value::Vector(vec![Value::Int(1), Value::Int(4)])],
+    )?,
+    Value::Vector(vec![Value::Int(2), Value::Int(5)]),
+);
+```
+
+`Value::String` represents Calque `[Char]`; `Value::Vector` represents any
+other Calque vector; `Value::Tuple` represents a fixed-size tuple. Managed
+inputs are borrowed by the Calque call and cleaned up by the host wrapper after
+the result has been decoded. The Rust application never needs to know or touch
+Calque's linear-memory layout.
+
+The current typed value API intentionally does not yet marshal tables,
+closures/functions, or enum names. A zero-payload enum can be passed as its
+runtime `Value::EnumTag(i32)` while enum-schema metadata is added to the module
+interface. Tables require a deliberate schema/ownership design rather than an
+implicit map conversion.
 
 The compiler returns a module interface containing each selected function's
 inferred Calque parameter and result types. It rejects a polymorphic function

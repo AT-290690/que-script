@@ -2970,6 +2970,19 @@ fn emit_vector_runtime(
     call $vec_push_i32
   )
 
+  ;; Embedders construct and inspect managed vectors through these narrow
+  ;; wrappers instead of depending on the private linear-memory layout.
+  (func (export "vec_len") (param $ptr i32) (result i32)
+    local.get $ptr
+    call $vec_len
+  )
+
+  (func (export "vec_get") (param $ptr i32) (param $idx i32) (result i32)
+    local.get $ptr
+    local.get $idx
+    call $vec_get_i32
+  )
+
   (func (export "make_tuple") (param $a i32) (param $b i32) (result i32)
     local.get $a
     local.get $b
@@ -16248,9 +16261,7 @@ fn compile_program_to_wat_build_typed_with_opts(
             .ok_or_else(|| format!("Missing inferred type for module export '{name}'"))?;
         let (declared_params, declared_result) = function_parts(declared_type);
         if declared_params.is_empty()
-            || !declared_params
-                .iter()
-                .all(is_concrete_module_boundary_type)
+            || !declared_params.iter().all(is_concrete_module_boundary_type)
             || !is_concrete_module_boundary_type(&declared_result)
         {
             return Err(format!(
