@@ -279,6 +279,27 @@ inputs are borrowed by the Calque call and cleaned up by the host wrapper after
 the result has been decoded. The Rust application never needs to know or touch
 Calque's linear-memory layout.
 
+For a rich callback in the other direction, register a string host import and
+declare the matching Calque `extern`:
+
+```rust
+engine.register_string("app", "greet", |name| {
+    Ok(format!("hello, {name}"))
+});
+```
+
+```que
+(extern app greet app/greet! ([Char] -> [Char]))
+
+(let welcome
+  (lambda name
+    (app/greet! name)))
+```
+
+The string callback is deliberately synchronous: Rust owns async work, awaits
+it at the application boundary, then calls Calque with completed data. Rich
+vector/tuple callbacks use the same planned ABI shape but are not exposed yet.
+
 The current typed value API intentionally does not yet marshal tables,
 closures/functions, or enum names. A zero-payload enum can be passed as its
 runtime `Value::EnumTag(i32)` while enum-schema metadata is added to the module
