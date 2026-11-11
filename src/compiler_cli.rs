@@ -9,7 +9,7 @@ use std::env;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WasmRuntime {
@@ -257,6 +257,63 @@ fn binding_name(expr: &Expression) -> Option<String> {
     }
 }
 
+fn collect_words(expr: &Expression, out: &mut std::collections::HashSet<String>) {
+    match expr {
+        Expression::Word(word) => {
+            out.insert(word.clone());
+        }
+        Expression::Apply(items) => {
+            for item in items {
+                collect_words(item, out);
+            }
+        }
+        Expression::Int(_) | Expression::Dec(_) => {}
+    }
+}
+
+fn enum_constructor_names(expr: &Expression) -> Vec<String> {
+    let Expression::Apply(items) = expr else {
+        return Vec::new();
+    };
+    let [Expression::Word(keyword), Expression::Word(_name), declarations @ ..] = &items[..] else {
+        return Vec::new();
+    };
+    if keyword != "enum" {
+        return Vec::new();
+    }
+
+    // This mirrors the parser's generic-prefix rule: a leading uppercase word
+    // is a type parameter only when a payload annotation uses it.
+    let mut annotation_words = std::collections::HashSet::new();
+    for declaration in declarations {
+        if let Expression::Apply(parts) = declaration {
+            for type_expr in parts.iter().skip(2).step_by(2) {
+                collect_words(type_expr, &mut annotation_words);
+            }
+        }
+    }
+    let generic_count = declarations
+        .iter()
+        .take_while(|declaration| {
+            matches!(declaration, Expression::Word(word)
+                if word.chars().next().is_some_and(|first| first.is_ascii_uppercase())
+                    && annotation_words.contains(word))
+        })
+        .count();
+
+    declarations[generic_count..]
+        .iter()
+        .filter_map(|declaration| match declaration {
+            Expression::Word(name) => Some(name.clone()),
+            Expression::Apply(parts) => match parts.first() {
+                Some(Expression::Word(name)) => Some(name.clone()),
+                _ => None,
+            },
+            Expression::Int(_) | Expression::Dec(_) => None,
+        })
+        .collect()
+}
+
 fn wildcard_match(pattern: &str, text: &str) -> bool {
     let (pattern, text) = (pattern.as_bytes(), text.as_bytes());
     let mut matches = vec![vec![false; text.len() + 1]; pattern.len() + 1];
@@ -296,6 +353,11 @@ fn library_symbols() -> Result<(BTreeMap<String, LibrarySymbol>, Vec<Expression>
         }
     }
     for definition in &definitions {
+        for name in enum_constructor_names(definition) {
+            if !name.starts_with('_') && !name.starts_with("std/") {
+                symbols.insert(name, LibrarySymbol::Source(definition.clone()));
+            }
+        }
         let Some(name) = binding_name(definition) else {
             continue;
         };
@@ -671,14 +733,27 @@ fn run_wasi(mut args: Vec<String>) -> Result<(), String> {
     let grants_filesystem = permissions
         .split(',')
         .any(|permission| matches!(permission.trim(), "all" | "*" | "read" | "write" | "delete"));
-    let output = runtime_adapter
-        .command(runtime_executable.clone(), &wasm, &args, grants_filesystem)
-        .output()
+    // Do not use `Command::output()` here. It replaces stdout with a pipe and
+    // accumulates it until the child exits, which makes long-running programs
+    // (terminal animations, servers, REPLs) appear completely silent. stdout
+    // stays attached to the terminal; stderr is retained for the structured
+    // Calque error messages produced after a terminating runtime failure.
+    let mut runtime_command =
+        runtime_adapter.command(runtime_executable.clone(), &wasm, &args, grants_filesystem);
+    runtime_command
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::piped());
+    let child = runtime_command
+        .spawn()
         .map_err(|error| {
             format!(
                 "failed to start WebAssembly runtime '{runtime_executable}': {error}. Install it or choose another with --runtime"
             )
         })?;
+    let output = child.wait_with_output().map_err(|error| {
+        format!("failed while waiting for WebAssembly runtime '{runtime_executable}': {error}")
+    })?;
     let _ = fs::remove_file(&wasm);
     write_runtime_output(&output)?;
     if output.status.success() {
@@ -719,18 +794,6 @@ fn emit_debug_analysis_warnings(path: &str, source: &str, typed: &TypedExpressio
             eprintln!("Warning: {path}: {message}");
         }
     }
-}
-
-fn write_runtime_output(output: &Output) -> Result<(), String> {
-    std::io::stdout()
-        .write_all(&output.stdout)
-        .map_err(|error| format!("failed to write program output: {error}"))?;
-    if output.status.success() {
-        std::io::stderr()
-            .write_all(&output.stderr)
-            .map_err(|error| format!("failed to write program diagnostics: {error}"))?;
-    }
-    Ok(())
 }
 
 fn runtime_failure_message(
@@ -782,6 +845,17 @@ fn runtime_failure_reason(stderr: &str, debug: bool) -> String {
     } else {
         "the WebAssembly program trapped; rerun with --debug for Calque safety checks".to_string()
     }
+}
+
+fn write_runtime_output(output: &Output) -> Result<(), String> {
+    // stdout has already streamed directly to the terminal. On success, retain
+    // the established behavior of forwarding incidental runtime diagnostics.
+    if output.status.success() {
+        std::io::stderr()
+            .write_all(&output.stderr)
+            .map_err(|error| format!("failed to write program diagnostics: {error}"))?;
+    }
+    Ok(())
 }
 
 fn run_explain(raw: &[String]) -> Result<(), String> {

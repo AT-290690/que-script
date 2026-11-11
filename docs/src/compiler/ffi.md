@@ -300,11 +300,11 @@ The string callback is deliberately synchronous: Rust owns async work, awaits
 it at the application boundary, then calls Calque with completed data. Rich
 vector/tuple callbacks use the same planned ABI shape but are not exposed yet.
 
-The current typed value API intentionally does not yet marshal tables,
-closures/functions, or enum names. A zero-payload enum can be passed as its
-runtime `Value::EnumTag(i32)` while enum-schema metadata is added to the module
-interface. Tables require a deliberate schema/ownership design rather than an
-implicit map conversion.
+The current typed value API intentionally does not yet marshal records,
+payload enums, tables, closures/functions, or enum names. A zero-payload enum
+can be passed as its runtime `Value::EnumTag(i32)` while enum-schema metadata
+is added to the module interface. Tables require a deliberate schema/ownership
+design rather than an implicit map conversion.
 
 The compiler returns a module interface containing each selected function's
 inferred Calque parameter and result types. It rejects a polymorphic function

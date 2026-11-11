@@ -111,6 +111,52 @@ xs)"#,
     }
 
     #[test]
+    fn test_payload_enum_supports_recursive_construction_and_match_bindings() {
+        let source = r#"(do
+            (enum Tree Empty (Node value Int left Tree right Tree))
+            (let tree (Node 4 (Node 2 Empty Empty) (Node 7 Empty Empty)))
+            (letrec size
+              (lambda (tree)
+                (match tree
+                  Empty 0
+                  (Node value left right) (+ 1 (+ (size left) (size right))))))
+            (size tree))"#;
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(run_program_output_with_std_and_opts(source, true), "3");
+    }
+
+    #[test]
+    fn test_payload_enum_match_requires_correct_binding_arity() {
+        let exprs = crate::parser::parse(
+            "(do (enum Maybe None (Some value Int)) (match (Some 1) None 0 (Some) 1))",
+        )
+        .unwrap();
+        let err = crate::infer::infer_with_builtins_typed(
+            exprs.first().expect("payload enum program should parse"),
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .expect_err("wrong match binding arity must fail");
+        assert!(err.contains("needs 1 bindings, got 0"), "{err}");
+    }
+
+    #[test]
+    fn test_payload_enum_equality_compares_tags_for_both_operands() {
+        let source = r#"(do
+            (enum Choice Zero (A value Int) (B value Int) Other)
+            [
+              (=~ Zero Zero) (=~ Zero (A 1)) (=~ Zero (B 2)) (=~ Zero Other)
+              (=~ (A 1) Zero) (=~ (A 1) (A 1)) (=~ (A 1) (B 2)) (=~ (A 1) Other)
+              (=~ (B 2) Zero) (=~ (B 2) (A 1)) (=~ (B 2) (B 2)) (=~ (B 2) Other)
+              (=~ Other Zero) (=~ Other (A 1)) (=~ Other (B 2)) (=~ Other Other)
+            ])"#;
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(
+            run_program_output_with_std_and_opts(source, true),
+            "[true false false false false true false false false false true false false false false true]"
+        );
+    }
+
+    #[test]
     fn test_enum_match_requires_exhaustive_variants() {
         let exprs = crate::parser::parse("(do (enum Letter A B C) (match A A 1 B 2))").unwrap();
         let err = crate::infer::infer_with_builtins_typed(
@@ -133,6 +179,682 @@ xs)"#,
         )
         .expect_err("enum tag must not be accepted as an Int");
         assert!(err.contains("expected Int but got Letter"), "{err}");
+    }
+
+    #[test]
+    fn test_record_is_nominal_and_supports_typed_construction_and_access() {
+        let source = r#"(do
+            (record Point x Int y Int)
+            (let point (Point 3 4))
+            (+ (Point/x point) (Point/y point)))"#;
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(run_program_output_with_std_and_opts(source, true), "7");
+
+        let raw_tuple =
+            crate::parser::parse("(do (record Point x Int y Int) (Point/x (tuple 3 4)))")
+                .expect("record mismatch program should parse");
+        let err = crate::infer::infer_with_builtins_typed(
+            raw_tuple
+                .first()
+                .expect("program should have a root expression"),
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .expect_err("a raw tuple must not be accepted as a nominal record");
+        assert!(err.contains("expected Point but got {Int Int}"), "{err}");
+    }
+
+    #[test]
+    fn test_wasi_result_renderer_serializes_record_vectors() {
+        let source = r#"(do
+            (record Point y Int x Int)
+            [(Point 0 2) (Point 0 3) (Point 1 2)])"#;
+        assert_eq!(
+            run_program_output(source),
+            "[Point{ y 0 x 2} Point{ y 0 x 3} Point{ y 1 x 2}]"
+        );
+    }
+
+    #[test]
+    fn test_record_and_payload_enum_runtime_use_single_inline_allocation() {
+        let expr = crate::parser::build(
+            r#"(do
+                (record Point x Int label [Char])
+                (enum Tree Empty (Node point Point left Tree right Tree))
+                (Node (Point 3 "root") Empty Empty))"#,
+        )
+        .expect("program should build");
+        let wat = crate::wat::compile_program_to_wat_with_opts(&expr, false)
+            .expect("record program should compile");
+
+        let record_start = wat
+            .find("  (func $record_new_i32")
+            .expect("record runtime should be present");
+        let enum_start = wat
+            .find("  (func $enum_new_i32")
+            .expect("payload-enum runtime should be present");
+        let vec_start = wat
+            .find("  (func $vec_get_i32")
+            .expect("vector runtime should follow record runtime");
+        let record_runtime = &wat[record_start..enum_start];
+        let enum_runtime = &wat[enum_start..vec_start];
+
+        assert_eq!(
+            record_runtime.matches("call $alloc").count(),
+            1,
+            "records should allocate header, fields, and ref bitmap together:\n{record_runtime}"
+        );
+        assert_eq!(
+            enum_runtime.matches("call $alloc").count(),
+            1,
+            "payload enums should allocate header, fields, and ref bitmap together:\n{enum_runtime}"
+        );
+        wat::parse_str(&wat).expect("compact record module should encode");
+    }
+
+    #[test]
+    fn test_parameterized_records_and_enums_infer_independent_instantiations() {
+        let source = r#"(do
+            (record Pair T K first T second K)
+            (enum Result T E (Ok value T) (Err error E))
+            (let ints (Some 7))
+            (let text (Some "calque"))
+            (let pair (Pair ints text))
+            (let failure (Err "no"))
+            (+ (match (Pair/first pair)
+                 None 0
+                 (Some value) value)
+               (match failure
+                 (Ok value) 0
+                 (Err error) (length error))))"#;
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(run_program_output_with_std_and_opts(source, true), "9");
+
+        let mixed = r#"(do
+            (enum Option T None (Some value T))
+            [(Some 1) (Some "not-an-int")])"#;
+        let expr = crate::parser::build(mixed).expect("generic mismatch program should build");
+        let err = crate::wat::compile_program_to_wat_with_opts(&expr, true)
+            .expect_err("distinct Option instantiations must not unify");
+        assert!(
+            err.contains("Vector element 2") && err.contains("Int") && err.contains("[Char]"),
+            "unexpected generic mismatch: {err}"
+        );
+    }
+
+    #[test]
+    fn test_parameterized_recursive_enum_and_rigid_signature() {
+        let source = r#"(do
+            (enum Tree T
+              Empty
+              (Node value T left (Tree T) right (Tree T)))
+            (sig count ((Tree T) -> Int))
+            (let count
+              (lambda (tree)
+                (match tree
+                  Empty 0
+                  (Node _ _ _) 1)))
+            (let tree (Node 8 (Node 3 Empty Empty) Empty))
+            (count tree))"#;
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(run_program_output_with_std_and_opts(source, true), "1");
+
+        let expr = crate::parser::build(source).expect("generic tree program should build");
+        let wat = crate::wat::compile_program_to_wat_with_opts(&expr, true)
+            .expect("generic tree program should compile");
+        wat::parse_str(&wat).expect("generic tree module should encode");
+    }
+
+    #[test]
+    fn test_parameterized_adt_helpers_and_serde_are_polymorphic_and_safe() {
+        // Constructors and accessors used as values are emitted once per
+        // nominal declaration.  Exercise scalar and managed instantiations in
+        // the same program so their erased helper ownership map cannot be
+        // accidentally specialized to whichever call happens to come first.
+        let helpers = r#"(do
+            (record Box T value T)
+            (let box Box)
+            (let unbox Box/value)
+            (let some Some)
+            (+ (unbox (box 4))
+               (+ (length (unbox (box "managed")))
+                  (length (match (some "text")
+                            None ""
+                            (Some value) value)))) )"#;
+        assert_std_program_output_matches_with_and_without_optimizer(helpers);
+        assert_eq!(
+            run_program_output_with_std_and_opts(helpers, true),
+            "15"
+        );
+
+        let serde = r#"(do
+            (record Pair T K first T second K)
+            (enum Tree T Empty (Node value T left (Tree T) right (Tree T)))
+            (let pair-text (serialize (Pair 3 "Calque")))
+            (sig pair (Pair Int [Char]))
+            (let pair (deserialize pair-text))
+            (let tree-text (serialize (Node 4 Empty Empty)))
+            (sig tree (Tree Int))
+            (let tree (deserialize tree-text))
+            (match tree
+              Empty 0
+              (Node value left right) (+ (Pair/first pair) value)))"#;
+        assert_std_program_output_matches_with_and_without_optimizer(serde);
+        assert_eq!(run_program_output_with_std_and_opts(serde, true), "7");
+    }
+
+    #[test]
+    fn test_standard_result_carries_typed_success_or_error() {
+        let source = r#"(do
+            (let divide
+              (lambda numerator denominator
+                (if (= denominator 0)
+                  (Result/err "division by zero")
+                  (Result/ok (/ numerator denominator)))))
+            { (match (divide 12 3)
+                (Result/ok value) value
+                (Result/err error) 0)
+              (match (divide 12 0)
+                (Result/ok value) 0
+                (Result/err error) (length error)) })"#;
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(run_program_output_with_std_and_opts(source, true), "{ 4 16 }");
+    }
+
+    #[test]
+    fn test_standard_ord_sorts_scalars() {
+        let source = r#"(do
+            { (sort/ord Ord/Int [3 1 2])
+              (sort/ord Ord/Dec [3.2 1.1 2.4]) })"#;
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(
+            run_program_output_with_std_and_opts(source, true),
+            "{ [1 2 3] [1.1 2.4 3.2] }"
+        );
+    }
+
+    #[test]
+    fn test_lsp_source_fallback_understands_parameterized_enum_headers() {
+        let source = r#"(enum Option T None (Some value T))"#;
+        assert_eq!(
+            crate::lsp_native_core::enum_variant_type_in_source(source, "None"),
+            Some("(Option T)".to_string())
+        );
+        assert_eq!(
+            crate::lsp_native_core::enum_variant_type_in_source(source, "Some"),
+            Some("T -> (Option T)".to_string())
+        );
+        assert_eq!(
+            crate::lsp_native_core::payload_enum_constructor_signatures_in_source(source),
+            vec![("Some".to_string(), "T -> (Option T)".to_string())]
+        );
+    }
+
+    #[test]
+    fn test_record_vectors_preserve_vector_operations() {
+        let source = r#"(do
+            (record Point x Int y Int)
+            (let points [])
+            (capacity! 4 points)
+            (push! (Point 1 2) points)
+            (push! (Point 3 4) points)
+            (set! 0 (Point 5 6) points)
+            (let point (get 0 points))
+            {(Point/x point) (Point/y point) (length points)})"#;
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(
+            run_program_output_with_std_and_opts(source, true),
+            "{ 5 { 6 2 } }"
+        );
+
+        let expr = crate::parser::build(source).expect("record-vector program should build");
+        let wat = crate::wat::compile_program_to_wat_with_opts(&expr, true)
+            .expect("record-vector program should compile");
+        assert!(
+            !wat.contains("$vec_new_packed_record_i32"),
+            "record vectors must use ordinary pointer storage:\n{wat}"
+        );
+        assert!(
+            wat.contains("call $record_new_i32"),
+            "record values stored in vectors must be ordinary record pointers:\n{wat}"
+        );
+        wat::parse_str(&wat).expect("packed-record module should encode");
+    }
+
+    #[test]
+    fn test_record_vector_builder_uses_ordinary_pointer_storage() {
+        let source = r#"(do
+            (record Point x Int y Int)
+            (let points (Vector/new (lambda (i) (Point i (+ i 1))) 2))
+            (let point (get 1 points))
+            {(Point/x point) (Point/y point)})"#;
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(
+            run_program_output_with_std_and_opts(source, true),
+            "{ 1 2 }"
+        );
+
+        let wat = compile_std_program_to_wat(source, true);
+        assert!(
+            !wat.contains("1447380021") && wat.contains("call $vec_get_i32"),
+            "record-vector access must use ordinary pointer storage:\n{wat}"
+        );
+        wat::parse_str(&wat).expect("generic record-vector module should encode");
+    }
+
+    #[test]
+    fn test_packed_record_vector_runtime_is_omitted() {
+        let plain_source = r#"(do
+            (let xs [])
+            (push! 1 xs)
+            (get 0 xs))"#;
+        let plain_wat = compile_std_program_to_wat(plain_source, true);
+        assert!(
+            !plain_wat.contains("$vec_new_packed_record_i32")
+                && !plain_wat.contains("1447380021"),
+            "ordinary programs should not carry the packed record-vector runtime:\n{plain_wat}"
+        );
+        wat::parse_str(&plain_wat).expect("ordinary vector module should encode");
+
+        let record_vector = r#"(do
+            (record Point x Int y Int)
+            (let points [(Point 3 4)])
+            (let point (get 0 points))
+            (+ (Point/x point) (Point/y point)))"#;
+        let record_wat = compile_std_program_to_wat(record_vector, true);
+        assert!(
+            !record_wat.contains("$vec_new_packed_record_i32"),
+            "record vectors must not enable packed storage:\n{record_wat}"
+        );
+        wat::parse_str(&record_wat).expect("record-only module should encode");
+    }
+
+    #[test]
+    fn test_optimized_scalar_record_projections_elide_the_record_allocation() {
+        let source = r#"(do
+            (record Point x Int y Int)
+            (let sum-point
+              (lambda (x y)
+                (let point (Point x y))
+                (+ (Point/x point) (Point/y point))))
+            (sum-point 3 4))"#;
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(run_program_output_with_std_and_opts(source, true), "7");
+
+        let expr = crate::parser::build(source).expect("program should build");
+        let wat = crate::wat::compile_program_to_wat_with_opts(&expr, true)
+            .expect("optimized record projection program should compile");
+        assert_eq!(
+            wat.matches("call $record_new_i32").count(),
+            0,
+            "a scalar record used only by its accessors should stay in locals:\n{wat}"
+        );
+        wat::parse_str(&wat).expect("scalar-replaced record module should encode");
+    }
+
+    #[test]
+    fn test_scalar_record_replacement_preserves_field_effect_order_and_keeps_managed_records() {
+        let scalar_source = r#"(do
+            (record Point x Int y Int)
+            (let seen [])
+            (let mark (lambda (n) (push! n seen) n))
+            (let point (Point (mark 3) (mark 4)))
+            {(Point/x point) seen})"#;
+        assert_std_program_output_matches_with_and_without_optimizer(scalar_source);
+        assert_eq!(
+            run_program_output_with_std_and_opts(scalar_source, true),
+            "{ 3 [3 4] }"
+        );
+
+        let scalar_expr = crate::parser::build(scalar_source).expect("program should build");
+        let scalar_wat = crate::wat::compile_program_to_wat_with_opts(&scalar_expr, true)
+            .expect("optimized scalar record program should compile");
+        assert!(
+            scalar_wat.contains("call $record_new_i32"),
+            "effectful scalar fields must retain their source evaluation order:\n{scalar_wat}"
+        );
+
+        let managed_source = r#"(do
+            (record Label text [Char])
+            (let label (Label "calque"))
+            (Label/text label))"#;
+        assert_std_program_output_matches_with_and_without_optimizer(managed_source);
+        let managed_expr = crate::parser::build(managed_source).expect("program should build");
+        let managed_wat = crate::wat::compile_program_to_wat_with_opts(&managed_expr, true)
+            .expect("managed record program should compile");
+        assert!(
+            managed_wat.contains("call $record_new_i32"),
+            "managed fields must retain normal record ownership semantics:\n{managed_wat}"
+        );
+
+        let trapping_source = r#"(do
+            (record Point x Int y Int)
+            (let xs [1])
+            (let point (Point 1 (get 4 xs)))
+            (Point/x point))"#;
+        let trapping_expr = crate::parser::build(trapping_source).expect("program should build");
+        let trapping_wat = crate::wat::compile_program_to_wat_with_opts(&trapping_expr, true)
+            .expect("trapping record program should compile");
+        assert!(
+            trapping_wat.contains("call $record_new_i32"),
+            "a potentially trapping field must not be discarded:\n{trapping_wat}"
+        );
+    }
+
+    #[test]
+    fn test_optimized_immediate_scalar_payload_match_elides_enum_allocation() {
+        let source = r#"(do
+            (enum Choice Other (Pair left Int right Int))
+            (let seen [])
+            (let mark (lambda (n) (push! n seen) n))
+            (match (Pair (mark 3) (mark 4))
+              Other {0 seen}
+              (Pair left right) {(+ left right) seen}))"#;
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(
+            run_program_output_with_std_and_opts(source, true),
+            "{ 7 [3 4] }"
+        );
+
+        let expr = crate::parser::build(source).expect("program should build");
+        let wat = crate::wat::compile_program_to_wat_with_opts(&expr, true)
+            .expect("optimized immediate match should compile");
+        assert_eq!(
+            wat.matches("call $enum_new_i32").count(),
+            0,
+            "a scalar payload enum matched immediately should stay in locals:\n{wat}"
+        );
+
+        let managed_source = r#"(do
+            (enum Message Empty (Text contents [Char]))
+            (match (Text "hello")
+              Empty 0
+              (Text contents) (length contents)))"#;
+        assert_std_program_output_matches_with_and_without_optimizer(managed_source);
+        let managed_expr = crate::parser::build(managed_source).expect("program should build");
+        let managed_wat = crate::wat::compile_program_to_wat_with_opts(&managed_expr, true)
+            .expect("managed immediate match should compile");
+        assert!(
+            managed_wat.contains("call $enum_new_i32"),
+            "managed enum payloads must retain normal ownership semantics:\n{managed_wat}"
+        );
+    }
+
+    #[test]
+    fn test_record_cannot_shadow_a_builtin_type_name() {
+        let exprs = crate::parser::parse("(record Int value Int)").expect("record should parse");
+        let err = crate::infer::infer_with_builtins_typed(
+            exprs
+                .first()
+                .expect("program should have a root expression"),
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .expect_err("record must not shadow Int");
+        assert!(
+            err.contains("record 'Int' conflicts with the built-in type name"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_record_constructor_and_accessor_work_in_lambdas_and_vectors() {
+        let source = r#"(do
+            (record Node hash Int value Int left Int right Int)
+            (let make (lambda (x) (Node x (+ x 1) -1 -1)))
+            (let nodes [(make 3) (make 8)])
+            (let node (get 1 nodes))
+            (+ (Node/hash node) (Node/value node)))"#;
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(run_program_output_with_std_and_opts(source, true), "17");
+    }
+
+    #[test]
+    fn test_record_constructor_and_accessor_are_first_class_and_curried() {
+        let source = r#"(do
+            (record Point x Int y Int)
+            (record Factory make (Int -> Int -> Point))
+            (let make Point)
+            (let get-x Point/x)
+            (let make-x (make 4))
+            (let makers [Point])
+            (let accessors [get-x])
+            (let factory (Factory Point))
+            (+ ((get 0 accessors) (make-x 9))
+               (Point/y ((get 0 makers) 3 8))
+               (Point/x ((Factory/make factory) 2 7))))"#;
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(run_program_output_with_std_and_opts(source, true), "14");
+    }
+
+    #[test]
+    fn test_record_destructuring_uses_declared_field_accessors() {
+        let source = r#"(do
+            (record Point x Int y Int)
+            (let point (Point 3 4))
+            (let (Point x y) point)
+            (+ x y))"#;
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(run_program_output_with_std_and_opts(source, true), "7");
+    }
+
+    #[test]
+    fn test_record_destructuring_can_alias_fields_that_collide_with_globals() {
+        let source = r#"(do
+            (record Pair first Int second Int)
+            (let pair (Pair 3 4))
+            (let (Pair (first left) (second right)) pair)
+            (+ left right))"#;
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(run_program_output_with_std_and_opts(source, true), "7");
+    }
+
+    #[test]
+    fn test_record_destructuring_plain_field_can_shadow_tree_shaken_std_name() {
+        let source = r#"(do
+            (record SignedFlag negative? Bool digits [Int])
+            (let value (SignedFlag true [1 2]))
+            (let (SignedFlag negative? digits) value)
+            {negative? digits})"#;
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(run_program_output_with_std_and_opts(source, true), "{ true [1 2] }");
+    }
+
+    #[test]
+    fn test_record_owns_mixed_scalar_and_managed_fields() {
+        let source = r#"(do
+            (record Message title [Char] tags [[Char]] count Int)
+            (let title "calque")
+            (let message (Message title ["typed" "lisp"] 2))
+            (+ (length (Message/title message))
+               (length (get 0 (Message/tags message)))))"#;
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(run_program_output_with_std_and_opts(source, true), "11");
+    }
+
+    #[test]
+    fn test_record_managed_field_accessor_survives_temporary_owner_cleanup() {
+        let source = r#"(do
+            (record Label text [Char])
+            (let labels [(Label "first") (Label "second")])
+            (Label/text (get 1 labels)))"#;
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(run_program_output_with_std_and_opts(source, true), "second");
+    }
+
+    #[test]
+    fn test_wat_managed_record_wrapper_summaries_avoid_caller_retain_churn() {
+        let source = r#"(do
+            (record Label text [Char])
+            (let make-label (lambda (text) (Label text)))
+            (let text-of (lambda (label) (Label/text label)))
+            (let label (make-label "hello"))
+            (let text (text-of label))
+            (length text))"#;
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(run_program_output_with_std_and_opts(source, true), "5");
+
+        let expr = crate::parser::build(source).expect("program should build");
+        let wat = crate::wat::compile_program_to_wat_with_opts(&expr, false)
+            .expect("program should compile");
+        let main_start = wat
+            .find("(func (export \"main\")")
+            .expect("main export should exist");
+        let main = &wat[main_start..];
+        assert!(
+            !main.contains("call $rc_retain_vec"),
+            "calls returning a fresh record or owned record field should transfer ownership to the destination local:\n{main}"
+        );
+
+        let enum_source = r#"(do
+            (enum Message Empty (Text contents [Char]))
+            (let make-text (lambda (contents) (Text contents)))
+            (let message (make-text "hello"))
+            (match message
+              Empty 0
+              (Text contents) (length contents)))"#;
+        assert_std_program_output_matches_with_and_without_optimizer(enum_source);
+        let enum_expr = crate::parser::build(enum_source).expect("program should build");
+        let enum_wat = crate::wat::compile_program_to_wat_with_opts(&enum_expr, false)
+            .expect("program should compile");
+        let enum_main_start = enum_wat
+            .find("(func (export \"main\")")
+            .expect("main export should exist");
+        let enum_main = &enum_wat[enum_main_start..];
+        assert!(
+            !enum_main.contains("call $rc_retain_vec"),
+            "a wrapper returning a fresh payload enum should transfer ownership to its destination local:\n{enum_main}"
+        );
+    }
+
+    #[test]
+    fn test_record_can_own_function_field() {
+        let source = r#"(do
+            (record Callback run (Int -> Int))
+            (let callback (Callback (lambda (x) (+ x 1))))
+            ((Callback/run callback) 4))"#;
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(run_program_output_with_std_and_opts(source, true), "5");
+    }
+
+    #[test]
+    fn test_record_closure_field_cannot_form_a_managed_cycle() {
+        let program = r#"(do
+            (record Holder callback (Int -> Int))
+            (let xs [])
+            (let callback (lambda (n) (length xs)))
+            (push! (Holder callback) xs)
+            0)"#;
+        let std_ast = crate::baked::load_ast();
+        let wrapped = match std_ast {
+            crate::parser::Expression::Apply(items) => {
+                crate::parser::merge_std_and_program(program, items[1..].to_vec())
+                    .expect("program should merge with std")
+            }
+            _ => panic!("std ast should be (do ...)"),
+        };
+        let err = crate::wat::compile_program_to_wat(&wrapped)
+            .expect_err("record-mediated RC cycle should fail at compile time");
+        assert!(
+            err.contains("compile-time RC cycle check") && err.contains("set!"),
+            "expected record-mediated RC cycle error, got: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_record_names_are_available_in_signatures() {
+        let source = r#"(do
+            (record Point x Int y Int)
+            (sig shift (Point -> Point))
+            (let shift (lambda (point) (Point (+ (Point/x point) 1) (Point/y point))))
+            (shift (Point 4 9)))"#;
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(
+            run_program_output_with_std_and_opts(source, true),
+            "Point{ x 5 y 9}"
+        );
+    }
+
+    #[test]
+    fn test_record_serialization_round_trip() {
+        let source = r#"(do
+            (record Point x Int y Int)
+            (let saved (serialize (Point 3 4)))
+            (sig restored Point)
+            (let restored (deserialize saved))
+            (+ (Point/x restored) (Point/y restored)))"#;
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(run_program_output_with_std_and_opts(source, true), "7");
+    }
+
+    #[test]
+    fn test_recursive_payload_enum_serialization_round_trip() {
+        let source = r#"(do
+            (enum Tree Empty (Node value Int left Tree right Tree))
+            (let saved (serialize (Node 4 (Node 2 Empty Empty) Empty)))
+            (sig restored Tree)
+            (let restored (deserialize saved))
+            (match restored
+              Empty 0
+              (Node value left right)
+                (match left
+                  Empty 0
+                  (Node left-value left-left left-right) (+ value left-value))))"#;
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(run_program_output_with_std_and_opts(source, true), "6");
+    }
+
+    #[test]
+    fn test_wasi_deserialize_rejects_missing_payload_enum_fields() {
+        let source = r#"(do
+            (enum Tree Empty (Node value Int left Tree right Tree))
+            (sig tree Tree)
+            (let tree (deserialize "Tree{ Node 4 Tree{ Empty } }"))
+            tree)"#;
+        let error = run_program_error_with_debug_guards(source);
+        assert!(
+            !error.is_empty(),
+            "a payload enum with missing fields must trap rather than invent a value"
+        );
+    }
+
+    #[test]
+    fn test_record_managed_field_serialization_round_trip() {
+        let source = r#"(do
+            (record Person name [Char] tags [[Char]])
+            (let saved (serialize (Person "Ada" ["math" "logic"])))
+            (sig restored Person)
+            (let restored (deserialize saved))
+            (+ (length (Person/name restored))
+               (length (get 1 (Person/tags restored)))))"#;
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(run_program_output_with_std_and_opts(source, true), "8");
+    }
+
+    #[test]
+    fn test_wasi_deserialize_rejects_missing_record_integer_fields() {
+        let source = r#"(do
+            (record Point x Int y Int)
+            (sig point Point)
+            (let point (deserialize "Point{ x  y }"))
+            (Point/x point))"#;
+        let error = run_program_error_with_debug_guards(source);
+        assert!(
+            !error.is_empty(),
+            "missing integer field must trap rather than deserialize as zero"
+        );
+    }
+
+    #[test]
+    fn test_wasi_deserialize_rejects_an_empty_decimal() {
+        let source = r#"(do
+            (sig value Dec)
+            (let value (deserialize ""))
+            value)"#;
+        let error = run_program_error_with_debug_guards(source);
+        assert!(
+            !error.is_empty(),
+            "an empty decimal must trap rather than deserialize as zero"
+        );
     }
 
     #[test]
@@ -245,6 +967,82 @@ xs)"#,
             (snd (get 0 (Table/get A points))))"#;
         assert_std_program_output_matches_with_and_without_optimizer(source);
         assert_eq!(run_program_output_with_std_and_opts(source, true), "1");
+    }
+
+    #[test]
+    fn test_table_uses_structural_payload_enum_keys() {
+        let source = r#"(do
+            (enum Tree Empty (Node value Int left Tree right Tree))
+            (let table (Table/new))
+            (Table/set! (Node 1 (Node 2 Empty Empty) Empty) 7 table)
+            {
+              (Table/has? (Node 1 (Node 2 Empty Empty) Empty) table)
+              (Table/has? (Node 1 (Node 3 Empty Empty) Empty) table)
+              (snd (get 0 (Table/get (Node 1 (Node 2 Empty Empty) Empty) table)))
+            })"#;
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(
+            run_program_output_with_std_and_opts(source, true),
+            "{ true { false 7 } }"
+        );
+    }
+
+    #[test]
+    fn test_table_payload_enum_keys_recurse_through_nested_vectors() {
+        let source = r#"(do
+            (enum Label End (Named words [[Char]]))
+            (let table (Table/new))
+            (Table/set! (Named ["calque" "lisp"]) 7 table)
+            {
+              (Table/has? (Named ["calque" "lisp"]) table)
+              (Table/has? (Named ["calque" "rust"]) table)
+              (snd (get 0 (Table/get (Named ["calque" "lisp"]) table)))
+            })"#;
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(
+            run_program_output_with_std_and_opts(source, true),
+            "{ true { false 7 } }"
+        );
+    }
+
+    #[test]
+    fn test_table_payload_enum_keys_recurse_through_records_and_tuples() {
+        let source = r#"(do
+            (record Point x Int label [Char])
+            (enum Marker End (At point Point pair { [Char] Int }))
+            (let table (Table/new))
+            (Table/set! (At (Point 3 "north") {"origin" 9}) 42 table)
+            {
+              (Table/has? (At (Point 3 "north") {"origin" 9}) table)
+              (Table/has? (At (Point 4 "north") {"origin" 9}) table)
+              (Table/has? (At (Point 3 "south") {"origin" 9}) table)
+              (Table/has? (At (Point 3 "north") {"other" 9}) table)
+              (snd (get 0 (Table/get (At (Point 3 "north") {"origin" 9}) table)))
+            })"#;
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(
+            run_program_output_with_std_and_opts(source, true),
+            "{ true { false { false { false 42 } } } }"
+        );
+    }
+
+    #[test]
+    fn test_table_accepts_structural_tuple_and_record_keys() {
+        let source = r#"(do
+            (record Point x Int label [Char])
+            (let points (Table/new))
+            (Table/set! (Point 3 "north") 9 points)
+            (let origins (Table/new))
+            (Table/set! {"origin" 0} 4 origins)
+            {
+              (snd (get 0 (Table/get (Point 3 "north") points)))
+              (snd (get 0 (Table/get {"origin" 0} origins)))
+            })"#;
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(
+            run_program_output_with_std_and_opts(source, true),
+            "{ 9 4 }"
+        );
     }
 
     #[test]
@@ -1012,6 +1810,25 @@ xs)"#,
     }
 
     #[test]
+    fn test_runtime_decimal_compound_assignment_macros() {
+        let source = r#"(do
+            (mut value 1.0)
+            (+=. value 0.5)
+            (-=. value 0.25)
+            (*=. value 4.0)
+            (/=. value 2.0)
+            value)"#;
+        assert_eq!(
+            run_program_output_with_std_and_opts(source, false).trim(),
+            "2.5"
+        );
+        assert_eq!(
+            run_program_output_with_std_and_opts(source, true).trim(),
+            "2.5"
+        );
+    }
+
+    #[test]
     fn test_runtime_sequential_loops_can_reuse_index_name() {
         let source = r#"(do
             (mut total 0)
@@ -1397,9 +2214,9 @@ xs)"#,
         let output = run_program_output_with_std_and_opts(
             r#"(do
                 (let a (StructBigDec/new-digits false (BigInt/new "12345678901234567890") (BigInt/new "987")))
-                (let b (StructBigDec/new-digits false [2] [5]))
+                (let b (StructBigDec/new-digits false (BigInt [2]) (BigInt [5])))
                 [
-                  (StructBigDec->String (StructBigDec/new-digits false [3] [1 4]))
+                  (StructBigDec->String (StructBigDec/new-digits false (BigInt [3]) (BigInt [1 4])))
                   (StructBigDec->String StructBigDec/pi)
                   (StructBigDec->String (StructBigDec/add a b))
                   (StructBigDec->String (StructBigDec/sub b a))
@@ -2019,6 +2836,88 @@ xs
     }
 
     #[test]
+    fn test_standard_option_lookup_apis_distinguish_present_and_missing_values() {
+        let source = r#"(do
+            (let xs [10 20 30])
+            (let table (Table/new))
+            (Table/set! "answer" 42 table)
+            {
+              (match (get* 1 xs) None -1 (Some value) value)
+              (match (Vector/get* 9 xs) None -1 (Some value) value)
+              (match (at* -1 xs) None -1 (Some value) value)
+              (match (Vector/at* -4 xs) None -1 (Some value) value)
+              (match (find* (lambda (value) (= value 20)) xs) None -1 (Some index) index)
+              (match (Vector/find* (lambda (value) (= value 99)) xs) None -1 (Some index) index)
+              (match (Table/get* "answer" table) None -1 (Some value) value)
+              (match (Table/get* "missing" table) None -1 (Some value) value)
+            })"#;
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(
+            run_program_output_with_std_and_opts(source, true),
+            "{ 20 { -1 { 30 { -1 { 1 { -1 { 42 -1 } } } } } } }"
+        );
+    }
+
+    #[test]
+    fn test_standard_option_type_hint_keeps_enum_for_deserialization() {
+        let source = r#"(do
+            (sig value (Option Int))
+            (let value (deserialize "Option{ Some 3 }"))
+            (match value
+              None 0
+              (Some item) item))"#;
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(run_program_output_with_std_and_opts(source, true), "3");
+    }
+
+    #[test]
+    fn test_library_regex_engine_matches_in_debug_and_optimized_execution() {
+        let _lock = runtime_exec_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let source = include_str!("../tests/library/regex-engine.que");
+
+        let debug = {
+            let _bounds = ScopedEnvVar::set("QUE_BOUNDS_CHECK", "1");
+            run_program_output_with_std_and_opts_unlocked(source, false)
+        };
+        let optimized = {
+            let _bounds = ScopedEnvVar::set("QUE_BOUNDS_CHECK", "0");
+            run_program_output_with_std_and_opts_unlocked(source, true)
+        };
+
+        assert_eq!(debug, "[[177 177 0 0 1 1]]");
+        assert_eq!(optimized, debug);
+    }
+
+    #[test]
+    fn test_library_regex_public_predicates_reject_malformed_program_data() {
+        let _lock = runtime_exec_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let source = r#"
+(let malformed [])
+{
+  (String/regex/valid? malformed)
+  (String/regex/matches? malformed "text")
+  (String/regex/contains? malformed "text")
+}
+"#;
+
+        let debug = {
+            let _bounds = ScopedEnvVar::set("QUE_BOUNDS_CHECK", "1");
+            run_program_output_with_std_and_opts_unlocked(source, false)
+        };
+        let optimized = {
+            let _bounds = ScopedEnvVar::set("QUE_BOUNDS_CHECK", "0");
+            run_program_output_with_std_and_opts_unlocked(source, true)
+        };
+
+        assert_eq!(debug, "{ false { false false } }");
+        assert_eq!(optimized, debug);
+    }
+
+    #[test]
     fn test_data_last_core_vector_operations_match_optimized_execution() {
         let source = r#"(do
             (let xs [])
@@ -2030,6 +2929,21 @@ xs
         assert_eq!(
             run_program_output_with_std_and_opts(source, true),
             "{ 20 [20] }"
+        );
+    }
+
+    #[test]
+    fn test_library_fill_and_vector_new_visit_indices_from_zero_in_order() {
+        let source = r#"
+{
+  (fill 5 (lambda i i))
+  (Vector/new (lambda i i) 5)
+}
+"#;
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(
+            run_program_output_with_std_and_opts(source, true),
+            "{ [0 1 2 3 4] [0 1 2 3 4] }"
         );
     }
 
@@ -2177,7 +3091,7 @@ xs
           (let pick-small (lambda a b (if (BigInt/lt? a b) a b)))
           (let best [(BigInt/new "99")])
           (set! 0 (pick-small (BigInt/new "35") (car best)) best)
-          (Digits->Chars (car best)))"#;
+          (Digits->Chars (BigInt/digits (car best))))"#;
 
         assert_eq!(run_program_output_with_std_and_opts(src, false), "35");
         assert_eq!(run_program_output_with_std_and_opts(src, true), "35");
@@ -2188,9 +3102,9 @@ xs
         let src = r#"(do
           (let keep (lambda value (do (let result [value]) (car result))))
           (let v (keep (BigInt/new "81")))
-          (let before (Digits->Chars v))
+          (let before (Digits->Chars (BigInt/digits v)))
           (let u (keep v))
-          [before (Digits->Chars v) (Digits->Chars u)])"#;
+          [before (Digits->Chars (BigInt/digits v)) (Digits->Chars (BigInt/digits u))])"#;
 
         assert_eq!(
             run_program_output_with_std_and_opts(src, false),
@@ -2254,6 +3168,26 @@ xs
             true,
         );
         assert_eq!(output, "{ 3 { 2 [1] } }");
+    }
+
+    #[test]
+    fn test_top_level_effectful_binding_preserves_prior_alias_snapshot_order() {
+        // Top-level value defs are usually cached helpers.  The cache order
+        // must not let the pop run before the earlier get merely because the
+        // helper names have a different hash-map order.
+        let source = r#"(let heap [[0 0]])
+(let popped (get 0 heap))
+(let last (Vector/pop-val! heap))
+[popped last]"#;
+
+        assert_eq!(
+            run_program_output_with_std_and_opts(source, false),
+            "[[0 0] [0 0]]"
+        );
+        assert_eq!(
+            run_program_output_with_std_and_opts(source, true),
+            "[[0 0] [0 0]]"
+        );
     }
 
     #[test]
@@ -2372,7 +3306,10 @@ xs
                 { (SignedBigInt/add a b) (SignedBigInt/sub b (SignedBigInt/new "25")) })"#,
             true,
         );
-        assert_eq!(output, "{ { true [1 8] } { true [1 8] } }");
+        assert_eq!(
+            output,
+            "{ SignedBigInt{ negative? true digits BigInt{ digits [1 8]}} SignedBigInt{ negative? true digits BigInt{ digits [1 8]}} }"
+        );
     }
 
     #[test]
@@ -2384,7 +3321,10 @@ xs
                 { (SignedBigInt/mul a b) (SignedBigInt/new "-0") })"#,
             true,
         );
-        assert_eq!(output, "{ { false [1 0 0] } { false [0] } }");
+        assert_eq!(
+            output,
+            "{ SignedBigInt{ negative? false digits BigInt{ digits [1 0 0]}} SignedBigInt{ negative? false digits BigInt{ digits [0]}} }"
+        );
     }
 
     #[test]
@@ -2408,7 +3348,10 @@ xs
                   (SignedBigInt/div (SignedBigInt/new "-7") (SignedBigInt/new "-3")) })"#,
             true,
         );
-        assert_eq!(output, "{ { true [2] } { { true [2] } { false [2] } } }");
+        assert_eq!(
+            output,
+            "{ SignedBigInt{ negative? true digits BigInt{ digits [2]}} { SignedBigInt{ negative? true digits BigInt{ digits [2]}} SignedBigInt{ negative? false digits BigInt{ digits [2]}} } }"
+        );
     }
 
     #[test]
@@ -2427,11 +3370,55 @@ xs
     fn test_runtime_bigint_mod_returns_unsigned_remainder() {
         let output = run_program_output_with_std_and_opts(
             r#"(do
-                { (BigInt/mod [7] [3])
-                  (BigInt/mod [2 5] [7]) })"#,
+                { (BigInt/mod (BigInt [7]) (BigInt [3]))
+                  (BigInt/mod (BigInt [2 5]) (BigInt [7])) })"#,
             true,
         );
-        assert_eq!(output, "{ [1] [4] }");
+        assert_eq!(
+            output,
+            "{ BigInt{ digits [1]} BigInt{ digits [4]} }"
+        );
+    }
+
+    #[test]
+    fn test_runtime_bigint_unsigned_underflow_and_zero_division_trap() {
+        let underflow = r#"(BigInt/sub BigInt/zero BigInt/one)"#;
+        let division_by_zero = r#"(BigInt/div (BigInt [1 2]) BigInt/zero)"#;
+        let signed_division_by_zero =
+            r#"(SignedBigInt/div (SignedBigInt/new "12") SignedBigInt/zero)"#;
+        for source in [underflow, division_by_zero, signed_division_by_zero] {
+            for enable_optimizer in [false, true] {
+                let error = run_program_error_with_std_unlocked(source, enable_optimizer);
+                assert!(
+                    error.contains("divide by zero"),
+                    "expected explicit arithmetic trap, got: {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_runtime_struct_big_dec_division_preserves_divisor_sign_and_traps_on_zero() {
+        let source = r#"(do
+            (let negative-a (StructBigDec/from-scaled 2 (SignedBigInt/new "-5000")))
+            (let negative-b (StructBigDec/from-scaled 3 (SignedBigInt/new "-25000")))
+            (let positive-a (StructBigDec/from-scaled 2 (SignedBigInt/new "5000")))
+            { (StructBigDec->String (StructBigDec/div/precision 2 negative-a negative-b))
+              (StructBigDec->String (StructBigDec/div/precision 2 positive-a negative-b)) })"#;
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(
+            run_program_output_with_std_and_opts(source, true),
+            "{ \"2.00\" \"-2.00\" }"
+        );
+
+        let division_by_zero = r#"(StructBigDec/div (StructBigDec/from-int 12) StructBigDec/zero)"#;
+        for enable_optimizer in [false, true] {
+            let error = run_program_error_with_std_unlocked(division_by_zero, enable_optimizer);
+            assert!(
+                error.contains("divide by zero"),
+                "expected StructBigDec zero-divisor trap, got: {error}"
+            );
+        }
     }
 
     #[test]
@@ -2488,9 +3475,9 @@ xs
     fn test_runtime_signed_bigint_expt_handles_bigint_exponents() {
         let output = run_program_output_with_std_and_opts(
             r#"(do
-                [ (SignedBigInt->String (SignedBigInt/expt (SignedBigInt/new "-2") [5]))
-                  (SignedBigInt->String (SignedBigInt/expt (SignedBigInt/new "-2") [4]))
-                  (SignedBigInt->String (SignedBigInt/expt (SignedBigInt/new "-2") [0])) ])"#,
+                [ (SignedBigInt->String (SignedBigInt/expt (SignedBigInt/new "-2") (BigInt [5])))
+                  (SignedBigInt->String (SignedBigInt/expt (SignedBigInt/new "-2") (BigInt [4])))
+                  (SignedBigInt->String (SignedBigInt/expt (SignedBigInt/new "-2") (BigInt [0]))) ])"#,
             true,
         );
         assert_eq!(output, "[\"-32\" \"16\" \"1\"]");
@@ -2566,7 +3553,7 @@ xs
                                   (alter! found true)))))
                           (++ i)))
                       (Vector/get-unsafe 0 result))))
-                (Digits->Chars (apply-map-to-value (BigInt/new "20") rows)))"#,
+                (Digits->Chars (BigInt/digits (apply-map-to-value (BigInt/new "20") rows))))"#,
             true,
         );
         assert_eq!(output, "10");
@@ -3473,6 +4460,49 @@ out"#,
     }
 
     #[test]
+    fn test_typed_optimization_propagates_direct_recursive_scalar_base_case() {
+        let source = r#"(do
+(letrec fibonacci (lambda n
+  (if (< n 2)
+      n
+      (+ (fibonacci (- n 1))
+         (fibonacci (- n 2))))))
+(fibonacci 10))"#;
+        let typed = infer_typed(source);
+        let optimized = crate::op::optimize_typed_ast(&typed);
+        let optimized_lisp = optimized.expr.to_lisp();
+
+        assert!(
+            optimized_lisp.contains("__basecase_arg_"),
+            "a direct recursive scalar call should receive an inlined base-case guard, got: {optimized_lisp}"
+        );
+        assert_eq!(
+            run_program_output_with_std_and_opts(source, true),
+            "55",
+            "base-case propagation must preserve recursive program output"
+        );
+    }
+
+    #[test]
+    fn test_typed_optimization_does_not_propagate_base_case_using_global_state() {
+        let typed = infer_typed(
+            r#"(do
+(let limit 2)
+(letrec fibonacci (lambda n
+  (if (< n limit)
+      n
+      (+ (fibonacci (- n 1))
+         (fibonacci (- n 2))))))
+(fibonacci 10))"#,
+        );
+        let optimized = crate::op::optimize_typed_ast(&typed);
+        assert!(
+            !optimized.expr.to_lisp().contains("__basecase_arg_"),
+            "base-case propagation must not duplicate a guard that reads a non-parameter binding"
+        );
+    }
+
+    #[test]
     fn test_typed_optimization_constant_folds_if_branch() {
         let typed = infer_typed("(if true (+ 1 2) (+ 100 200))");
         let optimized = crate::op::optimize_typed_ast(&typed);
@@ -4051,6 +5081,58 @@ out"#,
         );
         let optimized = crate::op::optimize_typed_ast(&typed);
         assert_eq!(optimized.expr.to_lisp(), "(__vec_new_zeroed_i32 25)");
+    }
+
+    #[test]
+    fn test_typed_optimization_lowers_invariant_scalar_builder_to_filled_vector() {
+        let typed = infer_typed(
+            r#"((lambda n value
+                  (do
+                    (let xs (vector))
+                    (mut i 0)
+                    (while (< i n)
+                      (do
+                        (set! (length xs) value xs)
+                        (alter! i (+ i 1))))
+                    xs))
+                5 7)"#,
+        );
+        let optimized = crate::op::optimize_typed_ast(&typed);
+        assert_eq!(optimized.expr.to_lisp(), "(__vec_new_filled_i32 5 7)");
+    }
+
+    #[test]
+    fn test_wat_specializes_polymorphic_scalar_fill_helper_after_direct_calls() {
+        let source = r#"
+(let fill
+  (lambda n value
+    (do
+      (let xs [])
+      (mut i 0)
+      (while (< i n)
+        (do
+          (set! i value xs)
+          (alter! i (+ i 1))))
+      xs)))
+{(fill 4 7) (fill 3 2)}
+"#;
+        assert_eq!(
+            run_program_output_with_std_and_opts(source, false),
+            "{ [7 7 7 7] [2 2 2] }"
+        );
+        assert_eq!(
+            run_program_output_with_std_and_opts(source, true),
+            "{ [7 7 7 7] [2 2 2] }"
+        );
+
+        let expr = crate::parser::build(source).expect("program should build");
+        let wat = crate::wat::compile_program_to_wat_with_opts(&expr, true)
+            .expect("program should compile");
+        assert!(
+            wat.contains("call $vec_new_filled_i32"),
+            "specialized scalar helper should use the bulk filled constructor, got:\n{}",
+            wat
+        );
     }
 
     #[test]
@@ -5815,6 +6897,63 @@ out"#,
                 .expect("enum variant should have hover contents");
             assert_eq!(contents, "Forward : Direction");
         }
+    }
+
+    #[test]
+    fn test_wasm_lsp_hover_reports_payload_constructor_and_pattern_field_types() {
+        let program = "(enum Tree Empty (Node value Int left Tree right Tree))\n(let tree (Node 4 Empty Empty))\n(match tree Empty 0 (Node value left right) value)";
+        for (line, character, expected) in [
+            (1, 6, "tree : Tree"),
+            (1, 12, "Node : Int -> Tree -> Tree -> Tree"),
+            (2, 27, "value : Int"),
+        ] {
+            let hover_json = crate::wasm_api::lsp_hover(program.to_string(), line, character);
+            let hover: serde_json::Value =
+                serde_json::from_str(&hover_json).expect("valid hover JSON");
+            let contents = hover["contents"]
+                .as_str()
+                .expect("payload enum hover contents");
+            assert!(contents.contains(expected), "unexpected hover: {contents}");
+        }
+    }
+
+    #[test]
+    fn test_wasm_lsp_hover_specializes_generic_constructor_per_occurrence() {
+        // The trailing `Just` pattern is syntax rather than an evaluated
+        // occurrence, so it must not shift the two constructor calls above.
+        let source = r#"(enum Maybe T Nope (Just value T))
+(let a (Just 3))
+(let b (Just "x"))
+{(match a Nope 0 (Just n) n)
+ (match b Nope "" (Just n) n)}"#;
+        for (line, expected) in [
+            (1, "Just : Int -> (Maybe Int)"),
+            (2, "Just : [Char] -> (Maybe [Char])"),
+        ] {
+            let hover: serde_json::Value =
+                serde_json::from_str(&crate::wasm_api::lsp_hover(source.to_string(), line, 10))
+                    .expect("hover should be valid JSON");
+            let contents = hover["contents"]
+                .as_str()
+                .expect("generic constructor should have hover contents");
+            assert_eq!(contents, expected, "wrong hover on line {line}");
+        }
+    }
+
+    #[test]
+    fn test_wasm_lsp_completions_include_payload_enum_constructor() {
+        let program = "(enum Tree Empty (Node value Int left Tree right Tree))\nNo";
+        let completion_json = crate::wasm_api::lsp_completions_at(program.to_string(), 1, 2);
+        let items: serde_json::Value = serde_json::from_str(&completion_json)
+            .expect("completion response should be valid JSON");
+        let item = items
+            .as_array()
+            .expect("completion response should be an array")
+            .iter()
+            .find(|item| item["label"] == "Node")
+            .expect("payload constructor should be offered as a completion");
+        assert_eq!(item["detail"], "Int -> Tree -> Tree -> Tree");
+        assert_eq!(item["kind"], "function");
     }
 
     #[test]
@@ -7820,6 +8959,32 @@ fn"#;
     }
 
     #[test]
+    fn test_runtime_main_lambda_captured_by_nested_callback_is_initialized() {
+        // Mutating `zoom` moves the helpers that capture it into main. The
+        // nested Vector/new callback must receive the actual `trace` closure,
+        // rather than an elided, uninitialized main local.
+        let source = r#"(do
+            (&mut zoom 0.1)
+            (let width 2)
+            (let trace (lambda (x y) (*. (Int->Dec x) (&get zoom))))
+            (let screen
+              (Vector/new
+                (lambda (y)
+                  (Vector/new (lambda (x) (trace x y)) width))
+                width))
+            (&alter! zoom (+. (&get zoom) 0.1))
+            "ok")"#;
+        assert_eq!(
+            run_program_output_with_std_and_opts(source, false).trim(),
+            "ok"
+        );
+        assert_eq!(
+            run_program_output_with_std_and_opts(source, true).trim(),
+            "ok"
+        );
+    }
+
+    #[test]
     fn test_sig_is_a_reserved_language_form() {
         let _err = crate::parser::build(
             r#"(do
@@ -8399,6 +9564,81 @@ fn"#;
         assert!(wat.contains("call $__wasi_deserialize_"), "{wat}");
         assert!(wat.contains("func $__deser_string"), "{wat}");
         wat::parse_str(&wat).expect("specialized deserializer module should encode");
+    }
+
+    #[test]
+    fn test_native_guest_serde_specializes_records_and_payload_enums() {
+        let _lock = runtime_exec_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guest_serde = ScopedEnvVar::set("QUE_GUEST_SERDE", "1");
+        let expr = crate::parser::build(
+            r#"(do
+                (record Point x Int y Int)
+                (enum Tree Empty (Node point Point left Tree right Tree))
+                (let text (serialize (Node (Point 3 4) Empty Empty)))
+                (sig restored Tree)
+                (let restored (deserialize text))
+                (match restored
+                  Empty 0
+                  (Node point left right) (+ (Point/x point) (Point/y point))))"#,
+        )
+        .expect("program should build");
+        let wat = crate::wat::compile_program_to_wat_with_opts(&expr, false)
+            .expect("native guest serde program should compile");
+
+        assert!(!wat.contains("(import \"host\" \"serialize\""), "{wat}");
+        assert!(!wat.contains("(import \"host\" \"deserialize\""), "{wat}");
+        assert!(wat.contains("call $__wasi_serialize_"), "{wat}");
+        assert!(wat.contains("call $__wasi_deserialize_"), "{wat}");
+        assert!(wat.contains("func $__serde_string"), "{wat}");
+        assert!(wat.contains("func $__deser_string"), "{wat}");
+        wat::parse_str(&wat).expect("native guest serde module should encode");
+    }
+
+    #[test]
+    fn test_native_result_renderer_serializes_direct_record_and_payload_enum_return() {
+        let _lock = runtime_exec_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _native_result = ScopedEnvVar::set("QUE_NATIVE_RESULT_SERIALIZE", "1");
+        let expr = crate::parser::build(
+            r#"(do
+                (record Point x Int y Int)
+                (enum Tree Empty (Node point Point left Tree right Tree))
+                (Node (Point 3 4) Empty Empty))"#,
+        )
+        .expect("program should build");
+        let wat = crate::wat::compile_program_to_wat_with_opts(&expr, false)
+            .expect("native result renderer should compile");
+
+        assert!(wat.contains("local $native_result_value i32"), "{wat}");
+        assert!(wat.contains("call $__wasi_serialize_"), "{wat}");
+        assert!(wat.contains("func $__serde_string"), "{wat}");
+        assert!(!wat.contains("(import \"host\" \"serialize\""), "{wat}");
+        wat::parse_str(&wat).expect("native result renderer module should encode");
+    }
+
+    #[test]
+    fn test_native_result_renderer_emits_string_serializer_for_serialize_result() {
+        let _lock = runtime_exec_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _native_result = ScopedEnvVar::set("QUE_NATIVE_RESULT_SERIALIZE", "1");
+        let expr = crate::parser::build(
+            r#"(do
+                (enum Tree Empty (Node value Int left Tree right Tree))
+                (serialize (Node 4 Empty Empty)))"#,
+        )
+        .expect("program should build");
+        let wat = crate::wat::compile_program_to_wat_with_opts(&expr, false)
+            .expect("native serialized-string result should compile");
+
+        assert!(
+            wat.contains("func $__wasi_serialize_5b436861725d"),
+            "native result renderer must emit the [Char] serializer:\n{wat}"
+        );
+        wat::parse_str(&wat).expect("native serialized-string result module should encode");
     }
 
     #[test]
@@ -9016,6 +10256,114 @@ fn"#;
             retained
         );
         assert_eq!(run_program_output(source), "4");
+    }
+
+    #[test]
+    fn test_wat_direct_parameter_alias_is_borrowed_without_rc_churn() {
+        let source = r#"(do
+            (let observe (lambda xs (do
+              (let alias xs)
+              (length alias))))
+            (let identity-alias (lambda xs (do
+              (let alias xs)
+              alias)))
+            (let xs [1 2 3])
+            (let ys (identity-alias xs))
+            (set! 0 9 ys)
+            (+ (observe xs) (get 0 xs)))"#;
+        let expr = crate::parser::build(source).expect("program should build");
+        let wat = crate::wat::compile_program_to_wat_with_opts(&expr, false)
+            .expect("program should compile");
+        wat::parse_str(&wat).expect("debug WAT should validate");
+        let observe = named_wat_function(&wat, "v_observe");
+        let identity_alias = named_wat_function(&wat, "v_identity_dash_alias");
+
+        for (name, function_wat) in [("observe", observe), ("identity-alias", identity_alias)] {
+            assert!(
+                !function_wat.contains("call $rc_retain_vec")
+                    && !function_wat.contains("call $rc_release_vec"),
+                "a direct immutable alias of a managed parameter is borrowed in {name}, got:\n{function_wat}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_wat_mutable_parameter_alias_remains_an_rc_owner() {
+        let source = r#"(do
+            (let replace-local (lambda xs (do
+              (mut alias xs)
+              (alter! alias [9])
+              (+ (length xs) (length alias)))))
+            (replace-local [1 2]))"#;
+        let expr = crate::parser::build(source).expect("program should build");
+        let wat = crate::wat::compile_program_to_wat_with_opts(&expr, false)
+            .expect("program should compile");
+        wat::parse_str(&wat).expect("debug WAT should validate");
+        let function_wat = named_wat_function(&wat, "v_replace_dash_local");
+
+        assert!(
+            function_wat.contains("call $rc_retain_vec"),
+            "a mutable parameter alias may release its old value and must retain ownership, got:\n{function_wat}"
+        );
+    }
+
+    #[test]
+    fn test_wat_last_use_owned_argument_moves_through_direct_alias_wrapper() {
+        let moved_source = r#"(do
+            (let wrap (lambda xs (do
+              (let alias xs)
+              alias)))
+            (let run (lambda () (do
+              (let source [1 2 3])
+              (let out (wrap source))
+              (length out))))
+            (run))"#;
+        let retained_source = r#"(do
+            (let wrap (lambda xs (do
+              (let alias xs)
+              alias)))
+            (let run (lambda () (do
+              (let source [1 2 3])
+              (let out (wrap source))
+              (+ (length source) (length out)))))
+            (run))"#;
+        let ambiguous_source = r#"(do
+            (let choose (lambda flag left right
+              (if flag left right)))
+            (let run (lambda () (do
+              (let source [1 2 3])
+              (let other [4])
+              (let out (choose true source other))
+              (length out))))
+            (run))"#;
+        let moved_expr = crate::parser::build(moved_source).expect("program should build");
+        let retained_expr = crate::parser::build(retained_source).expect("program should build");
+        let ambiguous_expr = crate::parser::build(ambiguous_source).expect("program should build");
+        let moved_wat = crate::wat::compile_program_to_wat_with_opts(&moved_expr, false)
+            .expect("program should compile");
+        let retained_wat = crate::wat::compile_program_to_wat_with_opts(&retained_expr, false)
+            .expect("program should compile");
+        let ambiguous_wat = crate::wat::compile_program_to_wat_with_opts(&ambiguous_expr, false)
+            .expect("program should compile");
+        wat::parse_str(&moved_wat).expect("moved WAT should validate");
+        wat::parse_str(&retained_wat).expect("retained WAT should validate");
+        wat::parse_str(&ambiguous_wat).expect("ambiguous WAT should validate");
+        let moved_main = named_wat_function(&moved_wat, "v_run");
+        let retained_main = named_wat_function(&retained_wat, "v_run");
+        let ambiguous_main = named_wat_function(&ambiguous_wat, "v_run");
+
+        assert!(
+            !moved_main.contains("call $rc_retain_vec"),
+            "the final owner should move through a direct alias wrapper, got:\n{moved_main}"
+        );
+        assert!(
+            retained_main.contains("call $rc_retain_vec"),
+            "a source that remains live needs an independent owner, got:\n{retained_main}"
+        );
+        assert!(
+            ambiguous_main.contains("call $rc_retain_vec"),
+            "a wrapper that may return a different argument must retain, got:\n{ambiguous_main}"
+        );
     }
 
     #[test]
@@ -10120,6 +11468,32 @@ n"#;
             main_wat
         );
         assert_eq!(run_program_output_unlocked(source), "6");
+    }
+
+    #[test]
+    fn test_runtime_loop_local_managed_vector_get_does_not_use_preloop_data_pointer() {
+        let _lock = runtime_exec_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _bounds = ScopedEnvVar::set("QUE_BOUNDS_CHECK", "0");
+        let source = r#"
+(let f (lambda _ (do
+  (let post [])
+  (push! [1 97] post)
+  (mut t 0)
+  (mut result -1)
+  (while (< t (length post))
+    (let token (get t post))
+    (alter! result (get 0 token))
+    (alter! t (+ t 1)))
+  result)))
+(f 0)
+"#;
+
+        let without_optimizer = run_program_output_with_std_and_opts_unlocked(source, false);
+        let with_optimizer = run_program_output_with_std_and_opts_unlocked(source, true);
+        assert_eq!(without_optimizer, "1");
+        assert_eq!(with_optimizer, without_optimizer);
     }
 
     #[test]
@@ -12066,10 +13440,10 @@ D:=,=,=,+,=,=,=,+,=,=")
                 r#"
 [
 
-(BigInt/div [ 1 0 ] [ 5 ])
-(BigInt/add [ 9 9 9 ] [ 1 2 ])
-(BigInt/sub [ 1 0 1 ] [ 1 1 ])
-(BigInt/mul [ 2 ] [ 9 9 5 ])
+(BigInt/digits (BigInt/div (BigInt [ 1 0 ]) (BigInt [ 5 ])))
+(BigInt/digits (BigInt/add (BigInt [ 9 9 9 ]) (BigInt [ 1 2 ])))
+(BigInt/digits (BigInt/sub (BigInt [ 1 0 1 ]) (BigInt [ 1 1 ])))
+(BigInt/digits (BigInt/mul (BigInt [ 2 ]) (BigInt [ 9 9 5 ])))
 
 ]
 "#,
@@ -12097,19 +13471,19 @@ D:=,=,=,+,=,=,=,+,=,=")
             (
                 r#"
 (letrec factorial (lambda n total
-    (if (= (get 0 n) 0)
+    (if (BigInt/equal? n BigInt/zero)
         total
-        (factorial (BigInt/sub n [ 1 ]) (BigInt/mul total n)))))
+        (factorial (BigInt/sub n BigInt/one) (BigInt/mul total n)))))
 
 (let bionomial-coefficient (lambda a b
-    (BigInt/div (factorial a [ 1 ])
+    (BigInt/div (factorial a BigInt/one)
             (BigInt/mul
-                (factorial b [ 1 ])
-                (factorial (BigInt/sub a b) [ 1 ])))))
+                (factorial b BigInt/one)
+                (factorial (BigInt/sub a b) BigInt/one)))))
 
-(let m [ 2 0 ])
-(let n [ 2 0 ])
-(bionomial-coefficient (BigInt/add m n) m)
+(let m (BigInt [ 2 0 ]))
+(let n (BigInt [ 2 0 ]))
+(BigInt/digits (bionomial-coefficient (BigInt/add m n) m))
 ; [Int]
 ; [1 3 7 8 4 6 5 2 8 8 2 0]"#,
                 "[1 3 7 8 4 6 5 2 8 8 2 0]",
@@ -12641,7 +14015,7 @@ L82")
     (&get S))))
 
 (let part2 (lambda parsed (do
-  (&mut S [0])
+  (&mut S BigInt/zero)
   (for (lambda line (do
     (let N (length line))
     (let stack [])
@@ -12653,7 +14027,7 @@ L82")
   (&get S))))
 
 
-{ (part1 (parse INPUT)) (part2 (parse INPUT)) }"#,
+{ (part1 (parse INPUT)) (BigInt/digits (part2 (parse INPUT))) }"#,
                 "{ 357 [3 1 2 1 9 1 0 7 7 8 6 1 9] }",
             ),
             (
@@ -12720,21 +14094,21 @@ L82")
   (let ranges (sort (lambda [ a ] [ b  ] (BigInt/lt? a b)) rng))
   (&mut low (get 0 0 ranges))
   (&mut high (get 0 1 ranges))
-  (&mut out [ 0 ])
+  (&mut out BigInt/zero)
   (loop/range/exclusive i 1 (length ranges) (do
     (let [ dlow dhigh ] (get i ranges))
     (if (BigInt/gte? (&get high) dlow) (do
       (&alter! low (if (BigInt/lt? (&get low) dlow) (&get low) dlow))
       (&alter! high (if (BigInt/gt? (&get high) dhigh) (&get high) dhigh))) (do
-      (&alter! out (BigInt/add (&get out) (BigInt/add (BigInt/sub (&get high) (&get low)) [ 1 ])))
+      (&alter! out (BigInt/add (&get out) (BigInt/add (BigInt/sub (&get high) (&get low)) BigInt/one)))
       (&alter! low (get i 0 ranges))
       (&alter! high (get i 1 ranges))))))
-  (&alter! out (BigInt/add (&get out) (BigInt/add (BigInt/sub (&get high) (&get low)) [ 1 ])))
+  (&alter! out (BigInt/add (&get out) (BigInt/add (BigInt/sub (&get high) (&get low)) BigInt/one)))
   (&get out))))
 
 (let PARSED (parse INPUT))
 
-[[(part1 PARSED)] (part2 PARSED)]"#,
+[[(part1 PARSED)] (BigInt/digits (part2 PARSED))]"#,
                 "[[3] [1 4]]",
             ),
             (
@@ -12755,11 +14129,11 @@ L82")
 (let part1 (lambda { numbers op } (reduce (lambda a { op i }
     (BigInt/add a
       (cond
-        (=# op '*') (reduce BigInt/mul [1] (get i numbers))
-        (=# op '+') (reduce BigInt/add [0] (get i numbers))
-        []
-      ))) [0] (zip { op (range 0 (length op)) }))))
-(part1 (parse INPUT))"#,
+        (=# op '*') (reduce BigInt/mul BigInt/one (get i numbers))
+        (=# op '+') (reduce BigInt/add BigInt/zero (get i numbers))
+        BigInt/zero
+      ))) BigInt/zero (zip { op (range 0 (length op)) }))))
+(BigInt/digits (part1 (parse INPUT)))"#,
                 "[4 2 7 7 5 5 6]",
             ),
             (
@@ -12842,8 +14216,8 @@ L82")
 (let parse (lambda input (String->Vector '\n' input)))
 (let solution (lambda input (do
   (let data (map (lambda x (map identity x)) input))
-  (&mut beam [ 0 ])
-  (let timeline (map (lambda _ [ 0 ]) (zeroes (length (get 0 data)))))
+  (&mut beam BigInt/zero)
+  (let timeline (map (lambda _ BigInt/zero) (zeroes (length (get 0 data)))))
   (loop/range/exclusive y 0 (length data) (do
     (let line (get y data))
     (loop/range/exclusive x 0 (length line) (do
@@ -12851,18 +14225,18 @@ L82")
       (cond
         (=# c 'S') (do
           (set! x '|' (get (+ y 1) data))
-          (set! x [ 1 ] timeline))
+          (set! x BigInt/one timeline))
         (=# c '^') (if (and (> (- y 1) 0) (=# (get (- y 1) x data) '|')) (do
           (set! (- x 1) '|' (get y data))
           (set! (+ x 1) '|' (get y data))
-          (&alter! beam (BigInt/add (&get beam) [ 1 ]))
+          (&alter! beam (BigInt/add (&get beam) BigInt/one))
           (set! (- x 1) (BigInt/add (get (- x 1) timeline) (get x timeline)) timeline)
           (set! (+ x 1) (BigInt/add (get (+ x 1) timeline) (get x timeline)) timeline)
-          (set! x [ 0 ] timeline)
+          (set! x BigInt/zero timeline)
         ))
         (=# c '.') (if (and (> (- y 1) 0) (=# (get (- y 1) x data) '|')) (do
           (set! x '|' (get y data)))))))))
-  [(&get beam) (BigInt/sum timeline)])))
+  [(BigInt/digits (&get beam)) (BigInt/digits (BigInt/sum timeline))])))
 
 (solution (parse INPUT))"#,
                 "[[2 1] [4 0]]",
@@ -13871,7 +15245,7 @@ SECRET = SANTA")
   (parse/env .env)))
 
 (let option (Table/get* "PORT" ENV))
-(if (fst option) (get (snd option)) "")"#,
+(match option None "" (Some value) value)"#,
                 "8080",
             ),
 
@@ -14501,8 +15875,8 @@ humidity-to-location map:
     (car best)))
 
 [
-  (Digits->Chars part1)
-  (Digits->Chars part2)
+  (Digits->Chars (BigInt/digits part1))
+  (Digits->Chars (BigInt/digits part2))
 ]"#, "[\"35\" \"46\"]"),
 (r#"(let INPUT "\#1 @ 1,3: 4x4
 #2 @ 3,1: 4x4

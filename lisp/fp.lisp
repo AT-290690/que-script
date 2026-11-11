@@ -120,6 +120,20 @@
 
 (let in-bounds? (lambda index xs (and (< index (length xs)) (>= index 0))))
 
+; Checked collection access uses the standard `(Option T)` type. `at*` keeps
+; `at`'s negative-index convention while making an out-of-range result
+; explicit instead of trapping.
+(let get* (lambda (index xs)
+  (if (in-bounds? index xs)
+      (Some (get index xs))
+      None)))
+
+(let at* (lambda (index xs)
+  (let normalized (if (< index 0) (+ (length xs) index) index))
+  (if (in-bounds? normalized xs)
+      (Some (get normalized xs))
+      None)))
+
 (let range (lambda start end (do
      (let out [ start ])
      (mut i (+ start 1))
@@ -571,7 +585,7 @@
         (mut j 0)
         (while (< j bits-len) (do
           (if (= (get j bits) 1)
-              (Vector/append/raw! (get j xs) subset))
+              (push! (get j xs) subset))
           (alter! j (+ j 1))))
         (Vector/push! subset out)
         (alter! i (+ i 1))))
@@ -595,12 +609,15 @@
 
 (let compact! (lambda xs (capacity! (length xs) xs)))
 
+; Build `n` values in their vector-index order. The callback sees
+; 0, 1, ..., n - 1, so `(fill n (lambda i i))` has the same order as
+; `(range 0 (- n 1))` for positive `n`.
 (let fill (lambda n fn (do
   (let out [])
-  (mut i n)
-  (while (> i 0) (do
-    (Vector/append/raw! (fn i) out)
-    (alter! i (- i 1))))
+  (mut i 0)
+  (while (< i n) (do
+    (push! (fn i) out)
+    (alter! i (+ i 1))))
   out)))
 
 (let transpose (lambda matrix (if (empty? matrix) matrix (do
@@ -1007,6 +1024,14 @@ out)))
               (alter! i (+ i 1))))
      index)))
 
+; `find` keeps its compact index-or--1 result for hot loops. `find*` is the
+; typed alternative for ordinary code where absence should be explicit.
+(let find* (lambda (fn? xs)
+  (let index (find fn? xs))
+  (if (>= index 0)
+      (Some index)
+      None)))
+
 (let partition (lambda n xs (if (= n (length xs)) [xs] (do
     (let a [])
     (mut i 0)
@@ -1044,7 +1069,7 @@ out)))
 
 (let points (lambda fn? matrix (do
    (let coords [])
-   (Matrix/for/i (lambda cell y x (if (fn? cell) (do (Vector/push! [ y x ] coords) nil))) matrix)
+   (Matrix/for/i (lambda cell y x (if (fn? cell) (do (push! [ y x ] coords) nil))) matrix)
     coords)))
 
 (let flat-map (lambda fn xs (flat (map fn xs))))
@@ -1270,6 +1295,16 @@ out)))
   (let out (copy xs))
   (Vector/sort! fn out)
   out)))
+
+; Sort through a named, typed ordering.  Individual order values infer their
+; types; this signature records the public relationship for library users.
+(sig sort/ord ((Ord T) -> [T] -> [T]))
+(let sort/ord
+  (lambda (order values)
+    (sort (Ord/before? order) values)))
+
+(let Ord/Int (Ord <))
+(let Ord/Dec (Ord <.))
 
 (let sort/bool/desc
   (lambda xs

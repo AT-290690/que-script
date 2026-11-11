@@ -138,10 +138,32 @@ mod tests {
     }
 
     #[test]
-    fn generic_top_level_lambda_requires_boundary_specialization() {
+    fn unsupported_top_level_lambda_boundary_types_are_rejected() {
         let error = compile_module_optimized(r#"(let id (lambda value value))"#, &["id"])
             .expect_err("generic export must not receive an implicit Wasm ABI");
-        assert!(error.contains("non-concrete type"), "{error}");
+        assert!(error.contains("unsupported Rust/Wasm boundary type"), "{error}");
+
+        let record_error = compile_module_optimized(
+            r#"(record Point x Int y Int)
+               (let point-at (lambda n (Point n 0)))"#,
+            &["point-at"],
+        )
+        .expect_err("records need an explicit Rust marshalling layer");
+        assert!(
+            record_error.contains("unsupported Rust/Wasm boundary type 'Int -> Point'"),
+            "{record_error}"
+        );
+
+        let payload_enum_error = compile_module_optimized(
+            r#"(enum Reply Empty (Value value Int))
+               (let reply (lambda n (Value n)))"#,
+            &["reply"],
+        )
+        .expect_err("payload enums need an explicit Rust marshalling layer");
+        assert!(
+            payload_enum_error.contains("unsupported Rust/Wasm boundary type 'Int -> Reply'"),
+            "{payload_enum_error}"
+        );
     }
 
     #[test]

@@ -44,7 +44,8 @@ The usual collection convention is **data last**, so calls compose through
 ```
 
 `get`, `pop-val!`, `first`, and `last` require a valid value. When an index or
-input length is dynamic, check it with `in-bounds?` or use `Vector/get*`.
+input length is dynamic, check it with `in-bounds?` or use `Vector/get*`,
+which returns `(Option T)`.
 
 ## Core language operations
 
@@ -82,10 +83,13 @@ The unnamespaced functional collection surface is in `lisp/fp.lisp`:
   `unique/char`, `pairwise`, `map/adjacent`, `map/tuple`, `map/fst`, `map/snd`,
   `resolve/option`, `autocorrect`, `match?`, `cartesian-product`, and
   `neighborhood`.
+- Safe lookup: `get*`, `at*`, and `find*`. They return `(Option T)`; match on
+  `None` and `(Some value)` rather than using a sentinel value.
 
 The `Vector/*` namespace supplies regular versions and lower-level helpers:
 `Vector/new`, `Vector/of`, `Vector/first`, `Vector/last`, `Vector/at!`,
-`Vector/get*`, `Vector/get-unsafe`, `Vector/in-bounds?`, `Vector/set!`,
+`Vector/get*`, `Vector/at*`, `Vector/find*`, `Vector/get-unsafe`,
+`Vector/in-bounds?`, `Vector/set!`,
 `Vector/push!`, `Vector/pop!`, `Vector/pull!`, `Vector/append!`,
 `Vector/concat`, `Vector/cons`, `Vector/reverse!`, `Vector/sort!`, and
 `Vector/swap!`. Names ending in `/raw` are implementation-level variants;
@@ -98,7 +102,9 @@ prefer the non-raw name unless you are extending the library itself.
   `String/starts?`, `String/ends?`, `String/contains?`, `String/equal?`,
   `String/lt?`, `String/lte?`, `String/gt?`, `String/gte?`, `String/find`,
   `String/find/last`, `String/matches-at?`, `String/damerau-levenshtein`,
-  `String/quote`, `String/dquote`, and `String/prepend-zeroes`.
+  `String/quote`, `String/dquote`, `String/prepend-zeroes`, `String/regex`,
+  `String/regex/valid?`, `String/regex/matches?`, `String/regex/contains?`,
+  `String/matches-regex?`, and `String/contains-regex?`.
 - Conversions: `String->Integer`, `Integer->String`, `String->Dec`,
   `Dec->String`, `String->Bool`, `String->Vector`, `Char->Int`, `Int->Char`,
   `Char->Bool`, `Bool->Char`, `Bool->Int`, `Int->Bool`, `Int->Dec`,
@@ -141,8 +147,14 @@ prefer the non-raw name unless you are extending the library itself.
 
 `BigInt/*` implements unsigned arbitrary-precision arithmetic, including
 `new`, `add`, `sub`, `mul`, `div`, `mod`, comparisons, `pow`, `square`,
-`sum`, `product`, and `range`. `SignedBigInt/*` supplies the corresponding
-signed representation. `Date/*` extracts pieces of the date-vector format;
+`sum`, `product`, and `range`. `BigInt` is a nominal record around its digit
+storage, so it cannot be confused with an ordinary `[Int]`. `SignedBigInt/*`
+supplies the corresponding nominal signed representation, and
+`StructBigDec/*` supplies arbitrary-precision decimal arithmetic with an
+explicit precision. `BigInt` is unsigned: `BigInt/sub` requires its first
+argument to be at least its second, and `div`/`mod` require a nonzero divisor.
+Violating either precondition traps rather than wrapping or manufacturing a
+value. Signed and decimal division likewise trap on a zero divisor. `Date/*` extracts pieces of the date-vector format;
 `Meta/*` parses lightweight metadata; `Payload/get` accesses embedded payload
 text.
 

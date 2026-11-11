@@ -70,8 +70,9 @@ loop so the analyser can prove the access.
     (get index xs)
     fallback)
 
-(let {found? values} (Vector/get* index xs))
-(if found? (get 0 values) fallback)
+(match (Vector/get* index xs)
+  None fallback
+  (Some value) value)
 ```
 
 Mutation is direct and explicit:
@@ -117,9 +118,15 @@ excluded; `range/dec` creates decimal values.
 
 (replicate 3 "go")     ; ["go" "go" "go"]
 (fill 4 (lambda (i) (* i i)))
+; [0 1 4 9]
+(Vector/new (lambda (i) i) 5)
+; [0 1 2 3 4]
 (zeroes 4)              ; [0 0 0 0]
 (ones 4)                ; [1 1 1 1]
 ```
+
+`fill` and `Vector/new` call their callback once per output index, from `0`
+through `n - 1`, and place each result at that same index.
 
 The common shape operations return fresh vectors:
 
@@ -229,6 +236,9 @@ true. They exist for `map`, `reduce`, and `for`, with index-aware `/i` forms.
 
 ```que
 (find (lambda (x) (> x 10)) [3 7 12 9]) ; 2, or -1 when absent
+(match (find* (lambda (x) (> x 10)) [3 7 12 9])
+  None -1
+  (Some index) index)                    ; 2
 (count odd? [1 2 3 4])                  ; 2
 (some? odd? [2 4 5])                    ; true
 (every? positive? [1 2 3])              ; true
@@ -262,6 +272,16 @@ second.
 (let xs [5 1 4 2])
 (Vector/sort! (lambda (a b) (< a b)) xs)
 ; xs is [1 2 4 5]
+```
+
+For a reusable named order, use `Ord T` and `sort/ord`:
+
+```que
+(sort/ord Ord/Int [5 1 4 2])
+; [1 2 4 5]
+
+(sort/ord Ord/Dec [3.2 1.1 2.4])
+; [1.1 2.4 3.2]
 ```
 
 `unique/int` and `unique/char` remove repeated values for their respective
@@ -322,6 +342,35 @@ Other useful text functions are `String/find`, `String/find/last`,
 `String/dquote`, and `String/prepend-zeroes`. `match?` compares two character
 vectors exactly.
 
+### Regular expressions
+
+`String/regex` compiles a reusable regular expression. A compiled expression
+can be checked with `String/regex/valid?`, then used for either a whole-text
+match or a substring search. Both matching functions take the text last.
+
+```que
+(let identifier (String/regex "^[a-zA-Z_][a-zA-Z0-9_]*$"))
+
+(String/regex/valid? identifier)                 ; true
+(String/regex/matches? identifier "calque_2")    ; true
+(String/regex/matches? identifier "2calque")     ; false
+(String/regex/contains? (String/regex "cat") "concatenate")
+; true
+
+; One-off convenience forms compile the pattern for this call.
+(String/matches-regex? "[0-9]+" "2048")          ; true
+(String/contains-regex? "\\d+" "item-42")       ; true
+```
+
+The engine is a predictable Thompson NFA, not a PCRE implementation. It
+supports grouping, alternation (`|`), `*`, `+`, `?`, `.`, `^`, `$`, character
+classes (including negated ASCII ranges), and `\\d`, `\\D`, `\\w`, `\\W`, `\\s`,
+`\\S`, `\\n`, `\\r`, `\\t`, `\\f`, and `\\v`. Literal characters may be Unicode
+code points, but character classes and shorthand classes are ASCII-oriented.
+Counted repetitions (`{m,n}`), word boundaries, backreferences, look-around,
+and hexadecimal escapes are deliberately unsupported. An invalid pattern makes
+`String/regex/valid?` false; matching predicates return `false` for it.
+
 ## Numeric helpers
 
 Normal `Int` arithmetic is signed `i32`; decimals use `Dec` and dotted
@@ -368,7 +417,7 @@ they compose naturally with `|>`.
 ```
 
 `Table/get` returns the internal matching entry vector; prefer `Table/get*`
-for a `{found? values}` result or `Table/get-unsafe` after a `Table/has?`
+for a `(Option V)` result or `Table/get-unsafe` after a `Table/has?`
 check. `Table/remove!`, `Table/drop!`, `Table/merge!`, `Table/resize!`, and
 `Table/compact!` mutate; `Table/keep`, `Table/omit`, and `Table/merge` return
 new tables. `Table/count` and `Table/frequency` build counting tables.
@@ -406,14 +455,26 @@ and `Que/prepend!` to add at either end; `Que/pop!` and `Que/tail!` remove;
 
 ## Big integers, dates, metadata, and options
 
-`BigInt/*` represents an unsigned arbitrary-precision integer as a digit
-vector; `SignedBigInt/*` uses `{Bool [Int]}`. Construct them from text and
-stay within the corresponding namespace for arithmetic:
+`BigInt` is a nominal record containing an unsigned arbitrary-precision digit
+sequence. `SignedBigInt` is a nominal record around a sign and a `BigInt`;
+`StructBigDec` adds an explicit decimal precision. Construct values through
+their namespaces and keep arithmetic there rather than passing raw digit
+vectors:
 
 ```que
 (let a (BigInt/new "999999999999999999"))
-(Digits->Chars (BigInt/add a (BigInt/new "1")))
+(Digits->Chars (BigInt/digits (BigInt/add a (BigInt/new "1"))))
 ; "1000000000000000000"
+```
+
+```que
+(SignedBigInt->String
+  (SignedBigInt/add (SignedBigInt/new "-25") (SignedBigInt/new "7")))
+; "-18"
+
+(StructBigDec->String
+  (StructBigDec/new-digits false (BigInt [3]) (BigInt [1 4])))
+; "3.14"
 ```
 
 `Date/iso->Vector`, `Date/iso-z->Vector`, `Date/year`, `Date/month`,
