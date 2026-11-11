@@ -121,9 +121,10 @@ fn load_from_external_paths() -> Result<Option<Expression>, String> {
 /// always compiles against the exact library version it was built with.
 pub fn load_embedded_ast() -> Result<Expression, String> {
     let combined = format!(
-        "{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}",
         include_str!("../lisp/const.lisp"),
         include_str!("../lisp/macros.lisp"),
+        include_str!("../lisp/types.lisp"),
         include_str!("../lisp/fp.lisp"),
         include_str!("../lisp/ds.lisp")
     );

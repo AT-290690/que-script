@@ -294,7 +294,7 @@ impl Instance {
             (Type::Dec, Value::Dec(value)) => Ok(*value),
             (Type::Bool, Value::Bool(value)) => Ok(i32::from(*value)),
             (Type::Char, Value::Char(value)) => Ok(*value as i32),
-            (Type::Enum(_), Value::EnumTag(value)) => Ok(*value),
+            (Type::Enum(enum_type), Value::EnumTag(value)) if !enum_type.boxed => Ok(*value),
             (Type::List(inner), Value::String(value)) if matches!(**inner, Type::Char) => {
                 let chars = value.chars().map(Value::Char).collect::<Vec<_>>();
                 self.encode_vector(inner, &chars)
@@ -310,8 +310,11 @@ impl Instance {
                 }
                 self.encode_values_as_vector(types, values, true)
             }
-            (Type::Var(_) | Type::Function(_, _), _) => Err(format!(
+            (Type::Record(_) | Type::Var(_) | Type::Function(_, _), _) => Err(format!(
                 "Calque embedding cannot pass non-concrete type '{typ}'"
+            )),
+            (Type::Enum(enum_type), _) if enum_type.boxed => Err(format!(
+                "Calque embedding cannot yet pass payload enum type '{typ}'"
             )),
             _ => Err(format!(
                 "Calque value does not match expected type '{typ}': {value:?}"
@@ -364,7 +367,15 @@ impl Instance {
             Type::Char => char::from_u32(raw as u32)
                 .map(Value::Char)
                 .ok_or_else(|| format!("Calque returned invalid Char code point {raw}")),
-            Type::Enum(_) => Ok(Value::EnumTag(raw)),
+            Type::Enum(enum_type) => {
+                if enum_type.boxed {
+                    Err(format!(
+                        "Calque embedding cannot yet decode payload enum type '{typ}'"
+                    ))
+                } else {
+                    Ok(Value::EnumTag(raw))
+                }
+            }
             Type::List(inner) if matches!(**inner, Type::Char) => {
                 let values = self.decode_vector(inner, raw)?;
                 let mut out = String::with_capacity(values.len());
@@ -378,7 +389,7 @@ impl Instance {
             }
             Type::List(inner) => Ok(Value::Vector(self.decode_vector(inner, raw)?)),
             Type::Tuple(types) => Ok(Value::Tuple(self.decode_tuple(types, raw)?)),
-            Type::Var(_) | Type::Function(_, _) => Err(format!(
+            Type::Record(_) | Type::Var(_) | Type::Function(_, _) => Err(format!(
                 "Calque embedding cannot decode non-concrete type '{typ}'"
             )),
         }

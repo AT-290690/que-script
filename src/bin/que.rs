@@ -9,11 +9,13 @@ const LEARN: &str = r#"Calque quick reference
 Bindings: (let x value), (mut x value), (alter! x value), (letrec f (lambda ...))
 Functions: (lambda (a b) body...), called as (f a b); extra body forms are sequenced.
 Data: vectors [1 2 3], tuples {a b}, strings "text", characters 'x'.
+Records: (record Point x Int y Int); construct with (Point 1 2), access with (Point/x point).
 Control: (if test yes no), (cond test value ... default), (while test body...), (loop i test body...).
 Mutation: (get i xs), (push! x xs), (set! i x xs), (pop! xs), (empty! xs), (capacity! n xs), (&mut cell), (&alter! cell value).
 Pipelines pass data last: (|> xs (map f) (select pred)).
 Enums: (enum Letter A B C); values are compact typed tags, not Ints.
 Match enums exhaustively: (match letter A value-a B value-b C value-c), or use _ as the final default.
+Payload enums: (enum Tree Empty (Node value Int left Tree right Tree)); match with (Node value left right).
 Compare values from the same enum with (=~ a b); cross-enum comparisons are rejected.
 Enums can be Table keys directly: (Table/set! A 1 points), (Table/get A points); no string conversion occurs.
 See `que --examples` for a complete enum, match, Table, and serialize/deserialize example.
@@ -56,6 +58,13 @@ const EXAMPLES: &str = r#"Calque examples
 ; deserialize needs its result type to choose a decoder.
 (sig restored [[{ Shape Int }]])
 (let restored (deserialize saved))
+
+; Recursive payload enums use the same explicit readable format.
+(enum Tree Empty (Node value Int left Tree right Tree))
+(let tree-text (serialize (Node 4 Empty Empty)))
+; Tree{ Node 4 Tree{ Empty } Tree{ Empty } }
+(sig restored-tree Tree)
+(let restored-tree (deserialize tree-text))
 
 (match Rock
   Rock (if (beats? Rock Scissors) (snd (get 0 (Table/get Rock restored))) 0)
@@ -174,10 +183,23 @@ end"#
 
 fn run_nvim(mut args: Vec<String>) -> Result<(), String> {
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
-        println!("Usage: que nvim [--code <source>] [program arguments and flags]\n\n<leader>r runs optimized; d debugs; w emits WAT; a types; e explains; z emits source; g browses library types.");
+        println!("Usage: que nvim [--file <program.que> | --code <source>] [program arguments and flags]\n\n--file opens the real file in Neovim. --code opens a disposable scratch buffer.\n\n<leader>r runs optimized; d debugs; w emits WAT; a types; e explains; z emits source; g browses library types.");
         return Ok(());
     }
+    let file = if let Some(index) = args.iter().position(|arg| arg == "--file") {
+        if index + 1 >= args.len() {
+            return Err("que nvim --file requires a Calque file path".into());
+        }
+        let file = args.remove(index + 1);
+        args.remove(index);
+        Some(file)
+    } else {
+        None
+    };
     let initial = if let Some(index) = args.iter().position(|arg| arg == "--code") {
+        if file.is_some() {
+            return Err("que nvim accepts either --file or --code, not both".into());
+        }
         if index + 1 >= args.len() {
             return Err("que nvim --code requires Calque source".into());
         }
@@ -187,6 +209,30 @@ fn run_nvim(mut args: Vec<String>) -> Result<(), String> {
     } else {
         String::new()
     };
+    let executable = env::current_exe().map_err(|error| error.to_string())?;
+    if let Some(file) = file {
+        let mut editor = Command::new("nvim");
+        editor
+            .env("QUE_NVIM_EXE", &executable)
+            .env("QUE_NVIM_ARG_COUNT", args.len().to_string());
+        for (index, arg) in args.iter().enumerate() {
+            editor.env(format!("QUE_NVIM_ARG_{index}"), arg);
+        }
+        return match editor
+            .arg("-c")
+            .arg("setlocal filetype=que")
+            .arg("-c")
+            .arg(nvim_lua())
+            .arg(file)
+            .status()
+        {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Err("nvim was not found in PATH".into())
+            }
+            Err(error) => Err(format!("failed to launch nvim: {error}")),
+            Ok(_) => Ok(()),
+        };
+    }
     let cwd = env::current_dir().map_err(|error| error.to_string())?;
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -195,7 +241,6 @@ fn run_nvim(mut args: Vec<String>) -> Result<(), String> {
     let source = cwd.join(format!("que-script-{nonce}.que"));
     let marker = source.with_extension("run");
     fs::write(&source, initial).map_err(|error| error.to_string())?;
-    let executable = env::current_exe().map_err(|error| error.to_string())?;
     let mut editor = Command::new("nvim");
     editor
         .env("QUE_NVIM_EXE", &executable)

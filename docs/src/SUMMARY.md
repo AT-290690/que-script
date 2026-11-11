@@ -4,6 +4,7 @@
 - [Installation](installation.md)
 - [Getting started](getting-started.md)
 - [Language tour](language/tour.md)
+- [Calque, form by form](language/form-by-form.md)
 - [Build a file-report program](examples/file-report.md)
 
 # Language
@@ -47,6 +48,7 @@
 - [Recipes](examples/recipes.md)
 - [Grid paths: mutable dynamic programming](examples/grid-paths.md)
 - [Enum-keyed table round trip](examples/enum-table-serialization.md)
+- [Regular expressions](examples/regex.md)
 
 # Reference
 
