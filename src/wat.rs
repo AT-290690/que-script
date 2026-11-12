@@ -1539,18 +1539,48 @@ fn function_parts(typ: &Type) -> (Vec<Type>, Type) {
     }
 }
 
-/// Module exports use the first embedding ABI. Polymorphic values and
-/// first-class functions need specialization or a callback ABI; records and
-/// payload enums need nominal-value marshalling. Neither belongs in this
-/// initial boundary.
+/// Module exports use the first embedding ABI. It marshals concrete scalar,
+/// collection, record, and payload-enum values. Polymorphic values and
+/// first-class functions still need specialization or a callback ABI.
 fn is_supported_module_boundary_type(typ: &Type) -> bool {
-    match typ {
-        Type::Int | Type::Dec | Type::Bool | Type::Char | Type::Unit => true,
-        Type::Enum(enum_type) => !enum_type.boxed,
-        Type::List(inner) => is_supported_module_boundary_type(inner),
-        Type::Tuple(items) => items.iter().all(is_supported_module_boundary_type),
-        Type::Record(_) | Type::Var(_) | Type::Function(_, _) => false,
+    fn visit(typ: &Type, active_nominals: &mut HashSet<String>) -> bool {
+        match typ {
+            Type::Int | Type::Dec | Type::Bool | Type::Char | Type::Unit => true,
+            Type::Var(_) | Type::Function(_, _) => false,
+            Type::List(inner) => visit(inner, active_nominals),
+            Type::Tuple(items) => items.iter().all(|item| visit(item, active_nominals)),
+            Type::Record(record) => {
+                let identity = format!("{}<{:?}>", record.name, record.type_args);
+                if !active_nominals.insert(identity.clone()) {
+                    return true;
+                }
+                let supported = record
+                    .fields
+                    .iter()
+                    .all(|field| visit(&field.typ, active_nominals));
+                active_nominals.remove(&identity);
+                supported
+            }
+            Type::Enum(enum_type) => {
+                if !enum_type.boxed {
+                    return true;
+                }
+                let identity = format!("{}<{:?}>", enum_type.name, enum_type.type_args);
+                if !active_nominals.insert(identity.clone()) {
+                    return true;
+                }
+                let supported = enum_type
+                    .variants()
+                    .iter()
+                    .flat_map(|variant| &variant.fields)
+                    .all(|field| visit(&field.typ, active_nominals));
+                active_nominals.remove(&identity);
+                supported
+            }
+        }
     }
+
+    visit(typ, &mut HashSet::new())
 }
 
 fn is_special_word(w: &str) -> bool {
@@ -2237,13 +2267,8 @@ fn builtin_storage_summary(name: &str) -> Option<StorageSummary> {
         }),
         // Public aliases are not lowered as core primitives, so they retain
         // their source-level data-last parameter positions.
-        "Vector/push!"
-        | "Vector/append!"
-        | "Que/push!"
-        | "Que/enque!"
-        | "Que/append!"
-        | "Que/prepend!"
-        | "Set/add!" => Some(StorageSummary {
+        "Vector/push!" | "Vector/append!" | "Que/push!" | "Que/enque!" | "Que/append!"
+        | "Que/prepend!" | "Set/add!" => Some(StorageSummary {
             target_param: 1,
             value_param: 0,
         }),
@@ -2749,6 +2774,7 @@ fn emit_vector_runtime(
     closure_defs: &HashMap<String, ClosureDef>,
     apply_arities: &HashSet<usize>,
     uses_packed_scalar_record_vectors: bool,
+    emit_embedding_nominal_helpers: bool,
 ) -> String {
     fn parse_env_i32(name: &str, default: i32, min: i32, max: i32) -> i32 {
         std::env::var(name)
@@ -3639,6 +3665,8 @@ fn emit_vector_runtime(
     local.get $ptr
     call $rc_release
   )
+
+  ;; __EMBED_NOMINAL_HELPERS__
 
   (func $closure_new (param $fn i32) (param $n i32) (result i32)
     (local $ptr i32)
@@ -6913,7 +6941,152 @@ fn emit_vector_runtime(
         },
     );
 
+    let embedding_nominal_helpers = if emit_embedding_nominal_helpers {
+        r#"
+  ;; Stable nominal-value helpers for Rust embedding. The host supplies the
+  ;; field ownership bitmap derived from the inferred Calque type, then these
+  ;; helpers retain/release managed fields exactly like generated constructors.
+  (func (export "make_record") (param $len i32) (param $ref_words i32) (result i32)
+    local.get $len
+    local.get $ref_words
+    call $record_new_i32
+  )
+
+  (func (export "make_enum") (param $tag i32) (param $len i32) (param $ref_words i32) (result i32)
+    local.get $tag
+    local.get $len
+    local.get $ref_words
+    call $enum_new_i32
+  )
+
+  (func (export "nominal_set_ref_word") (param $ptr i32) (param $word i32) (param $value i32) (result i32)
+    local.get $ptr
+    i32.const 24
+    i32.add
+    i32.load
+    local.get $word
+    i32.const 4
+    i32.mul
+    i32.add
+    local.get $value
+    i32.store
+    i32.const 0
+  )
+
+  (func (export "nominal_get") (param $ptr i32) (param $index i32) (result i32)
+    (local $len i32)
+    local.get $ptr
+    i32.load
+    local.set $len
+    local.get $index
+    i32.const 0
+    i32.lt_s
+    local.get $index
+    local.get $len
+    i32.ge_s
+    i32.or
+    if unreachable end
+    local.get $ptr
+    i32.const 16
+    i32.add
+    i32.load
+    local.get $index
+    i32.const 4
+    i32.mul
+    i32.add
+    i32.load
+  )
+
+  (func (export "nominal_set") (param $ptr i32) (param $index i32) (param $value i32) (result i32)
+    (local $len i32) (local $data i32) (local $ref_map i32)
+    (local $bit i32) (local $old i32)
+    local.get $ptr
+    i32.load
+    local.set $len
+    local.get $index
+    i32.const 0
+    i32.lt_s
+    local.get $index
+    local.get $len
+    i32.ge_s
+    i32.or
+    if unreachable end
+    local.get $ptr
+    i32.const 16
+    i32.add
+    i32.load
+    local.set $data
+    local.get $ptr
+    i32.const 24
+    i32.add
+    i32.load
+    local.set $ref_map
+    local.get $ref_map
+    i32.eqz
+    if
+    else
+      i32.const 1
+      local.get $index
+      i32.const 31
+      i32.and
+      i32.shl
+      local.set $bit
+      local.get $ref_map
+      local.get $index
+      i32.const 5
+      i32.shr_u
+      i32.const 4
+      i32.mul
+      i32.add
+      i32.load
+      local.get $bit
+      i32.and
+      i32.eqz
+      if
+      else
+        local.get $data
+        local.get $index
+        i32.const 4
+        i32.mul
+        i32.add
+        i32.load
+        local.set $old
+        local.get $old
+        if local.get $old call $rc_release drop end
+        local.get $value
+        if local.get $value call $rc_retain drop end
+      end
+    end
+    local.get $data
+    local.get $index
+    i32.const 4
+    i32.mul
+    i32.add
+    local.get $value
+    i32.store
+    i32.const 0
+  )
+
+  (func (export "enum_tag") (param $ptr i32) (result i32)
+    local.get $ptr
+    i32.const 20
+    i32.add
+    i32.load
+    i32.const 1447380020
+    i32.ne
+    if unreachable end
+    local.get $ptr
+    i32.const 28
+    i32.add
+    i32.load
+  )
+"#
+    } else {
+        ""
+    };
+
     let replacements = [
+        (";; __EMBED_NOMINAL_HELPERS__", embedding_nominal_helpers),
         (
             ";; __DBG_RC_GLOBALS__",
             if debug_rc_enabled {
@@ -11793,7 +11966,11 @@ fn compile_enum_constructor_func(
         if generic || is_ref_type(&field.typ) {
             out.push_str(&format!(
                 "    local.get {index}\n    call {}\n    drop\n",
-                if generic { "$rc_retain" } else { rc_retain_for_type(&field.typ) }
+                if generic {
+                    "$rc_retain"
+                } else {
+                    rc_retain_for_type(&field.typ)
+                }
             ));
         }
         out.push_str(&format!("    local.get $data\n    i32.const {}\n    i32.add\n    local.get {index}\n    i32.store\n", index * 4));
@@ -12184,7 +12361,11 @@ fn compile_record_constructor_func(record: &crate::types::RecordType) -> String 
             out.push_str(&format!(
                 "    local.get {}\n    call {}\n    drop\n",
                 index,
-                if generic { "$rc_retain" } else { rc_retain_for_type(&field.typ) }
+                if generic {
+                    "$rc_retain"
+                } else {
+                    rc_retain_for_type(&field.typ)
+                }
             ));
         }
         out.push_str(&format!(
@@ -16800,7 +16981,9 @@ fn compile_expr(node: &TypedExpression, ctx: &Ctx<'_>) -> Result<String, String>
                                 .and_then(packed_scalar_record_vector)
                                 .is_some()
                             {
-                                return Ok(format!("{xs}\ni32.const 0\ncall $vec_get_packed_record_i32"));
+                                return Ok(format!(
+                                    "{xs}\ni32.const 0\ncall $vec_get_packed_record_i32"
+                                ));
                             }
                             if static_proof_is_safe(
                                 crate::static_analysis::ProofKind::NonEmpty,
@@ -18728,11 +18911,13 @@ fn compile_program_to_wat_build_typed_with_opts(
             .ok_or_else(|| format!("Missing inferred type for module export '{name}'"))?;
         let (declared_params, declared_result) = function_parts(declared_type);
         if declared_params.is_empty()
-            || !declared_params.iter().all(is_supported_module_boundary_type)
+            || !declared_params
+                .iter()
+                .all(is_supported_module_boundary_type)
             || !is_supported_module_boundary_type(&declared_result)
         {
             return Err(format!(
-                "module export '{name}' has unsupported Rust/Wasm boundary type '{declared_type}'; select a monomorphic scalar/vector/tuple function or add a marshalling layer"
+                "module export '{name}' has unsupported Rust/Wasm boundary type '{declared_type}'; exports must be monomorphic and cannot contain functions"
             ));
         }
         let (params, result) = fn_sigs
@@ -19586,6 +19771,7 @@ fn compile_program_to_wat_build_typed_with_opts(
         &closure_defs,
         &apply_arities,
         typed_ast_uses_packed_scalar_record_vectors(typed_ast),
+        !requested_exports.is_empty(),
     );
     let (generic_runtime_body, apply_runtime_body) =
         split_generic_runtime_and_apply_runtime(&runtime_body);

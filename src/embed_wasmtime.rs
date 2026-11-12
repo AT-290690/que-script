@@ -20,8 +20,9 @@ type StringHostCallback = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sy
 /// `Dec` deliberately exposes Calque's current fixed-point storage value; the
 /// scale is a language/runtime detail, so applications that need decimal
 /// domain values should keep their own conversion policy at the edge.
-/// `EnumTag` is the runtime integer tag of a zero-payload enum variant.
-/// Variant-name metadata is not yet part of [`CompiledModule`].
+/// `EnumTag` is retained for the compact ABI of a zero-payload enum. Records
+/// and payload enums carry their nominal names and fields so Rust code can
+/// inspect and construct them without touching Calque linear memory.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     Unit,
@@ -30,6 +31,15 @@ pub enum Value {
     Bool(bool),
     Char(char),
     EnumTag(i32),
+    Record {
+        name: String,
+        fields: Vec<Value>,
+    },
+    Enum {
+        name: String,
+        variant: String,
+        fields: Vec<Value>,
+    },
     /// Calque `[Char]`. Calque currently treats strings as vectors of chars.
     String(String),
     Vector(Vec<Value>),
@@ -295,6 +305,39 @@ impl Instance {
             (Type::Bool, Value::Bool(value)) => Ok(i32::from(*value)),
             (Type::Char, Value::Char(value)) => Ok(*value as i32),
             (Type::Enum(enum_type), Value::EnumTag(value)) if !enum_type.boxed => Ok(*value),
+            (Type::Record(record), Value::Record { name, fields }) if name == &record.name => {
+                self.encode_nominal(None, &record.fields, fields)
+            }
+            (
+                Type::Enum(enum_type),
+                Value::Enum {
+                    name,
+                    variant,
+                    fields,
+                },
+            ) if name == &enum_type.name => {
+                let variants = enum_type.variants();
+                let (tag, definition) = variants
+                    .iter()
+                    .enumerate()
+                    .find(|(_, candidate)| candidate.name == *variant)
+                    .ok_or_else(|| {
+                        format!(
+                            "Calque enum '{}' has no variant '{}'",
+                            enum_type.name, variant
+                        )
+                    })?;
+                if enum_type.boxed {
+                    self.encode_nominal(Some(tag as i32), &definition.fields, fields)
+                } else if fields.is_empty() {
+                    Ok(tag as i32)
+                } else {
+                    Err(format!(
+                        "Calque immediate enum '{}' variant '{}' cannot carry fields",
+                        enum_type.name, variant
+                    ))
+                }
+            }
             (Type::List(inner), Value::String(value)) if matches!(**inner, Type::Char) => {
                 let chars = value.chars().map(Value::Char).collect::<Vec<_>>();
                 self.encode_vector(inner, &chars)
@@ -310,11 +353,8 @@ impl Instance {
                 }
                 self.encode_values_as_vector(types, values, true)
             }
-            (Type::Record(_) | Type::Var(_) | Type::Function(_, _), _) => Err(format!(
+            (Type::Var(_) | Type::Function(_, _), _) => Err(format!(
                 "Calque embedding cannot pass non-concrete type '{typ}'"
-            )),
-            (Type::Enum(enum_type), _) if enum_type.boxed => Err(format!(
-                "Calque embedding cannot yet pass payload enum type '{typ}'"
             )),
             _ => Err(format!(
                 "Calque value does not match expected type '{typ}': {value:?}"
@@ -325,6 +365,61 @@ impl Instance {
     fn encode_vector(&mut self, element_type: &Type, values: &[Value]) -> Result<i32, String> {
         let types = std::iter::repeat_n(element_type.clone(), values.len()).collect::<Vec<_>>();
         self.encode_values_as_vector(&types, values, is_managed_type(element_type))
+    }
+
+    fn encode_nominal(
+        &mut self,
+        tag: Option<i32>,
+        field_types: &[crate::types::RecordField],
+        fields: &[Value],
+    ) -> Result<i32, String> {
+        if fields.len() != field_types.len() {
+            return Err(format!(
+                "Calque nominal value expects {} field(s), got {}",
+                field_types.len(),
+                fields.len()
+            ));
+        }
+        let ref_words = nominal_ref_words(field_types);
+        let pointer = match tag {
+            Some(tag) => self.call_raw_i32(
+                "make_enum",
+                &[tag, field_types.len() as i32, ref_words.len() as i32],
+            )?,
+            None => self.call_raw_i32(
+                "make_record",
+                &[field_types.len() as i32, ref_words.len() as i32],
+            )?,
+        };
+        for (index, word) in ref_words.iter().enumerate() {
+            if let Err(error) =
+                self.call_raw_i32("nominal_set_ref_word", &[pointer, index as i32, *word])
+            {
+                let _ = self.release(pointer);
+                return Err(error);
+            }
+        }
+        for (index, (field, value)) in field_types.iter().zip(fields).enumerate() {
+            let encoded = match self.encode_value(&field.typ, value) {
+                Ok(encoded) => encoded,
+                Err(error) => {
+                    let _ = self.release(pointer);
+                    return Err(error);
+                }
+            };
+            if let Err(error) = self.call_raw_i32("nominal_set", &[pointer, index as i32, encoded])
+            {
+                if is_managed_type(&field.typ) {
+                    let _ = self.release(encoded);
+                }
+                let _ = self.release(pointer);
+                return Err(error);
+            }
+            if is_managed_type(&field.typ) {
+                let _ = self.release(encoded);
+            }
+        }
+        Ok(pointer)
     }
 
     fn encode_values_as_vector(
@@ -367,14 +462,25 @@ impl Instance {
             Type::Char => char::from_u32(raw as u32)
                 .map(Value::Char)
                 .ok_or_else(|| format!("Calque returned invalid Char code point {raw}")),
+            Type::Enum(enum_type) if !enum_type.boxed => Ok(Value::EnumTag(raw)),
             Type::Enum(enum_type) => {
-                if enum_type.boxed {
-                    Err(format!(
-                        "Calque embedding cannot yet decode payload enum type '{typ}'"
-                    ))
-                } else {
-                    Ok(Value::EnumTag(raw))
-                }
+                let tag = self.call_raw_i32("enum_tag", &[raw])?;
+                let variant = enum_type
+                    .variants()
+                    .get(tag as usize)
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!(
+                            "Calque returned invalid tag {tag} for enum '{}'",
+                            enum_type.name
+                        )
+                    })?;
+                let fields = self.decode_nominal_fields(&variant.fields, raw)?;
+                Ok(Value::Enum {
+                    name: enum_type.name.clone(),
+                    variant: variant.name,
+                    fields,
+                })
             }
             Type::List(inner) if matches!(**inner, Type::Char) => {
                 let values = self.decode_vector(inner, raw)?;
@@ -389,10 +495,29 @@ impl Instance {
             }
             Type::List(inner) => Ok(Value::Vector(self.decode_vector(inner, raw)?)),
             Type::Tuple(types) => Ok(Value::Tuple(self.decode_tuple(types, raw)?)),
-            Type::Record(_) | Type::Var(_) | Type::Function(_, _) => Err(format!(
+            Type::Record(record) => Ok(Value::Record {
+                name: record.name.clone(),
+                fields: self.decode_nominal_fields(&record.fields, raw)?,
+            }),
+            Type::Var(_) | Type::Function(_, _) => Err(format!(
                 "Calque embedding cannot decode non-concrete type '{typ}'"
             )),
         }
+    }
+
+    fn decode_nominal_fields(
+        &mut self,
+        field_types: &[crate::types::RecordField],
+        pointer: i32,
+    ) -> Result<Vec<Value>, String> {
+        field_types
+            .iter()
+            .enumerate()
+            .map(|(index, field)| {
+                self.call_raw_i32("nominal_get", &[pointer, index as i32])
+                    .and_then(|raw| self.decode_value(&field.typ, raw))
+            })
+            .collect()
     }
 
     fn decode_vector(&mut self, element_type: &Type, pointer: i32) -> Result<Vec<Value>, String> {
@@ -440,7 +565,21 @@ impl Instance {
 }
 
 fn is_managed_type(typ: &Type) -> bool {
-    matches!(typ, Type::List(_) | Type::Tuple(_))
+    matches!(typ, Type::List(_) | Type::Tuple(_) | Type::Record(_))
+        || matches!(typ, Type::Enum(enum_type) if enum_type.boxed)
+}
+
+fn nominal_ref_words(fields: &[crate::types::RecordField]) -> Vec<i32> {
+    let mut words = vec![0_i32; fields.len().div_ceil(32)];
+    for (index, field) in fields.iter().enumerate() {
+        if is_managed_type(&field.typ) {
+            words[index / 32] |= 1_i32 << (index % 32);
+        }
+    }
+    while words.last() == Some(&0) {
+        words.pop();
+    }
+    words
 }
 
 fn caller_call_i32(caller: &mut Caller<'_, ()>, export: &str, args: &[i32]) -> Result<i32, String> {
@@ -610,6 +749,114 @@ mod tests {
         assert_eq!(
             instance.call("duplicate", &[Value::Int(7)]),
             Ok(Value::Tuple(vec![Value::Int(7), Value::Int(8)]))
+        );
+    }
+
+    #[test]
+    fn typed_calls_round_trip_records_and_payload_enums() {
+        let engine = Engine::new().expect("Wasmtime engine should initialize");
+        let module = engine
+            .compile_module(
+                r#"
+                    (record Point x Int y Int)
+                    (enum Reply Empty (At point Point))
+
+                    (let shift
+                      (lambda point
+                        (Point (+ (Point/x point) 1)
+                               (+ (Point/y point) 2))))
+
+                    (let wrap (lambda point (At point)))
+
+                    (let unwrap
+                      (lambda reply
+                        (match reply
+                          Empty (Point 0 0)
+                          (At point) point)))
+                "#,
+                &["shift", "wrap", "unwrap"],
+                true,
+            )
+            .expect("module should compile");
+        let mut instance = engine
+            .instantiate(&module)
+            .expect("module should instantiate");
+
+        let point = Value::Record {
+            name: "Point".to_string(),
+            fields: vec![Value::Int(3), Value::Int(4)],
+        };
+        let shifted = Value::Record {
+            name: "Point".to_string(),
+            fields: vec![Value::Int(4), Value::Int(6)],
+        };
+        assert_eq!(
+            instance.call("shift", &[point.clone()]),
+            Ok(shifted.clone())
+        );
+
+        let wrapped = Value::Enum {
+            name: "Reply".to_string(),
+            variant: "At".to_string(),
+            fields: vec![point.clone()],
+        };
+        assert_eq!(instance.call("wrap", &[point.clone()]), Ok(wrapped.clone()));
+        assert_eq!(instance.call("unwrap", &[wrapped]), Ok(point));
+    }
+
+    #[test]
+    fn typed_calls_round_trip_parameterized_nominal_values_and_managed_fields() {
+        let engine = Engine::new().expect("Wasmtime engine should initialize");
+        let module = engine
+            .compile_module(
+                r#"
+                    (record Pair T K first T second K)
+                    (enum Maybe T Absent (Present value T))
+
+                    (let describe-pair
+                      (lambda pair
+                        (join ":"
+                          [(Integer->String (Pair/first pair))
+                           (Pair/second pair)])))
+
+                    (let consume
+                      (lambda value
+                        (match value
+                          Absent 0
+                          (Present item) (+ item 1))))
+
+                    (let increment (lambda value (Present (+ value 1))))
+                "#,
+                &["describe-pair", "consume", "increment"],
+                true,
+            )
+            .expect("module should compile");
+        let mut instance = engine
+            .instantiate(&module)
+            .expect("module should instantiate");
+
+        let pair = Value::Record {
+            name: "Pair".to_string(),
+            fields: vec![Value::Int(7), Value::String("Calque".to_string())],
+        };
+        assert_eq!(
+            instance.call("describe-pair", &[pair]),
+            Ok(Value::String("7:Calque".to_string()))
+        );
+
+        let some = Value::Enum {
+            name: "Maybe".to_string(),
+            variant: "Present".to_string(),
+            fields: vec![Value::Int(41)],
+        };
+        assert_eq!(instance.call("consume", &[some]), Ok(Value::Int(42)));
+        assert_eq!(
+            instance.call("increment", &[Value::Int(41)]),
+            Ok(Value::Enum {
+                name: "Maybe".to_string(),
+                variant: "Present".to_string(),
+                fields: vec![Value::Int(42)],
+            })
         );
     }
 }

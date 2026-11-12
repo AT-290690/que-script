@@ -300,11 +300,51 @@ The string callback is deliberately synchronous: Rust owns async work, awaits
 it at the application boundary, then calls Calque with completed data. Rich
 vector/tuple callbacks use the same planned ABI shape but are not exposed yet.
 
-The current typed value API intentionally does not yet marshal records,
-payload enums, tables, closures/functions, or enum names. A zero-payload enum
-can be passed as its runtime `Value::EnumTag(i32)` while enum-schema metadata
-is added to the module interface. Tables require a deliberate schema/ownership
-design rather than an implicit map conversion.
+The typed value API marshals records as `Value::Record { name, fields }` and
+payload enums as `Value::Enum { name, variant, fields }`, including nested
+nominal values. It intentionally does not yet marshal tables or
+closures/functions. A zero-payload enum may use its compact runtime
+`Value::EnumTag(i32)` form. Tables require a deliberate schema/ownership design
+rather than an implicit map conversion.
+
+For example, a Calque `Point` and a payload-bearing `Reply` are ordinary typed
+boundary values:
+
+```que
+(record Point x Int y Int)
+(enum Reply Empty (At point Point))
+
+(let move
+  (lambda point
+    (Point (+ (Point/x point) 1) (+ (Point/y point) 2))))
+
+(let reply (lambda point (At point)))
+```
+
+```rust
+let point = Value::Record {
+    name: "Point".into(),
+    fields: vec![Value::Int(3), Value::Int(4)],
+};
+assert_eq!(
+    instance.call("move", &[point.clone()])?,
+    Value::Record {
+        name: "Point".into(),
+        fields: vec![Value::Int(4), Value::Int(6)],
+    },
+);
+assert_eq!(
+    instance.call("reply", &[point])?,
+    Value::Enum {
+        name: "Reply".into(),
+        variant: "At".into(),
+        fields: vec![Value::Record {
+            name: "Point".into(),
+            fields: vec![Value::Int(3), Value::Int(4)],
+        }],
+    },
+);
+```
 
 The compiler returns a module interface containing each selected function's
 inferred Calque parameter and result types. It rejects a polymorphic function
