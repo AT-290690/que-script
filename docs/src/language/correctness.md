@@ -201,9 +201,12 @@ also produce `nil`. It is appropriate when the guarded operation is a mutation:
   (alter! total (+ total amount)))
 ```
 
-Debug execution additionally inserts runtime guards for configured checks;
-optimized execution assumes the program’s invariants. For this reason, first
-use `--debug`, address real warnings, then benchmark with `--opt`.
+Default execution (also available explicitly as `--checked`) optimizes the
+program while retaining runtime guards unless a static proof establishes that a
+particular bounds check is safe to remove. `--debug` uses that same checked
+mode and additionally prints static-analysis warnings. `--opt` assumes the
+program's invariants and disables the optional runtime guards; use it for
+benchmarking only after checked execution is clean.
 
 ## Termination
 

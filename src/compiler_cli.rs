@@ -97,14 +97,14 @@ fn help() -> &'static str {
     "que — Calque compiler, tooling, and runner
 
 Usage:
-  que <program.que> [program arguments...] [--opt|--debug] [--runtime <runtime>]
-  que run-wasi <program.que> [program arguments...] [--opt|--debug] [--runtime <runtime>]
-  que compile <program.que> [--opt] [--out <program.wasm>]
+  que <program.que> [program arguments...] [--checked|--opt|--debug] [--runtime <runtime>]
+  que run-wasi <program.que> [program arguments...] [--checked|--opt|--debug] [--runtime <runtime>]
+  que compile <program.que> [--checked|--opt|--debug] [--out <program.wasm>]
   que wat <program.que>
   que wat --eval <source>
-  que --eval <source> [program arguments...] [--opt|--debug]
+  que --eval <source> [program arguments...] [--checked|--opt|--debug]
   que <program.que> --emit <source|opt-source|wat|wasm|types> [--out <file>]
-  que explain <program.que> [--json] [--opt] [--out <file>]
+  que explain <program.que> [--json] [--checked|--opt|--debug] [--out <file>]
   que fmt <program.que> [--check|--stdout]
   que fmt --stdin
   que --lib <names|types|source> [pattern|name]
@@ -129,6 +129,12 @@ Running programs:
   PATH: Wasmtime (default), Wasmer, or iwasm/WAMR. Choose one with
   `--runtime <name-or-path>` or `QUE_WASM_RUNTIME`. Pass filesystem permissions
   to Calque with `--allow read`, `--allow write`, or `--allow all`.
+
+  The default is checked optimization: Calque applies normal optimizations, but
+  retains every runtime bounds, overflow, and division-by-zero check it cannot
+  prove redundant. `--checked` selects that mode explicitly. `--opt` is the
+  unchecked speed mode. `--debug` is checked optimization plus static-analysis
+  warnings.
 
 Learning:
   que --learn          Quick language reference, including enums and Tables.
@@ -469,6 +475,44 @@ fn take_flag(args: &mut Vec<String>, flag: &str) -> bool {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompileMode {
+    Checked,
+    Opt,
+    Debug,
+}
+
+fn take_compile_mode(args: &mut Vec<String>) -> Result<Option<CompileMode>, String> {
+    let checked = take_flag(args, "--checked");
+    let opt = take_flag(args, "--opt");
+    let debug = take_flag(args, "--debug");
+    let selected = checked as u8 + opt as u8 + debug as u8;
+    if selected > 1 {
+        return Err("choose only one of --checked, --opt, or --debug".to_string());
+    }
+    Ok(if checked {
+        Some(CompileMode::Checked)
+    } else if opt {
+        Some(CompileMode::Opt)
+    } else if debug {
+        Some(CompileMode::Debug)
+    } else {
+        None
+    })
+}
+
+fn configure_compile_mode(mode: Option<CompileMode>) {
+    match mode {
+        Some(CompileMode::Checked) => enable_checked(),
+        Some(CompileMode::Opt) => enable_opt(),
+        Some(CompileMode::Debug) => enable_debug(),
+        // Ordinary invocations are optimized and checked. Configuration in
+        // the caller's environment still wins, which keeps the QUE_* tuning
+        // variables useful for project and CI builds.
+        None => enable_checked_defaults(),
+    }
+}
+
 fn take_value(args: &mut Vec<String>, flag: &str) -> Result<Option<String>, String> {
     let Some(index) = args.iter().position(|arg| arg == flag) else {
         return Ok(None);
@@ -481,12 +525,46 @@ fn take_value(args: &mut Vec<String>, flag: &str) -> Result<Option<String>, Stri
     Ok(Some(value))
 }
 
-fn enable_opt() {
+fn enable_optimization_profile() {
     env::set_var("QUE_WASM_OPT", "speed");
     env::set_var("QUE_DEVIRTUALIZE", "aggressive");
     env::set_var("QUE_SMALL_SCALAR_INLINE_COST", "512");
     env::set_var("QUE_LOOP_UNROLL_MAX", "16");
     env::set_var("QUE_LOOP_UNROLL_COST", "2000");
+}
+
+fn enable_checked() {
+    enable_optimization_profile();
+    env::set_var("QUE_BOUNDS_CHECK", "1");
+    env::set_var("QUE_INT_OVERFLOW_CHECK", "1");
+    env::set_var("QUE_DEC_OVERFLOW_CHECK", "1");
+    env::set_var("QUE_DIV_ZERO_CHECK", "1");
+    // With bounds checks enabled, this removes only checks whose safety is
+    // established by the static proof pass; unknown accesses stay guarded.
+    env::set_var("QUE_OPT_PROOF_CODEGEN", "1");
+}
+
+fn set_env_default(name: &str, value: &str) {
+    if env::var_os(name).is_none() {
+        env::set_var(name, value);
+    }
+}
+
+fn enable_checked_defaults() {
+    set_env_default("QUE_WASM_OPT", "speed");
+    set_env_default("QUE_DEVIRTUALIZE", "aggressive");
+    set_env_default("QUE_SMALL_SCALAR_INLINE_COST", "512");
+    set_env_default("QUE_LOOP_UNROLL_MAX", "16");
+    set_env_default("QUE_LOOP_UNROLL_COST", "2000");
+    set_env_default("QUE_BOUNDS_CHECK", "1");
+    set_env_default("QUE_INT_OVERFLOW_CHECK", "1");
+    set_env_default("QUE_DEC_OVERFLOW_CHECK", "1");
+    set_env_default("QUE_DIV_ZERO_CHECK", "1");
+    set_env_default("QUE_OPT_PROOF_CODEGEN", "1");
+}
+
+fn enable_opt() {
+    enable_optimization_profile();
     env::set_var("QUE_BOUNDS_CHECK", "0");
     env::set_var("QUE_INT_OVERFLOW_CHECK", "0");
     env::set_var("QUE_DEC_OVERFLOW_CHECK", "0");
@@ -495,10 +573,7 @@ fn enable_opt() {
 }
 
 fn enable_debug() {
-    env::set_var("QUE_BOUNDS_CHECK", "1");
-    env::set_var("QUE_INT_OVERFLOW_CHECK", "1");
-    env::set_var("QUE_DEC_OVERFLOW_CHECK", "1");
-    env::set_var("QUE_DIV_ZERO_CHECK", "1");
+    enable_checked();
     env::set_var("QUEC_DEBUG_ANALYSIS", "1");
 }
 
@@ -622,8 +697,7 @@ fn write_output(path: Option<&str>, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn run_compile(mut args: Vec<String>, default: Option<EmitKind>) -> Result<(), String> {
-    let opt = take_flag(&mut args, "--opt");
-    let debug = take_flag(&mut args, "--debug");
+    let mode = take_compile_mode(&mut args)?;
     let wasi = take_flag(&mut args, "--wasi");
     if wasi {
         env::set_var("QUE_WASI_HOST", "1");
@@ -641,11 +715,7 @@ fn run_compile(mut args: Vec<String>, default: Option<EmitKind>) -> Result<(), S
     } else {
         default.ok_or_else(|| "missing --emit kind".to_string())?
     };
-    if opt {
-        enable_opt();
-    } else if debug {
-        enable_debug();
-    }
+    configure_compile_mode(mode);
     let path = args
         .first()
         .ok_or_else(|| "missing program path".to_string())?;
@@ -687,8 +757,7 @@ fn run_compile(mut args: Vec<String>, default: Option<EmitKind>) -> Result<(), S
 }
 
 fn run_wasi(mut args: Vec<String>) -> Result<(), String> {
-    let opt = take_flag(&mut args, "--opt");
-    let debug = take_flag(&mut args, "--debug");
+    let mode = take_compile_mode(&mut args)?;
     let no_result = take_flag(&mut args, "--no-result");
     let runtime = take_value(&mut args, "--runtime")?;
     let permissions = if let Some(index) = args.iter().position(|arg| arg == "--allow") {
@@ -708,7 +777,7 @@ fn run_wasi(mut args: Vec<String>) -> Result<(), String> {
         .first()
         .cloned()
         .ok_or_else(|| {
-            "run-wasi needs a Calque source file.\n\nUsage: que run-wasi <program.que> [program arguments...] [--opt|--debug] [--runtime <runtime>]\n\nNormally you can omit `run-wasi`: `que <program.que>` compiles and runs it with Wasmtime (or the runtime selected by --runtime / QUE_WASM_RUNTIME). Run `que --help` for all commands."
+            "run-wasi needs a Calque source file.\n\nUsage: que run-wasi <program.que> [program arguments...] [--checked|--opt|--debug] [--runtime <runtime>]\n\nNormally you can omit `run-wasi`: `que <program.que>` compiles and runs it with Wasmtime (or the runtime selected by --runtime / QUE_WASM_RUNTIME). Run `que --help` for all commands."
                 .to_string()
         })?;
     args.remove(0);
@@ -724,10 +793,15 @@ fn run_wasi(mut args: Vec<String>) -> Result<(), String> {
         "--out".to_string(),
         wasm.to_string_lossy().into_owned(),
     ];
-    if opt {
-        compile.push("--opt".to_string());
-    } else if debug {
-        compile.push("--debug".to_string());
+    if let Some(mode) = mode {
+        compile.push(
+            match mode {
+                CompileMode::Checked => "--checked",
+                CompileMode::Opt => "--opt",
+                CompileMode::Debug => "--debug",
+            }
+            .to_string(),
+        );
     }
     run_compile(compile, Some(EmitKind::Wasm))?;
     let grants_filesystem = permissions
@@ -759,7 +833,12 @@ fn run_wasi(mut args: Vec<String>) -> Result<(), String> {
     if output.status.success() {
         Ok(())
     } else {
-        Err(runtime_failure_message(&output, runtime, &path, debug))
+        Err(runtime_failure_message(
+            &output,
+            runtime,
+            &path,
+            !matches!(mode, Some(CompileMode::Opt)),
+        ))
     }
 }
 
@@ -861,11 +940,9 @@ fn write_runtime_output(output: &Output) -> Result<(), String> {
 fn run_explain(raw: &[String]) -> Result<(), String> {
     let mut args = raw.to_vec();
     let json = take_flag(&mut args, "--json");
-    let opt = take_flag(&mut args, "--opt");
+    let mode = take_compile_mode(&mut args)?;
     let out = take_value(&mut args, "--out")?;
-    if opt {
-        enable_opt();
-    }
+    configure_compile_mode(mode);
     let path = args
         .first()
         .ok_or_else(|| "explain requires a program path".to_string())?;
@@ -1013,6 +1090,22 @@ mod runtime_adapter_tests {
         assert!(error.contains("needs a Calque source file"), "{error}");
         assert!(error.contains("que <program.que>"), "{error}");
         assert!(error.contains("que --help"), "{error}");
+    }
+
+    #[test]
+    fn checked_is_the_explicit_safe_optimization_mode() {
+        let mut args = vec!["--checked".to_string(), "program.que".to_string()];
+        assert_eq!(
+            take_compile_mode(&mut args).unwrap(),
+            Some(CompileMode::Checked)
+        );
+        assert_eq!(args, ["program.que"]);
+
+        let mut no_flag = vec!["program.que".to_string()];
+        assert_eq!(take_compile_mode(&mut no_flag).unwrap(), None);
+
+        let mut conflicting = vec!["--checked".to_string(), "--opt".to_string()];
+        assert!(take_compile_mode(&mut conflicting).is_err());
     }
 
     #[test]

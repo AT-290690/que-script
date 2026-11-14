@@ -19,4 +19,5 @@ directory with GitHub Pages, Cloudflare Pages, or another static host.
 
 The compiler and bundled library are the source of truth. When changing a
 language feature or exported library API, update the relevant page here and
-validate the examples with `que --debug` and `que --opt`.
+validate the examples with default checked execution, `que --debug`, and
+`que --opt` where the example is intended to run without runtime safety guards.
