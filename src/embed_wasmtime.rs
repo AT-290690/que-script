@@ -668,6 +668,63 @@ mod tests {
     }
 
     #[test]
+    fn calque_extern_can_be_used_alongside_nominal_values() {
+        let mut engine = Engine::new().expect("Wasmtime engine should initialize");
+        engine.register_i32("app", "double", 1, |args| args[0] * 2);
+        let module = engine
+            .compile_module(
+                r#"
+                    (record Point x Int y Int)
+                    (enum Reply Empty (At point Point))
+                    (extern app double app/double! (Int -> Int))
+
+                    (let move
+                      (lambda point
+                        (Point (app/double! (Point/x point))
+                               (+ (Point/y point) 1))))
+
+                    (let reply (lambda point (At point)))
+                "#,
+                &["move", "reply"],
+                true,
+            )
+            .expect("module should compile");
+        let mut instance = engine
+            .instantiate(&module)
+            .expect("module should instantiate");
+        assert_eq!(
+            instance.call(
+                "move",
+                &[Value::Record {
+                    name: "Point".to_string(),
+                    fields: vec![Value::Int(3), Value::Int(4)],
+                }],
+            ),
+            Ok(Value::Record {
+                name: "Point".to_string(),
+                fields: vec![Value::Int(6), Value::Int(5)],
+            })
+        );
+        assert_eq!(
+            instance.call(
+                "reply",
+                &[Value::Record {
+                    name: "Point".to_string(),
+                    fields: vec![Value::Int(6), Value::Int(5)],
+                }],
+            ),
+            Ok(Value::Enum {
+                name: "Reply".to_string(),
+                variant: "At".to_string(),
+                fields: vec![Value::Record {
+                    name: "Point".to_string(),
+                    fields: vec![Value::Int(6), Value::Int(5)],
+                }],
+            })
+        );
+    }
+
+    #[test]
     fn calque_extern_can_call_a_registered_rust_string_function() {
         let mut engine = Engine::new().expect("Wasmtime engine should initialize");
         engine.register_string("app", "greet", |name| Ok(format!("hello, {name}")));
