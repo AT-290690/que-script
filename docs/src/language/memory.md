@@ -134,9 +134,11 @@ optimizer removes redundant retain/release pairs, transfers ownership of fresh
 values, and specializes known vector paths where it can. Use `que explain
 program.que --opt` when investigating retained/released work in a hot path.
 
-`--debug` and `--opt` use the same ownership semantics. Debug mode adds safety
-guards; optimized mode may remove proven-safe checks and redundant ownership
-traffic, but it never makes cycles valid.
+Default checked execution, `--debug`, and `--opt` use the same ownership
+semantics. Checked execution keeps safety guards except where the compiler can
+prove one redundant; debug mode also reports static-analysis warnings. `--opt`
+may remove the optional runtime guards and redundant ownership traffic, but it
+never makes cycles valid.
 
 The rule also matters at FFI boundaries. A custom Wasm host that constructs or
 retains Calque-managed values must obey the runtime ownership convention. Do
