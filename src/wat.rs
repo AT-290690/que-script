@@ -223,8 +223,16 @@ struct ClosureDef {
 #[derive(Clone, Default)]
 struct RcCycleCheckEnv {
     managed_roots: HashMap<String, String>,
+    /// A value can carry a closure indirectly: for example `[f]`, where `f`
+    /// captures a managed value.  This tracks the managed roots captured by
+    /// any closure reachable through a binding, not only bindings whose value
+    /// is itself a closure.
     closure_captures: HashMap<String, HashSet<String>>,
     storage_summaries: HashMap<String, StorageSummary>,
+    /// Parameters returned unchanged by a local helper.  It is deliberately a
+    /// may-summary: carrying a closure through an identity wrapper must not
+    /// erase the ownership evidence used by the cycle check.
+    return_params: HashMap<String, HashSet<usize>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2247,6 +2255,7 @@ fn expr_managed_root(node: &TypedExpression, env: &RcCycleCheckEnv) -> Option<St
 }
 
 fn closure_capture_roots(node: &TypedExpression, env: &RcCycleCheckEnv) -> Option<HashSet<String>> {
+    let can_carry_closure = node.typ.as_ref().is_some_and(is_managed_local_type);
     match &node.expr {
         Expression::Word(name) => env.closure_captures.get(name).cloned(),
         Expression::Apply(items) if matches!(items.first(), Some(Expression::Word(w)) if w == "lambda") =>
@@ -2277,8 +2286,191 @@ fn closure_capture_roots(node: &TypedExpression, env: &RcCycleCheckEnv) -> Optio
             }
             Some(roots)
         }
+        // Vectors and tuples own their elements.  Preserve a closure's
+        // captured roots while it is transported through either aggregate.
+        Expression::Apply(items) if matches!(items.first(), Some(Expression::Word(op)) if op == "vector" || op == "tuple") =>
+        {
+            let mut roots = HashSet::new();
+            for item in node.children.iter().skip(1) {
+                if let Some(captures) = closure_capture_roots(item, env) {
+                    roots.extend(captures);
+                }
+            }
+            Some(roots)
+        }
+        // Core `get` is receiver-first by the time this validation runs.  A
+        // value extracted from an aggregate may be one of its closures, so a
+        // conservative aggregate summary is exactly what we need here.
+        Expression::Apply(items)
+            if can_carry_closure
+                && matches!(items.first(), Some(Expression::Word(op)) if op == "get" || op == "fst" || op == "snd") =>
+        {
+            node.children
+                .get(1)
+                .and_then(|source| closure_capture_roots(source, env))
+        }
+        // These operations preserve values from an owned collection.  Their
+        // generic signatures do not say that their input is managed (for
+        // example `cdr : [T] -> [T]`), so the generic projection test below
+        // cannot recover this provenance by itself.
+        Expression::Apply(items)
+            if can_carry_closure
+                && matches!(items.first(), Some(Expression::Word(op)) if op == "cdr") =>
+        {
+            node.children
+                .get(1)
+                .and_then(|source| closure_capture_roots(source, env))
+        }
+        // A table lookup returns a value stored in its table.  The key is
+        // scalar and the table is data-last, so retain provenance from every
+        // argument rather than assuming the first argument is the receiver.
+        Expression::Apply(items)
+            if can_carry_closure
+                && matches!(items.first(), Some(Expression::Word(op)) if matches!(op.as_str(), "Table/get" | "Table/get*" | "Table/get-unsafe" | "Table/get/raw")) =>
+        {
+            let mut roots = HashSet::new();
+            for arg in node.children.iter().skip(1) {
+                if let Some(captures) = closure_capture_roots(arg, env) {
+                    roots.extend(captures);
+                }
+            }
+            Some(roots)
+        }
+        // `map` produces a new collection whose values may be closures from
+        // either its input or mapper.  This is deliberately a may-summary:
+        // rejecting a potential cycle is preferable to allowing an
+        // unreclaimable one in an RC-only runtime.
+        Expression::Apply(items)
+            if can_carry_closure
+                && matches!(items.first(), Some(Expression::Word(op)) if op == "map" || op == "map/i") =>
+        {
+            let mut roots = HashSet::new();
+            for arg in node.children.iter().skip(1) {
+                if let Some(captures) = closure_capture_roots(arg, env) {
+                    roots.extend(captures);
+                }
+            }
+            Some(roots)
+        }
+        Expression::Apply(items) if can_carry_closure => {
+            let Expression::Word(name) = items.first()? else {
+                return None;
+            };
+            // A locally declared identity/projection wrapper carries the
+            // exact provenance of the parameters it returns.
+            if let Some(params) = env.return_params.get(name) {
+                let mut roots = HashSet::new();
+                for index in params {
+                    if let Some(captures) = node
+                        .children
+                        .get(index + 1)
+                        .and_then(|arg| closure_capture_roots(arg, env))
+                    {
+                        roots.extend(captures);
+                    }
+                }
+                return Some(roots);
+            }
+            // Record accessors and the collection projections that remain as
+            // calls retain a managed component of their argument.  Do not
+            // apply this to arbitrary higher-order functions: e.g. `map` may
+            // consume a closure without storing it in its result.
+            let is_projection = node
+                .children
+                .first()
+                .and_then(|head| head.typ.as_ref())
+                .is_some_and(
+                    |typ| matches!(typ, Type::Function(input, _) if is_managed_local_type(input)),
+                );
+            if is_projection {
+                return node
+                    .children
+                    .iter()
+                    .skip(1)
+                    .find_map(|arg| closure_capture_roots(arg, env));
+            }
+            None
+        }
         _ => None,
     }
+}
+
+fn lambda_return_params(node: &TypedExpression) -> Option<HashSet<usize>> {
+    let Expression::Apply(items) = &node.expr else {
+        return None;
+    };
+    if !matches!(items.first(), Some(Expression::Word(word)) if word == "lambda") || items.len() < 3
+    {
+        return None;
+    }
+    let params = items[1..items.len() - 1]
+        .iter()
+        .enumerate()
+        .filter_map(|(index, param)| match param {
+            Expression::Word(name) => Some((name.as_str(), index)),
+            _ => None,
+        })
+        .collect::<HashMap<_, _>>();
+    fn returned_params(
+        node: &TypedExpression,
+        params: &HashMap<&str, usize>,
+        aliases: &mut HashMap<String, HashSet<usize>>,
+    ) -> Option<HashSet<usize>> {
+        match &node.expr {
+            Expression::Word(name) => aliases.get(name).cloned().or_else(|| {
+                params
+                    .get(name.as_str())
+                    .copied()
+                    .map(|index| HashSet::from([index]))
+            }),
+            Expression::Apply(items) if matches!(items.first(), Some(Expression::Word(word)) if word == "let" || word == "letrec" || word == "mut") => {
+                node.children
+                    .get(2)
+                    .and_then(|rhs| returned_params(rhs, params, aliases))
+            }
+            Expression::Apply(items) if matches!(items.first(), Some(Expression::Word(word)) if word == "do" || word == "block") =>
+            {
+                let mut scoped = aliases.clone();
+                let mut result = None;
+                for child in node.children.iter().skip(1) {
+                    result = returned_params(child, params, &mut scoped);
+                    if let Some(name) = typed_binding_name(child) {
+                        if let Some(rhs) = child.children.get(2) {
+                            if let Some(indices) = returned_params(rhs, params, &mut scoped) {
+                                scoped.insert(name, indices);
+                            } else {
+                                scoped.remove(&name);
+                            }
+                        }
+                    }
+                }
+                result
+            }
+            Expression::Apply(items) if matches!(items.first(), Some(Expression::Word(word)) if word == "if") =>
+            {
+                let mut roots = HashSet::new();
+                let mut found = false;
+                for branch in node.children.iter().skip(2).take(2) {
+                    if let Some(indices) = returned_params(branch, params, &mut aliases.clone()) {
+                        roots.extend(indices);
+                        found = true;
+                    }
+                }
+                found.then_some(roots)
+            }
+            Expression::Apply(items)
+                if node.typ.as_ref().is_some_and(is_managed_local_type)
+                    && matches!(items.first(), Some(Expression::Word(word)) if word == "get" || word == "fst" || word == "snd") =>
+            {
+                node.children
+                    .get(1)
+                    .and_then(|source| returned_params(source, params, aliases))
+            }
+            _ => None,
+        }
+    }
+
+    returned_params(node.children.last()?, &params, &mut HashMap::new())
 }
 
 fn typed_binding_name(node: &TypedExpression) -> Option<String> {
@@ -2398,6 +2590,12 @@ fn bind_rc_cycle_let(name: &str, rhs: &TypedExpression, env: &mut RcCycleCheckEn
         env.closure_captures.remove(name);
     }
 
+    if let Some(return_params) = lambda_return_params(rhs) {
+        env.return_params.insert(name.to_string(), return_params);
+    } else {
+        env.return_params.remove(name);
+    }
+
     match &rhs.expr {
         Expression::Word(alias) => {
             if let Some(summary) = storage_summary_for_name(alias, env) {
@@ -2431,6 +2629,26 @@ fn bind_rc_cycle_let(name: &str, rhs: &TypedExpression, env: &mut RcCycleCheckEn
     env.managed_roots.insert(name.to_string(), root);
 }
 
+fn remember_stored_capture(
+    target: &TypedExpression,
+    value: &TypedExpression,
+    env: &mut RcCycleCheckEnv,
+) {
+    let Expression::Word(name) = &target.expr else {
+        return;
+    };
+    let Some(captures) = closure_capture_roots(value, env) else {
+        return;
+    };
+    if captures.is_empty() {
+        return;
+    }
+    env.closure_captures
+        .entry(name.clone())
+        .or_default()
+        .extend(captures);
+}
+
 fn rc_cycle_error(op: &str, target_root: &str, value: &TypedExpression) -> String {
     format!(
         "compile-time RC cycle check: '{}' would store a closure that captures '{}' back into the same managed value: {}",
@@ -2442,6 +2660,15 @@ fn rc_cycle_error(op: &str, target_root: &str, value: &TypedExpression) -> Strin
 
 fn validate_no_rc_cycles(node: &TypedExpression) -> Result<(), String> {
     validate_no_rc_cycles_with_env(node, &mut RcCycleCheckEnv::default())
+}
+
+/// Ownership validation is a language safety check, not an implementation
+/// detail of WAT emission.  Keep it available to type-only clients (the CLI
+/// `--emit types` path, LSP, and the standalone AI checker) so a program is
+/// never reported as checked successfully and then rejected only by codegen.
+pub fn validate_rc_cycles_typed(node: &TypedExpression) -> Result<(), String> {
+    let lowered = lower_data_last_core_forms(node);
+    validate_no_rc_cycles(&lowered)
 }
 
 fn validate_no_rc_cycles_with_env(
@@ -2460,6 +2687,7 @@ fn validate_no_rc_cycles_with_env(
                         scoped.managed_roots.remove(&name);
                         scoped.closure_captures.remove(&name);
                         scoped.storage_summaries.remove(&name);
+                        scoped.return_params.remove(&name);
                     }
                 }
                 validate_no_rc_cycles_with_env(body, &mut scoped)?;
@@ -2505,6 +2733,7 @@ fn validate_no_rc_cycles_with_env(
                     return Err(rc_cycle_error("set!", &target_root, value));
                 }
             }
+            remember_stored_capture(target, value, env);
             Ok(())
         }
         Expression::Apply(items) => {
@@ -2525,6 +2754,7 @@ fn validate_no_rc_cycles_with_env(
                                 return Err(rc_cycle_error(name, &target_root, value));
                             }
                         }
+                        remember_stored_capture(target, value, env);
                     }
                 }
             }
@@ -15495,23 +15725,6 @@ fn abi_type_descriptor(typ: &Type) -> String {
     }
 }
 
-fn emit_type_descriptor(typ: &Type, vec_slot: usize, data_slot: usize) -> String {
-    let text = abi_type_descriptor(typ);
-    let mut out = vec![format!(
-        "i32.const {}\ni32.const 0\ncall $vec_new_i32\nlocal.set {vec_slot}\nlocal.get {vec_slot}\ni32.const 16\ni32.add\ni32.load\nlocal.set {data_slot}",
-        text.chars().count()
-    )];
-    for (idx, ch) in text.chars().enumerate() {
-        out.push(format!(
-            "local.get {data_slot}\ni32.const {}\ni32.add\ni32.const {}\ni32.store",
-            idx * 4,
-            u32::from(ch)
-        ));
-    }
-    out.push(format!("local.get {vec_slot}"));
-    out.join("\n")
-}
-
 fn wasi_serde_name(typ: &Type) -> String {
     abi_type_descriptor(typ)
         .as_bytes()
@@ -15934,9 +16147,7 @@ fn compile_serde_call(node: &TypedExpression, op: &str, ctx: &Ctx<'_>) -> Result
     }
 
     let arg_slot = ctx.tmp_i32;
-    let type_slot = ctx.tmp_i32 + 1;
-    let type_data_slot = ctx.tmp_i32 + 2;
-    let result_slot = ctx.tmp_i32 + 3;
+    let result_slot = ctx.tmp_i32 + 1;
     let nested_ctx = Ctx {
         fn_sigs: ctx.fn_sigs,
         fn_ids: ctx.fn_ids,
@@ -15954,14 +16165,14 @@ fn compile_serde_call(node: &TypedExpression, op: &str, ctx: &Ctx<'_>) -> Result
             .definitely_materialized_top_level_scalar_names,
         proven_scalar_index_loads: ctx.proven_scalar_index_loads,
         nonnegative_int_locals: ctx.nonnegative_int_locals,
-        tmp_i32: ctx.tmp_i32 + 4,
+        tmp_i32: ctx.tmp_i32 + 2,
     };
     let arg_code = compile_expr(arg, &nested_ctx)?;
-    // The serializer/deserializer is ordinary guest Wasm; it does not depend
-    // on WASI itself. Native wasm2c builds opt into it so records and payload
-    // enums use this one implementation rather than the old, narrower C host
-    // codec.
-    let guest_serde = wasi_bool("QUE_WASI_HOST") || parse_env_bool_like("QUE_GUEST_SERDE", false);
+    // Serialization is ordinary guest Wasm, not a WASI feature.  Keeping one
+    // codec for every target gives native wasm2c the same nominal record and
+    // payload-enum behavior as WASI, and avoids the old C host's narrower
+    // scalar/vector/tuple-only parser.
+    let guest_serde = true;
     if guest_serde && op == "serialize" {
         let release_arg = should_release_set_rhs(arg, ctx.lambda_bindings);
         let mut out = vec![
@@ -15995,29 +16206,7 @@ fn compile_serde_call(node: &TypedExpression, op: &str, ctx: &Ctx<'_>) -> Result
         out.push(format!("local.get {result_slot}"));
         return Ok(out.join("\n"));
     }
-    let type_code = emit_type_descriptor(value_type, type_slot, type_data_slot);
-    let host_name = if op == "serialize" {
-        "$__que_serialize"
-    } else {
-        "$__que_deserialize"
-    };
-    let release_arg = should_release_set_rhs(arg, ctx.lambda_bindings);
-    let mut out = vec![
-        format!("{arg_code}\nlocal.set {arg_slot}"),
-        format!("{type_code}\nlocal.set {type_slot}"),
-        format!(
-            "local.get {arg_slot}\nlocal.get {type_slot}\ncall {host_name}\nlocal.set {result_slot}"
-        ),
-        format!("local.get {type_slot}\ncall $rc_release_vec\ndrop"),
-    ];
-    if release_arg {
-        out.push(format!(
-            "local.get {arg_slot}\ncall {}\ndrop",
-            rc_release_for_opt_type(arg.typ.as_ref())
-        ));
-    }
-    out.push(format!("local.get {result_slot}"));
-    Ok(out.join("\n"))
+    unreachable!("serialize and deserialize always use the guest codec")
 }
 
 fn compile_call(node: &TypedExpression, op: &str, ctx: &Ctx<'_>) -> Result<String, String> {
@@ -16690,23 +16879,34 @@ fn compile_expr(node: &TypedExpression, ctx: &Ctx<'_>) -> Result<String, String>
                             Ok(format!("{len}\n{value}\ncall $vec_new_filled_i32"))
                         }
                         "__vec_store_i32" => {
+                            // The direct builder store reserves the next five
+                            // scratch slots for its pointer, index, value,
+                            // length, and destination address.  Its operands
+                            // may themselves be non-trivial expressions (for
+                            // example `(get i xs)`); compile those above the
+                            // reserved range so their temporary locals cannot
+                            // overwrite the builder's output pointer.
+                            let operand_ctx = Ctx {
+                                tmp_i32: ctx.tmp_i32 + 6,
+                                ..ctx.clone()
+                            };
                             let xs = compile_expr(
                                 node.children
                                     .get(1)
                                     .ok_or_else(|| "__vec_store_i32 missing vector".to_string())?,
-                                ctx,
+                                &operand_ctx,
                             )?;
                             let idx = compile_expr(
                                 node.children
                                     .get(2)
                                     .ok_or_else(|| "__vec_store_i32 missing index".to_string())?,
-                                ctx,
+                                &operand_ctx,
                             )?;
                             let value = compile_expr(
                                 node.children
                                     .get(3)
                                     .ok_or_else(|| "__vec_store_i32 missing value".to_string())?,
-                                ctx,
+                                &operand_ctx,
                             )?;
                             Ok(emit_direct_builder_scalar_store_i32(&xs, &idx, &value, ctx))
                         }
@@ -18364,6 +18564,11 @@ fn compile_program_to_wat_build_typed_with_opts(
     // Validate devirtualization mode early so invalid env values fail deterministically.
     let _ = devirtualize_mode_from_env()?;
     let tail_call_mode = tail_call_mode_from_env()?;
+    // Ownership-cycle rejection is a source-semantics check.  Optimizations
+    // such as identity-map elimination may erase the aggregate path that
+    // carried a captured closure, so validating only the optimized tree can
+    // accidentally turn a definite rejection into a leaking program.
+    validate_rc_cycles_typed(typed_ast)?;
     let optimized_typed_ast = if enable_optimizer {
         Some(crate::op::optimize_typed_ast(typed_ast))
     } else {
@@ -19344,16 +19549,6 @@ fn compile_program_to_wat_build_typed_with_opts(
         .chain(std::iter::once(main_code.as_str()))
         .collect::<Vec<_>>()
         .join("\n");
-    if generated_code.contains("call $__que_serialize") {
-        extern_imports.push_str(
-            "  (import \"host\" \"serialize\" (func $__que_serialize (param i32 i32) (result i32)))\n",
-        );
-    }
-    if generated_code.contains("call $__que_deserialize") {
-        extern_imports.push_str(
-            "  (import \"host\" \"deserialize\" (func $__que_deserialize (param i32 i32) (result i32)))\n",
-        );
-    }
     // WebAssembly requires every import to precede every function definition.
     if wasi_guard_diagnostics {
         extern_imports.push_str(&emit_wasi_guard_trap_runtime());
@@ -19415,8 +19610,9 @@ fn compile_program_to_wat_build_typed_with_opts(
             used_extern_defs.contains_key("read/lines!"),
         ));
     }
-    let guest_serde =
-        wasi_host || parse_env_bool_like("QUE_GUEST_SERDE", false) || native_result_serialize;
+    // See `compile_serde_call`: all targets use the guest codec.  Result
+    // rendering needs it for native wasm2c as well.
+    let guest_serde = true;
     if guest_serde
         && (wasi_prints_result
             || native_result_serialize
