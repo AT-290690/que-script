@@ -1173,6 +1173,29 @@ fn integer_interval_alternatives_at_depth(
                         .collect(),
                 ))
             }
+            [Expression::Word(op), numerator, divisor] if op == "%" => {
+                // Wasm signed remainder has the sign of its numerator.  A
+                // non-negative numerator therefore stays in 0..(|d|-1), a
+                // non-positive one stays in -(|d|-1)..0, and a mixed range
+                // can produce either. This is enough to retain facts such as
+                // `(% i 101) in 0..100` beneath a non-negative guard.
+                let numerator =
+                    integer_interval_alternatives_at_depth(numerator, state, expansion_depth)
+                        .unwrap_or_else(|| vec![IntInterval::I32]);
+                let divisor = integer_constant(divisor, state)?;
+                if divisor == 0 {
+                    return None;
+                }
+                Some(normalize_intervals(
+                    numerator
+                        .into_iter()
+                        .map(|range| {
+                            integer_remainder_interval(range, divisor)
+                                .expect("nonzero divisor has a remainder interval")
+                        })
+                        .collect(),
+                ))
+            }
             [Expression::Word(op), condition, consequent, alternate] if op == "if" => {
                 match predicate_truth(condition, state, 0) {
                     Some(true) => integer_interval_alternatives_at_depth(
@@ -1308,6 +1331,12 @@ fn integer_interval_at_depth(
                     max: a.max(b),
                 })
             }
+            [Expression::Word(op), numerator, divisor] if op == "%" => {
+                let numerator = integer_interval_at_depth(numerator, state, expansion_depth)
+                    .unwrap_or(IntInterval::I32);
+                let divisor = integer_constant(divisor, state)?;
+                integer_remainder_interval(numerator, divisor)
+            }
             [Expression::Word(op), condition, consequent, alternate] if op == "if" => {
                 match predicate_truth(condition, state, 0) {
                     Some(true) => integer_interval_at_depth(
@@ -1409,6 +1438,31 @@ fn integer_arithmetic_interval(
             }
         }
         _ => return None,
+    })
+}
+
+fn integer_remainder_interval(numerator: IntInterval, divisor: i32) -> Option<IntInterval> {
+    if divisor == 0 {
+        return None;
+    }
+    // Convert before taking the absolute value: abs(i32::MIN) is not an i32,
+    // while its magnitude is perfectly representable as i64.
+    let magnitude_minus_one = i64::from(divisor).abs() - 1;
+    Some(if numerator.min >= 0 {
+        IntInterval {
+            min: 0,
+            max: magnitude_minus_one,
+        }
+    } else if numerator.max <= 0 {
+        IntInterval {
+            min: -magnitude_minus_one,
+            max: 0,
+        }
+    } else {
+        IntInterval {
+            min: -magnitude_minus_one,
+            max: magnitude_minus_one,
+        }
     })
 }
 
@@ -2897,6 +2951,35 @@ fn counter_progress_sequence<'a>(
     )
 }
 
+/// A monotone update is only a termination measure while it remains ordinary
+/// signed-Int arithmetic.  Calque Int wraps, so `i = MAX; (++ i)` moves to
+/// MIN rather than toward an upper bound.  Keep the proof conservative when
+/// the path facts cannot prove every update remains in the i32 domain.
+fn counter_updates_are_i32_safe<'a>(
+    expressions: impl IntoIterator<Item = &'a Expression>,
+    name: &str,
+    facts: &AbstractState,
+) -> bool {
+    expressions.into_iter().all(|expression| {
+        let Expression::Apply(items) = expression else {
+            return true;
+        };
+        if matches!(items.first(), Some(Expression::Word(op)) if op == "lambda" || op == "letrec")
+        {
+            return true;
+        }
+        if let [Expression::Word(op), Expression::Word(target), value] = items.as_slice() {
+            if op == "alter!" && target == name {
+                return integer_interval(value, facts).is_some_and(|range| range.fits_i32());
+            }
+        }
+        items
+            .iter()
+            .skip(1)
+            .all(|child| counter_updates_are_i32_safe(std::iter::once(child), name, facts))
+    })
+}
+
 fn counter_path_progress(
     expr: &Expression,
     name: &str,
@@ -3242,7 +3325,10 @@ fn analyze_while_termination(
         }
         let progress = counter_progress_sequence(items.iter().skip(2), name, &loop_facts);
         let step = progress.direction;
+        let updates_are_i32_safe =
+            counter_updates_are_i32_safe(items.iter().skip(2), name, &loop_facts);
         let progresses = progress.must_update
+            && updates_are_i32_safe
             && counter_drives_condition_to(condition, name, step, false, &altered_names);
         let moves_away = progress.must_update
             && counter_drives_condition_to(condition, name, step, true, &altered_names);
@@ -5513,6 +5599,7 @@ fn collect_termination_findings(
                 let progress = counter_progress_sequence(items.iter().skip(2), name, &loop_facts);
                 let step = progress.direction;
                 (progress.must_update
+                    && counter_updates_are_i32_safe(items.iter().skip(2), name, &loop_facts)
                     && counter_drives_condition_to(condition, name, step, false, &altered_names))
                 .then(|| {
                     (
@@ -6714,6 +6801,20 @@ mod tests {
         assert!(!toward
             .iter()
             .any(|message| message.starts_with("termination:")));
+
+        // Int arithmetic wraps.  Although this syntactically increments i,
+        // its first update wraps from MAX to MIN, so it is not a valid
+        // monotone termination proof for an upper-bound guard.
+        let wrapping = diagnostics(
+            "(mut i 2147483647) (mut steps 0) (while (and (<= i 2147483647) (< steps 4)) (do (alter! i (+ i 1)) (alter! steps (+ steps 1))))",
+            3,
+        );
+        assert!(
+            wrapping
+                .iter()
+                .any(|message| message.contains("not guaranteed to move")),
+            "{wrapping:?}"
+        );
     }
 
     #[test]
@@ -7607,6 +7708,61 @@ mod tests {
             .contains("divisor may be zero"));
         assert!(analyze("(% 10 0)", 1).is_err());
         assert_eq!(analyze("(/ 10 2)", 1), Ok(()));
+    }
+
+    #[test]
+    fn modulo_intervals_bound_values_for_arithmetic_and_bounds() {
+        assert_eq!(
+            integer_remainder_interval(
+                IntInterval {
+                    min: 0,
+                    max: i32::MAX as i64,
+                },
+                101,
+            ),
+            Some(IntInterval { min: 0, max: 100 })
+        );
+        assert_eq!(
+            integer_remainder_interval(
+                IntInterval {
+                    min: i32::MIN as i64,
+                    max: -1,
+                },
+                -101,
+            ),
+            Some(IntInterval { min: -100, max: 0 })
+        );
+        assert_eq!(
+            integer_remainder_interval(IntInterval::I32, 101),
+            Some(IntInterval {
+                min: -100,
+                max: 100,
+            })
+        );
+
+        // The true branch establishes that `i` is non-negative, so `% i 2`
+        // is a valid index into this two-element vector.
+        assert_eq!(
+            analyze(
+                "(let lookup (lambda i (if (>= i 0) (get (% i 2) [10 20]) 0)))",
+                1,
+            ),
+            Ok(())
+        );
+
+        // Even with a signed, unknown input, `% i 101` is within -100..100.
+        // Multiplication by ten million therefore remains inside Int.
+        assert_eq!(
+            analyze("(let bounded (lambda i (* (% i 101) 10000000)))", 1),
+            Ok(())
+        );
+
+        let signed = report("(let lookup (lambda i (get (% i 2) [10 20])))", 1);
+        assert!(signed.proofs.iter().any(|proof| {
+            proof.kind == ProofKind::BoundsRead
+                && proof.status == ProofStatus::Unknown
+                && proof.expression == "(get (% i 2) (vector 10 20))"
+        }));
     }
 
     #[test]

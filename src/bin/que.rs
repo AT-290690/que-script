@@ -78,14 +78,14 @@ const STYLE: &str = r#"Calque style
 - Put caller-visible mutated collections last: (push! value xs), (set! index value xs).
 - Use block around branch-local and loop-local bindings.
 - Cache lengths and repeated computations in hot loops.
-- Use --debug while checking correctness and --opt for release execution.
+- The default (or --checked) mode is optimized and safe; use --debug for static-analysis warnings and --opt only after invariants are trusted.
 - Use ; use-strict-warnings! at the start of a file for LSP correctness warnings."#;
 
 const PITFALLS: &str = r#"Calque pitfalls
 
 - do sequences expressions but does not create a lexical scope; block does.
 - get is unchecked under --opt unless the compiler proves or you guard the index.
-- Int is signed i32; guard arithmetic in strict/debug code when overflow is possible.
+- Int is signed i32; default checked mode traps on overflow, while --opt assumes arithmetic invariants hold.
 - If a function mutates a caller-passed collection, that collection must be its final parameter.
 - deserialize needs a concrete expected type.
 - A partial application is a function value, so a missing argument can look like closure capture.
@@ -168,7 +168,7 @@ local function browse_library()
   end)
 end
 local modes={
-  QueRun={{'--opt'},true,''}, QueDebug={{'--debug'},true,''},
+  QueRun={{},true,''}, QueDebug={{'--debug'},true,''},
   QueWat={{'--opt','--emit','wat'},false,'wat'}, QueTypes={{'--opt','--emit','types'},false,'que'},
   QueExplain={{'__explain'},false,'markdown'}, QueSource={{'--opt','--emit','source'},false,'que'}}
 local keys={QueRun='r',QueDebug='d',QueWat='w',QueTypes='a',QueExplain='e',QueSource='z'}
