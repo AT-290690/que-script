@@ -728,6 +728,8 @@ fn run_compile(mut args: Vec<String>, default: Option<EmitKind>) -> Result<(), S
     }
     let typed =
         infer_program(&source, &merged).map_err(|error| source_error(&display_path, error))?;
+    crate::wat::validate_rc_cycles_typed(&typed)
+        .map_err(|error| source_error(&display_path, error))?;
     if env::var("QUEC_DEBUG_ANALYSIS").as_deref() == Ok("1") {
         emit_debug_analysis_warnings(&display_path, &source, &typed);
     }

@@ -754,7 +754,7 @@ xs)"#,
         let err = crate::wat::compile_program_to_wat(&wrapped)
             .expect_err("record-mediated RC cycle should fail at compile time");
         assert!(
-            err.contains("compile-time RC cycle check") && err.contains("set!"),
+            err.contains("compile-time RC cycle check") && err.contains("push!"),
             "expected record-mediated RC cycle error, got: {}",
             err
         );
@@ -2554,7 +2554,7 @@ xs)"#,
     }
 
     #[test]
-    fn test_serialize_inside_recursive_closure_is_a_direct_host_call_not_a_capture() {
+    fn test_serialize_inside_recursive_closure_uses_guest_codec_not_a_capture() {
         let wat = compile_std_program_to_wat(
             r#"
 (let search! (lambda (xs target)
@@ -2573,7 +2573,7 @@ xs)"#,
             false,
         );
 
-        assert!(wat.contains("call $__que_serialize"));
+        assert!(wat.contains("call $__wasi_serialize_"));
         assert!(!wat.contains("Unsupported closure capture 'serialize'"));
     }
 
@@ -5167,6 +5167,40 @@ out"#,
             "expected append-style scalar builder to be removed, got: {}",
             optimized_lisp
         );
+    }
+
+    #[test]
+    fn test_function_scalar_builder_keeps_output_pointer_while_compiling_indexed_value() {
+        // The exact-size scalar-builder optimization uses temporary locals for
+        // its output pointer and store address.  Its value expression may
+        // itself need compiler scratch locals, as `(get i xs)` does here.
+        // Those two sets of temporaries must never overlap.
+        let source = r#"(do
+            (let take-n
+              (lambda n xs
+                (do
+                  (let out [])
+                  (mut i 0)
+                  (while (< i n)
+                    (push! (get i xs) out)
+                    (++ i))
+                  out)))
+            (take-n 2 [1 2 3]))"#;
+
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(run_program_output_with_std_and_opts(source, true), "[1 2]");
+    }
+
+    #[test]
+    fn test_range_empty_and_reversed_intervals_are_empty() {
+        let source = r#"[(length (range 5 4))
+                         (length (range/exclusive 5 5))
+                         (length (range/exclusive 5 4))
+                         (length (range 0 -1))
+                         (length (range/exclusive 0 0))]"#;
+
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(run_program_output_with_std_and_opts(source, true), "[0 0 0 0 0]");
     }
 
     #[test]
@@ -8092,6 +8126,30 @@ parse-value"#;
     }
 
     #[test]
+    fn test_wasm_lsp_diagnostics_rejects_indirect_rc_cycle() {
+        let source = r#"
+            (let callbacks [])
+            (let f (lambda () (length callbacks)))
+            (let temporary [f])
+            (push! (get 0 temporary) callbacks)
+        "#;
+        let diagnostics_json = crate::wasm_api::lsp_diagnostics(source.to_string());
+        let diagnostics: serde_json::Value = serde_json::from_str(&diagnostics_json)
+            .expect("diagnostics response should be valid JSON");
+        let has_cycle_error = diagnostics.as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item.get("message")
+                    .and_then(|value| value.as_str())
+                    .is_some_and(|message| message.contains("compile-time RC cycle check"))
+            })
+        });
+        assert!(
+            has_cycle_error,
+            "expected LSP to report the ownership-cycle error, got: {diagnostics_json}"
+        );
+    }
+
+    #[test]
     fn test_wasm_lsp_diagnostics_collects_independent_top_level_type_errors() {
         let source = r#"
             (let first (+ true 1))
@@ -8699,8 +8757,8 @@ parse-value"#;
             .expect("program should compile");
 
         let serialize_pos = wat
-            .find("call $__que_serialize")
-            .expect("expected serialize host call");
+            .find("call $__wasi_serialize_")
+            .expect("expected serialize guest-codec call");
         let print_pos = wat[serialize_pos..]
             .find("call $v_print_bang")
             .map(|pos| serialize_pos + pos)
@@ -12661,9 +12719,158 @@ consume!
         let err = crate::wat::compile_program_to_wat(&wrapped)
             .expect_err("cycle-forming push! should fail at compile time");
         assert!(
-            err.contains("compile-time RC cycle check") && err.contains("set!"),
-            "expected RC cycle compile error after push! canonicalizes to set!, got: {}",
+            err.contains("compile-time RC cycle check") && err.contains("push!"),
+            "expected source-level push! RC cycle error, got: {}",
             err
+        );
+    }
+
+    #[test]
+    fn test_wat_rejects_closure_cycle_hidden_by_aggregate_projection_or_identity_return() {
+        for program in [
+            r#"(do
+                (let callbacks [])
+                (let f (lambda () (length callbacks)))
+                (let temporary [f])
+                (push! (get 0 temporary) callbacks)
+                0)"#,
+            r#"(do
+                (let callbacks [])
+                (let f (lambda () (length callbacks)))
+                (let identity (lambda x x))
+                (push! (identity f) callbacks)
+                0)"#,
+            r#"(do
+                (record Holder callback (() -> Int))
+                (let callbacks [])
+                (let f (lambda () (length callbacks)))
+                (let holder (Holder f))
+                (push! (Holder/callback holder) callbacks)
+                0)"#,
+            r#"(do
+                (let callbacks [])
+                (let f (lambda () (length callbacks)))
+                (let temporary (Table/new))
+                (Table/set! "callback" f temporary)
+                (push! (Table/get-unsafe "callback" temporary) callbacks)
+                0)"#,
+            r#"(do
+                (let callbacks [])
+                (let f (lambda () (length callbacks)))
+                (let bag (map (lambda (x) x) [f]))
+                (push! (get 0 bag) callbacks)
+                0)"#,
+            r#"(do
+                (let callbacks [])
+                (let f (lambda () (length callbacks)))
+                (let bag [(lambda () 0) f])
+                (push! (get 0 (cdr bag)) callbacks)
+                0)"#,
+        ] {
+            let std_ast = crate::baked::load_ast();
+            let wrapped = match std_ast {
+                crate::parser::Expression::Apply(items) => {
+                    crate::parser::merge_std_and_program(program, items[1..].to_vec())
+                        .expect("program should merge with std")
+                }
+                _ => panic!("std ast should be (do ...)"),
+            };
+            let err = crate::wat::compile_program_to_wat(&wrapped)
+                .expect_err("indirect RC cycle should fail at compile time");
+            assert!(
+                err.contains("compile-time RC cycle check"),
+                "expected RC cycle diagnostic, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_wat_rejects_cycle_inside_function_before_identity_map_optimization() {
+        let program = r#"(do
+            (let make (lambda ()
+                (let callbacks [])
+                (let f (lambda () (length callbacks)))
+                (let bag (map (lambda (x) x) [f]))
+                (push! (get 0 bag) callbacks)
+                (length callbacks)))
+            (make))"#;
+        let std_ast = crate::baked::load_ast();
+        let wrapped = match std_ast {
+            crate::parser::Expression::Apply(items) => {
+                crate::parser::merge_std_and_program(program, items[1..].to_vec())
+                    .expect("program should merge with std")
+            }
+            _ => panic!("std ast should be (do ...)"),
+        };
+        for optimize in [false, true] {
+            let err = crate::wat::compile_program_to_wat_with_opts(&wrapped, optimize)
+                .expect_err("function-local map cycle should fail before optimization");
+            assert!(
+                err.contains("compile-time RC cycle check"),
+                "expected RC cycle diagnostic with optimize={optimize}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_wasm_api_rejects_cycle_inside_function_before_identity_map_optimization() {
+        let program = r#"(let make (lambda ()
+            (let callbacks [])
+            (let f (lambda () (length callbacks)))
+            (let bag (map (lambda (x) x) [f]))
+            (push! (get 0 bag) callbacks)
+            (length callbacks)))
+        (make)"#;
+        let ptr = crate::wasm_api::wat(program.to_string());
+        let len = crate::wasm_api::get_output_len();
+        let output = unsafe {
+            std::str::from_utf8(std::slice::from_raw_parts(ptr, len))
+                .expect("Wasm API output should be UTF-8")
+        };
+        assert!(
+            output.contains("compile-time RC cycle check"),
+            "expected Wasm API compilation to reject the cycle, got: {output}"
+        );
+    }
+
+    #[test]
+    fn test_ai_diagnostics_strictly_rejects_unclosed_source() {
+        let source = "(let greeting \"hello)";
+        let ptr = crate::wasm_api::ai_diagnostics(source.to_string());
+        let len = crate::wasm_api::get_output_len();
+        let output = unsafe {
+            std::str::from_utf8(std::slice::from_raw_parts(ptr, len))
+                .expect("AI diagnostics output should be UTF-8")
+        };
+        let diagnostics: serde_json::Value =
+            serde_json::from_str(output).expect("AI diagnostics should be JSON");
+        assert!(
+            diagnostics
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| {
+                    item["severity"] == "error"
+                        && item["message"]
+                            .as_str()
+                            .is_some_and(|message| message.contains("unclosed_string_literal"))
+                })),
+            "strict AI diagnostics should reject incomplete source, got: {output}"
+        );
+    }
+
+    #[test]
+    fn test_ai_wasi_wat_enforces_print_capability() {
+        let ptr = crate::wasm_api::ai_wasi_wat(
+            "(print! \"capability test\")".to_string(),
+            "none".to_string(),
+        );
+        let len = crate::wasm_api::get_output_len();
+        let output = unsafe {
+            std::str::from_utf8(std::slice::from_raw_parts(ptr, len))
+                .expect("AI WASI output should be UTF-8")
+        };
+        assert!(
+            output.contains("print! requires --allow print"),
+            "AI WASI compilation must reject print! without permission, got: {output}"
         );
     }
 

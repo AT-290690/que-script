@@ -244,6 +244,14 @@ fn analyze_document_text(text: &str, core: &WasmLspCore) -> DocAnalysis {
         user_form_count,
     ) {
         Ok((_typ, typed)) => {
+            // `wasm_api` also builds into the small baked-library tool, which
+            // intentionally excludes the WAT compiler.  Ownership validation
+            // is available in every compiler-bearing host (CLI, LSP/AI Wasm),
+            // while that minimal build retains type-only analysis.
+            #[cfg(feature = "compiler")]
+            if let Err(error) = crate::wat::validate_rc_cycles_typed(&typed) {
+                diagnostics.extend(make_error_diagnostic(text, error, None, None));
+            }
             if native_core::lsp_static_analysis_enabled(text) {
                 let analysis_form_count = native_core::desugared_user_form_count(&analysis_source)
                     .unwrap_or(user_form_count);
@@ -1089,7 +1097,20 @@ pub fn ai_format(program: String) -> *const u8 {
 #[cfg(feature = "compiler")]
 #[wasm_bindgen]
 pub fn ai_diagnostics(text: String) -> *const u8 {
-    let result = lsp_diagnostics(text);
+    // `lsp_diagnostics` deliberately repairs incomplete source so an editor
+    // can still offer useful hovers and completions while a user is midway
+    // through typing a form.  The standalone runner's `check` command is a
+    // CI-style operation, though: it must not report an unterminated source
+    // file as valid merely because the LSP can recover enough of it to infer
+    // partial types.  Parse strictly first, then use the normal LSP analysis
+    // only for syntactically complete programs.
+    let parse_error =
+        with_lsp_core(|core| parser::merge_std_and_program(&text, core.std_defs.clone()).err());
+    let result = match parse_error {
+        Some(error) => serde_json::to_string(&make_error_diagnostic(&text, error, None, None))
+            .unwrap_or_else(|_| "[]".to_string()),
+        None => lsp_diagnostics(text),
+    };
     write_to_output(&result)
 }
 
@@ -1307,6 +1328,10 @@ pub fn ai_explain(program: String) -> *const u8 {
 #[wasm_bindgen]
 pub fn ai_wasi_wat(program: String, allow: String) -> *const u8 {
     let _host = wat::scoped_wasi_override("QUE_WASI_HOST", "1");
-    let _allow = wat::scoped_wasi_override("QUE_ALLOW", &allow);
+    // Keep this key aligned with `wasi_allow`.  The old `QUE_ALLOW` spelling
+    // was not a recognized scoped override, so standalone hosts silently
+    // compiled every WASI capability even when their `--allow` list omitted
+    // it.
+    let _allow = wat::scoped_wasi_override("QUE_WASI_ALLOW", &allow);
     wat(program)
 }
