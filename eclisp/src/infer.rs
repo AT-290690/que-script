@@ -26,7 +26,11 @@ pub enum TypeErrorVariant {
 #[derive(Clone, Debug)]
 pub struct TypeError {
     pub variant: TypeErrorVariant,
-    pub expr: Vec<crate::parser::Expression>,
+    // A wide call can produce one constraint per argument.  Keep one shared
+    // copy of its source expression rather than cloning the entire call for
+    // every constraint; this matters for generated expressions such as a
+    // several-hundred-argument `+` while retaining the full error snippet.
+    pub expr: Arc<[crate::parser::Expression]>,
     pub scope: Option<InferErrorScope>,
 }
 
@@ -2155,6 +2159,18 @@ impl InferenceContext {
     }
 
     pub fn type_error(&self, variant: TypeErrorVariant, expr: Vec<Expression>) -> TypeError {
+        TypeError {
+            variant,
+            expr: Arc::from(expr),
+            scope: self.current_error_scope(),
+        }
+    }
+
+    fn type_error_shared(
+        &self,
+        variant: TypeErrorVariant,
+        expr: Arc<[Expression]>,
+    ) -> TypeError {
         TypeError {
             variant,
             expr,
@@ -4738,6 +4754,9 @@ fn infer_function_call(exprs: &[Expression], ctx: &mut InferenceContext) -> Resu
     }
     let func_expr = &exprs[0];
     let args = &exprs[1..];
+    // One call-site source is attached to every argument constraint.  Sharing
+    // it prevents O(arguments²) expression cloning for wide generated calls.
+    let call_source: Arc<[Expression]> = Arc::from(exprs);
 
     let mut func_type = infer_expr(func_expr, ctx)?;
     // TODO: remove repetitive logic for 0 args and +=1 args
@@ -4796,7 +4815,10 @@ fn infer_function_call(exprs: &[Expression], ctx: &mut InferenceContext) -> Resu
                 ctx.add_constraint(
                     *param_ty.clone(),
                     arg_type,
-                    ctx.type_error(TypeErrorVariant::CallArg(arg_idx + 1), exprs.to_vec()),
+                    ctx.type_error_shared(
+                        TypeErrorVariant::CallArg(arg_idx + 1),
+                        call_source.clone(),
+                    ),
                 );
                 func_type = *ret_ty;
             }
@@ -5015,6 +5037,21 @@ pub fn infer_with_builtins_typed_lsp_all(
     (env, init_id): (TypeEnv, u64),
     user_form_count: usize,
 ) -> Result<(Type, TypedExpression), Vec<InferErrorInfo>> {
+    // The recovery mode checkpoints the complete inference context at every
+    // user top-level form so it can continue after an error and report
+    // independent diagnostics.  That is valuable for a broken editor buffer,
+    // but quadratic in a large *valid* file.  Check the overwhelmingly common
+    // valid case with ordinary inference first; only pay for recovery when
+    // there is actually an error to recover from.
+    if let Ok(result) = infer_with_builtins_typed_internal(
+        expr,
+        (env.clone(), init_id),
+        Some(user_form_count),
+        false,
+    ) {
+        return Ok(result);
+    }
+
     infer_with_builtins_typed_internal(expr, (env, init_id), Some(user_form_count), true)
         .map_err(|errors| errors.errors)
 }

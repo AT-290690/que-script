@@ -134,14 +134,16 @@ que test .
 For a single file:
 
 ```bash
-que program.que --debug
+que program.que
 que program.que --opt
 ```
 
-`--debug` enables runtime safety guards and reports static-analysis findings.
-`--opt` enables aggressive optimizations and disables the optional runtime
-integer-overflow, division-by-zero, and vector-bounds guards. Develop with
-`--debug`; use `--opt` after the program's invariants are trusted.
+The default (and explicit `--checked`) mode enables normal optimizations while
+retaining every runtime vector-bounds, integer/decimal-overflow, and
+division-by-zero guard that the compiler cannot prove redundant. `--debug`
+uses the same checked compilation mode and additionally reports
+static-analysis findings. `--opt` is the unchecked speed mode; use it after
+the program's invariants are trusted.
 
 Evaluate a short expression without creating a file:
 

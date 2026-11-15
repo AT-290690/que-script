@@ -134,25 +134,36 @@
       (Some (get normalized xs))
       None)))
 
-(let range (lambda start end (do
-     (let out [ start ])
-     (mut i (+ start 1))
-     (while (<= i end) (do
-        (set! (length out) i out)
-        (alter! i (+ i 1))))
-     out)))
+(let range (lambda start end
+  (if (> start end)
+      []
+      (do
+        (let out [ start ])
+        (mut i start)
+        ; Increment only while i < end, so i never wraps past Int's maximum.
+        (while (< i end) (do
+          (++ i)
+          (set! (length out) i out)))
+        out))))
 
 (let range/inclusive range)
 
-(let range/exclusive (lambda start end (range start (- end 1))))
+(let range/exclusive (lambda start end
+  ; This guard also makes (- end 1) safe at Int's minimum value.
+  (if (>= start end)
+      []
+      (range start (- end 1)))))
 
-(let range/dec (lambda start end (do
-     (let out [ (Int->Dec start) ])
-     (mut i (+ start 1))
-     (while (<= i end) (do
-        (set! (length out) (Int->Dec i) out)
-        (alter! i (+ i 1))))
-     out)))
+(let range/dec (lambda start end
+  (if (> start end)
+      []
+      (do
+        (let out [ (Int->Dec start) ])
+        (mut i start)
+        (while (< i end) (do
+          (++ i)
+          (set! (length out) (Int->Dec i) out)))
+        out))))
 
  (let ones/dec (lambda n (do
      (let out [])

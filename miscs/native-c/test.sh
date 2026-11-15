@@ -6,6 +6,11 @@ repo="$(CDPATH= cd -- "$here/../.." && pwd)"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/que-native-c.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT INT TERM
 
+# This is a repository regression suite: compile the checked-out source rather
+# than accidentally exercising an older `que` installed elsewhere on PATH.
+(cd "$repo" && cargo build --quiet --bin que)
+export QUE_COMPILER="$repo/target/debug/que"
+
 cat > "$tmp/pure.que" <<'EOF'
 {true [1 2 3] "hello"}
 EOF
@@ -41,6 +46,16 @@ cat > "$tmp/payload-serde.que" <<'EOF'
 EOF
 "$repo/scripts/compile-native-c.sh" "$tmp/payload-serde.que" "$tmp/payload-serde" >/dev/null
 test "$("$tmp/payload-serde/main")" = '"Tree{ Node 4 Tree{ Empty } Tree{ Empty } }"'
+
+cat > "$tmp/nominal-serde.que" <<'EOF'
+(record Point x Int y Int)
+(let encoded (serialize (Point 17 22)))
+(sig decoded Point)
+(let decoded (deserialize encoded))
+(serialize decoded)
+EOF
+"$repo/scripts/compile-native-c.sh" "$tmp/nominal-serde.que" "$tmp/nominal-serde" >/dev/null
+test "$("$tmp/nominal-serde/main")" = '"Point{ x 17 y 22}"'
 
 cat > "$tmp/stream.txt" <<'EOF'
 abcdef
