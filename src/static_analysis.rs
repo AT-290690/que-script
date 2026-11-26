@@ -114,13 +114,22 @@ pub struct StaticAnalysisReport {
 
 #[derive(Default)]
 struct AnalysisSink {
-    diagnostics: Vec<String>,
+    diagnostics: Vec<PendingDiagnostic>,
     bounds_proofs: Vec<BoundsProof>,
     proofs: Vec<StaticProof>,
     capture_proofs: bool,
     suppress_output: bool,
     user_form_index: usize,
     next_operation_index: usize,
+}
+
+#[derive(Clone, Debug)]
+struct PendingDiagnostic {
+    message: String,
+    /// Which same-text operation inside this top-level form raised the
+    /// diagnostic. This is presentation metadata: it lets the LSP select one
+    /// source range when `(car xs)` appears more than once.
+    source_occurrence: Option<usize>,
 }
 
 impl AnalysisSink {
@@ -294,6 +303,19 @@ struct AbstractState {
     product_lower_safe: HashSet<(String, String)>,
     fixed_lengths: HashMap<String, usize>,
     minimum_lengths: HashMap<String, usize>,
+    /// Minimum length guaranteed for every direct element of a collection.
+    /// This is a refinement carried by collection-producing operations such as
+    /// `filter`: it is distinct from the length of the collection itself.
+    element_minimum_lengths: HashMap<String, usize>,
+    /// A selected element aliases an element in its parent collection.  If the
+    /// selected value is mutated, the parent's element refinement is no longer
+    /// valid.  Keys and values use canonical access identities.
+    element_parents: HashMap<String, String>,
+    /// Names whose filtering contract comes from the bundled library. This is
+    /// deliberately seeded only after library forms have been analysed, then
+    /// removed on a user/local rebinding so a shadowed `filter` cannot create
+    /// an unsound refinement.
+    trusted_filter_names: HashSet<String>,
     length_sources: HashMap<String, String>,
     /// Value-numbering table for immutable aliases and projected vectors.
     /// The canonical expression is the symbolic identity used by proofs.
@@ -301,6 +323,28 @@ struct AbstractState {
     /// Symbolic values for immutable scalar bindings. This lets a guard on an
     /// expression prove an access through a later `let` bound to that expression.
     scalar_aliases: HashMap<String, String>,
+    /// A compile-time-known Boolean stored in an immutable binding.  This is
+    /// intentionally a value, not an alias: `(let saved flag)` snapshots the
+    /// value of `flag` at that point, just as it does for an Int.
+    boolean_constants: HashMap<String, bool>,
+    /// An immutable Boolean can also retain its predicate relationship until
+    /// one of the collections it observed is mutated.
+    boolean_conditions: HashMap<String, String>,
+    boolean_condition_dependencies: HashMap<String, HashSet<String>>,
+    /// Immutable function-value bindings, retained only to analyse a later
+    /// higher-order call.  This is separate from ordinary value aliases:
+    /// function values retain their identity, while scalar `let` bindings
+    /// retain their evaluated value.
+    callable_aliases: HashMap<String, String>,
+    /// Names whose storage can change after a binding.  This distinguishes an
+    /// immutable symbolic alias from `(let snapshot mutable-name)`, which is
+    /// an eagerly evaluated scalar snapshot.
+    mutable_bindings: HashSet<String>,
+    /// Direct call-summary expansion is a user-program diagnostic feature.
+    /// The bundled library has already been checked when its forms are
+    /// processed, so recursively re-expanding its convenience wrappers at
+    /// every internal call only duplicates work.
+    call_summaries_enabled: bool,
     guard_summaries: HashMap<String, GuardSummary>,
     predicate_summaries: HashMap<String, PredicateSummary>,
     value_summaries: HashMap<String, ValueSummary>,
@@ -363,6 +407,22 @@ fn join_states(left: &AbstractState, right: &AbstractState) -> AbstractState {
                 .map(|right_min| (name.clone(), (*left_min).min(*right_min)))
         })
         .collect();
+    let element_minimum_lengths = left
+        .element_minimum_lengths
+        .iter()
+        .filter_map(|(name, left_minimum)| {
+            right
+                .element_minimum_lengths
+                .get(name)
+                .map(|right_minimum| (name.clone(), (*left_minimum).min(*right_minimum)))
+        })
+        .collect();
+    let element_parents = left
+        .element_parents
+        .iter()
+        .filter(|(child, parent)| right.element_parents.get(*child) == Some(*parent))
+        .map(|(child, parent)| (child.clone(), parent.clone()))
+        .collect();
     let aliases = left
         .aliases
         .iter()
@@ -373,6 +433,30 @@ fn join_states(left: &AbstractState, right: &AbstractState) -> AbstractState {
         .scalar_aliases
         .iter()
         .filter(|(name, value)| right.scalar_aliases.get(*name) == Some(*value))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    let boolean_constants = left
+        .boolean_constants
+        .iter()
+        .filter(|(name, value)| right.boolean_constants.get(*name) == Some(*value))
+        .map(|(name, value)| (name.clone(), *value))
+        .collect();
+    let callable_aliases = left
+        .callable_aliases
+        .iter()
+        .filter(|(name, value)| right.callable_aliases.get(*name) == Some(*value))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    let boolean_conditions = left
+        .boolean_conditions
+        .iter()
+        .filter(|(name, value)| right.boolean_conditions.get(*name) == Some(*value))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    let boolean_condition_dependencies = left
+        .boolean_condition_dependencies
+        .iter()
+        .filter(|(name, value)| right.boolean_condition_dependencies.get(*name) == Some(*value))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
     let mut affine_candidates: HashSet<AffineTerms> =
@@ -431,9 +515,22 @@ fn join_states(left: &AbstractState, right: &AbstractState) -> AbstractState {
         product_lower_safe,
         fixed_lengths,
         minimum_lengths,
+        element_minimum_lengths,
+        element_parents,
+        trusted_filter_names: left.trusted_filter_names.clone(),
         length_sources,
         aliases,
         scalar_aliases,
+        boolean_constants,
+        boolean_conditions,
+        boolean_condition_dependencies,
+        callable_aliases,
+        mutable_bindings: left
+            .mutable_bindings
+            .union(&right.mutable_bindings)
+            .cloned()
+            .collect(),
+        call_summaries_enabled: left.call_summaries_enabled && right.call_summaries_enabled,
         // Function summaries are immutable analysis metadata rather than a
         // path-sensitive fact.
         guard_summaries: left.guard_summaries.clone(),
@@ -652,6 +749,48 @@ fn canonical_scalar(expr: &Expression, state: &AbstractState) -> String {
         }
         _ => expr.to_lisp(),
     }
+}
+
+fn expression_mentions_mutable_binding(expr: &Expression, state: &AbstractState) -> bool {
+    match expr {
+        Expression::Word(name) => state.mutable_bindings.contains(name),
+        Expression::Apply(items) => items
+            .iter()
+            .any(|item| expression_mentions_mutable_binding(item, state)),
+        Expression::Int(_) | Expression::Dec(_) => false,
+    }
+}
+
+/// Collections observed by a saved Boolean predicate.  This is deliberately
+/// conservative: retaining an extra dependency only drops a refinement after
+/// mutation; omitting one could make a stale branch fact unsound.
+fn boolean_condition_dependencies(expr: &Expression, state: &AbstractState) -> HashSet<String> {
+    fn visit(
+        expr: &Expression,
+        state: &AbstractState,
+        is_operator: bool,
+        dependencies: &mut HashSet<String>,
+    ) {
+        match expr {
+            Expression::Word(name) if !is_operator => {
+                if let Some(source) = state.length_sources.get(name) {
+                    dependencies.insert(source.clone());
+                } else {
+                    dependencies.insert(canonical_access(expr, state));
+                }
+            }
+            Expression::Apply(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    visit(item, state, index == 0, dependencies);
+                }
+            }
+            Expression::Word(_) | Expression::Int(_) | Expression::Dec(_) => {}
+        }
+    }
+
+    let mut dependencies = HashSet::new();
+    visit(expr, state, false, &mut dependencies);
+    dependencies
 }
 
 fn canonical_product_pair(
@@ -1523,6 +1662,263 @@ fn vector_length_info(expr: &Expression, state: &AbstractState) -> Option<Vector
     vector_length_info_at_depth(expr, state, 0)
 }
 
+const ELEMENT_REFINEMENT_PLACEHOLDER: &str = "__static_analysis_element";
+
+/// Expand a unary predicate into a condition over a stable placeholder.  The
+/// regular predicate-summary machinery already knows how to refine `length`
+/// tests, including aliases and user-defined predicate wrappers; collection
+/// refinements can reuse that machinery instead of recognising `empty?` by
+/// name.
+fn predicate_condition_for_element(
+    predicate: &Expression,
+    state: &AbstractState,
+) -> Option<Expression> {
+    let placeholder = Expression::Word(ELEMENT_REFINEMENT_PLACEHOLDER.to_string());
+    let (params, body) = match predicate {
+        Expression::Word(name) => {
+            let summary = state.predicate_summaries.get(name)?;
+            let parsed = crate::parser::build(&summary.body).ok()?;
+            (
+                summary.params.clone(),
+                single_built_expression(&parsed).clone(),
+            )
+        }
+        Expression::Apply(lambda)
+            if matches!(lambda.first(), Some(Expression::Word(op)) if op == "lambda")
+                && lambda.len() == 3 =>
+        {
+            let parameter = word(&lambda[1])?.to_string();
+            (vec![parameter], lambda[2].clone())
+        }
+        _ => return None,
+    };
+    if params.len() != 1 {
+        return None;
+    }
+    let substitutions = HashMap::from([(params[0].as_str(), &placeholder)]);
+    Some(substitute_predicate_body(&body, &substitutions))
+}
+
+/// Return the length lower bound implied by a predicate branch.  For example,
+/// `empty?` is zero on its true branch and at least one on its false branch;
+/// `not-empty?`, aliases, and equivalent user predicates work through the
+/// same branch-refinement engine.
+fn predicate_element_minimum_length(
+    predicate: &Expression,
+    keep_when_true: bool,
+    state: &AbstractState,
+) -> Option<usize> {
+    let condition = predicate_condition_for_element(predicate, state)?;
+    let refined = state_for_branch(&condition, state, keep_when_true);
+    refined
+        .minimum_lengths
+        .get(ELEMENT_REFINEMENT_PLACEHOLDER)
+        .copied()
+        .filter(|minimum| *minimum > 0)
+}
+
+/// Refine the direct elements of a collection returned by the standard
+/// filter family.  Wrapper functions are expanded through existing immutable
+/// value summaries, which keeps this useful for aliases such as `select` and
+/// user-defined thin wrappers without assuming a particular predicate name.
+fn collection_element_minimum_length_at_depth(
+    expr: &Expression,
+    state: &AbstractState,
+    expansion_depth: usize,
+) -> Option<usize> {
+    let key = canonical_access(expr, state);
+    if let Some(minimum) = state.element_minimum_lengths.get(&key) {
+        return Some(*minimum);
+    }
+    let Expression::Apply(items) = expr else {
+        return None;
+    };
+    match items.as_slice() {
+        [Expression::Word(op), predicate, _]
+            if op == "filter" && state.trusted_filter_names.contains(op) =>
+        {
+            predicate_element_minimum_length(predicate, true, state)
+        }
+        [Expression::Word(op), args @ ..] if expansion_depth < 16 => {
+            let summary = state.value_summaries.get(op)?;
+            if summary.params.len() != args.len() {
+                return None;
+            }
+            let substitutions: HashMap<&str, &Expression> = summary
+                .params
+                .iter()
+                .map(String::as_str)
+                .zip(args)
+                .collect();
+            let expanded = substitute_predicate_body(&summary.body, &substitutions);
+            collection_element_minimum_length_at_depth(&expanded, state, expansion_depth + 1)
+        }
+        _ => None,
+    }
+}
+
+fn collection_element_minimum_length(expr: &Expression, state: &AbstractState) -> Option<usize> {
+    collection_element_minimum_length_at_depth(expr, state, 0)
+}
+
+fn record_selected_element_parent(name: &str, value: &Expression, facts: &mut AbstractState) {
+    let child = canonical_access(&Expression::Word(name.to_string()), facts);
+    let parent = match value {
+        Expression::Apply(items)
+            if matches!(items.first(), Some(Expression::Word(op)) if op == "get")
+                && items.len() == 3 =>
+        {
+            let parent = canonical_access(&items[2], facts);
+            facts
+                .element_minimum_lengths
+                .contains_key(&parent)
+                .then_some(parent)
+        }
+        Expression::Word(_) => facts
+            .element_parents
+            .get(&canonical_access(value, facts))
+            .cloned(),
+        _ => None,
+    };
+    if let Some(parent) = parent {
+        facts.element_parents.insert(child, parent);
+    }
+}
+
+fn invalidate_element_refinement_for_mutation(vector: &str, facts: &mut AbstractState) {
+    let mut invalid = HashSet::from([vector.to_string()]);
+    let mut current = vector.to_string();
+    while let Some(parent) = facts.element_parents.get(&current).cloned() {
+        if !invalid.insert(parent.clone()) {
+            break;
+        }
+        current = parent;
+    }
+    facts
+        .element_minimum_lengths
+        .retain(|collection, _| !invalid.contains(collection));
+    facts
+        .element_parents
+        .retain(|child, parent| !invalid.contains(child) && !invalid.contains(parent));
+}
+
+/// Check a unary callback at a single abstract argument.  This handles the
+/// three ways a function value can arise in Que: a named function (including
+/// a library wrapper such as `last`), a partial application such as `(% 12)`,
+/// and a lambda.  It deliberately expands only one known non-recursive value
+/// summary at a time; recursive functions remain opaque to keep analysis
+/// finite and inexpensive.
+fn validate_unary_callback_application(
+    callback: &Expression,
+    argument: &Expression,
+    facts: &AbstractState,
+    diagnostics: &mut AnalysisSink,
+    expansion_depth: usize,
+) {
+    if expansion_depth >= 16 {
+        return;
+    }
+    match callback {
+        Expression::Word(name) => {
+            if let Some(alias) = facts.callable_aliases.get(name) {
+                if let Ok(parsed) = crate::parser::build(alias) {
+                    validate_unary_callback_application(
+                        single_built_expression(&parsed),
+                        argument,
+                        facts,
+                        diagnostics,
+                        expansion_depth + 1,
+                    );
+                }
+                return;
+            }
+            if let Some(summary) = facts.value_summaries.get(name) {
+                if summary.params.len() == 1 {
+                    let substitutions = HashMap::from([(summary.params[0].as_str(), argument)]);
+                    let expanded = substitute_predicate_body(&summary.body, &substitutions);
+                    validate_static_bounds_expr(&expanded, &mut facts.clone(), diagnostics);
+                    return;
+                }
+            }
+            let call = Expression::Apply(vec![Expression::Word(name.clone()), argument.clone()]);
+            validate_static_bounds_expr(&call, &mut facts.clone(), diagnostics);
+        }
+        Expression::Apply(lambda)
+            if matches!(lambda.first(), Some(Expression::Word(op)) if op == "lambda")
+                && lambda.len() == 3 =>
+        {
+            let Some(parameter) = word(&lambda[1]) else {
+                validate_static_bounds_expr(callback, &mut facts.clone(), diagnostics);
+                return;
+            };
+            let substitutions = HashMap::from([(parameter, argument)]);
+            let expanded = substitute_predicate_body(&lambda[2], &substitutions);
+            validate_static_bounds_expr(&expanded, &mut facts.clone(), diagnostics);
+        }
+        Expression::Apply(partial) if !partial.is_empty() => {
+            let mut call = partial.clone();
+            call.push(argument.clone());
+            validate_static_bounds_expr(&Expression::Apply(call), &mut facts.clone(), diagnostics);
+        }
+        _ => validate_static_bounds_expr(callback, &mut facts.clone(), diagnostics),
+    }
+}
+
+fn validate_unary_collection_callback(
+    callback: &Expression,
+    input: &Expression,
+    facts: &AbstractState,
+    diagnostics: &mut AnalysisSink,
+) {
+    let mut scoped = facts.clone();
+    if let Some(minimum) = collection_element_minimum_length(input, facts) {
+        scoped
+            .minimum_lengths
+            .insert(ELEMENT_REFINEMENT_PLACEHOLDER.to_string(), minimum);
+    }
+    let element = Expression::Word(ELEMENT_REFINEMENT_PLACEHOLDER.to_string());
+    validate_unary_callback_application(callback, &element, &scoped, diagnostics, 0);
+}
+
+/// A direct call to a small non-recursive wrapper may carry a safety
+/// precondition that is otherwise hidden behind its name.  For example,
+/// `last` is a wrapper around `get (length xs - 1) xs`.  Expanding only a
+/// body whose outer operation is itself safety-sensitive avoids turning every
+/// library call into inlining while still preserving such preconditions.
+fn validate_direct_safety_wrapper_call(
+    op: &str,
+    arguments: &[Expression],
+    facts: &AbstractState,
+    diagnostics: &mut AnalysisSink,
+) {
+    if !facts.call_summaries_enabled {
+        return;
+    }
+    let Some(summary) = facts.value_summaries.get(op) else {
+        return;
+    };
+    if summary.params.len() != arguments.len() {
+        return;
+    }
+    let Expression::Apply(body) = &summary.body else {
+        return;
+    };
+    let Some(body_op) = body.first().and_then(word) else {
+        return;
+    };
+    if !matches!(body_op, "get" | "car" | "pop-val!" | "/" | "%") {
+        return;
+    }
+    let substitutions: HashMap<&str, &Expression> = summary
+        .params
+        .iter()
+        .map(String::as_str)
+        .zip(arguments)
+        .collect();
+    let expanded = substitute_predicate_body(&summary.body, &substitutions);
+    validate_static_bounds_expr(&expanded, &mut facts.clone(), diagnostics);
+}
+
 fn vector_length_info_at_depth(
     expr: &Expression,
     state: &AbstractState,
@@ -1553,6 +1949,23 @@ fn vector_length_info_at_depth(
                 })
         }
         Expression::Apply(items) => match items.as_slice() {
+            // `reverse` changes element order, but never its length.  Its
+            // implementation is recursive, so a normal value summary is not
+            // available; retain this small structural contract directly.
+            [Expression::Word(op), source] if op == "reverse" => {
+                vector_length_info_at_depth(source, state, expansion_depth)
+            }
+            [Expression::Word(op), _, source] if op == "get" => {
+                let source = canonical_access(source, state);
+                state
+                    .element_minimum_lengths
+                    .get(&source)
+                    .copied()
+                    .map(|minimum| VectorLengthInfo {
+                        exact: None,
+                        minimum,
+                    })
+            }
             [Expression::Word(op), length]
                 if matches!(op.as_str(), "__vec_new_zeroed_i32" | "__vec_new_uninit_i32") =>
             {
@@ -1782,6 +2195,49 @@ fn collect_static_bound_guard_facts(
                 && length.len() == 2 =>
         {
             minimum_lengths.push((canonical_access(&length[1], facts), 1));
+        }
+        // A saved length retains its relationship with the collection until
+        // the collection changes.  This is the scalar counterpart of the
+        // direct `(> (length xs) 0)` cases above.
+        [Expression::Word(op), Expression::Word(length), Expression::Int(bound)]
+            if matches!(op.as_str(), ">" | ">=" | "<" | "<=")
+                && facts.length_sources.contains_key(length) =>
+        {
+            let minimum = match (op.as_str(), is_true) {
+                (">", true) | ("<=", false) => i64::from(*bound) + 1,
+                (">=", true) | ("<", false) => i64::from(*bound),
+                _ => return,
+            };
+            if minimum > 0 {
+                minimum_lengths.push((
+                    facts
+                        .length_sources
+                        .get(length)
+                        .expect("checked cached length source")
+                        .clone(),
+                    minimum as usize,
+                ));
+            }
+        }
+        [Expression::Word(op), Expression::Int(bound), Expression::Word(length)]
+            if matches!(op.as_str(), ">" | ">=" | "<" | "<=")
+                && facts.length_sources.contains_key(length) =>
+        {
+            let minimum = match (op.as_str(), is_true) {
+                ("<", true) | (">=", false) => i64::from(*bound) + 1,
+                ("<=", true) | (">", false) => i64::from(*bound),
+                _ => return,
+            };
+            if minimum > 0 {
+                minimum_lengths.push((
+                    facts
+                        .length_sources
+                        .get(length)
+                        .expect("checked cached length source")
+                        .clone(),
+                    minimum as usize,
+                ));
+            }
         }
         [Expression::Word(op), index, Expression::Apply(length)]
             if ((is_true && op == "<") || (!is_true && op == ">="))
@@ -2286,6 +2742,16 @@ fn collect_numeric_guard_facts(
 }
 
 fn state_for_branch(expr: &Expression, facts: &AbstractState, is_true: bool) -> AbstractState {
+    // A Boolean `let` is an evaluated predicate, not merely an opaque scalar.
+    // Re-evaluate its saved condition to recover the same branch refinements
+    // as an inline predicate, provided no observed collection was mutated.
+    if let Expression::Word(name) = expr {
+        if let Some(condition) = facts.boolean_conditions.get(name) {
+            if let Ok(parsed) = crate::parser::build(condition) {
+                return state_for_branch(single_built_expression(&parsed), facts, is_true);
+            }
+        }
+    }
     let mut next = facts.clone();
     let mut lower = HashSet::new();
     let mut upper = Vec::new();
@@ -2323,7 +2789,7 @@ fn predicate_truth(
         return match value.as_str() {
             "true" => Some(true),
             "false" => Some(false),
-            _ => None,
+            _ => facts.boolean_constants.get(value).copied(),
         };
     }
     if let Some(known) = known_integer_predicate(expr, facts) {
@@ -2404,6 +2870,26 @@ fn apply_vector_mutation(items: &[Expression], facts: &mut AbstractState) {
     };
     let xs = canonical_access(xs_expr, facts);
     let nested_prefix = "(get ".to_string();
+
+    // Boolean condition aliases such as `(let is-empty (empty? xs))` remain
+    // useful only while every collection they observed is unchanged.
+    let invalid_conditions: Vec<String> = facts
+        .boolean_condition_dependencies
+        .iter()
+        .filter(|(_, dependencies)| dependencies.contains(&xs))
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in invalid_conditions {
+        facts.boolean_conditions.remove(&name);
+        facts.boolean_condition_dependencies.remove(&name);
+    }
+
+    // A refined collection may hold mutable vectors by reference.  Writing
+    // the collection itself, or mutating one selected element, can invalidate
+    // the statement that every element is non-empty.
+    if matches!(op, "push!" | "set!" | "pop!" | "pop-val!") {
+        invalidate_element_refinement_for_mutation(&xs, facts);
+    }
 
     match op {
         "push!" => {
@@ -2559,9 +3045,19 @@ fn assign_abstract_scalar(name: &str, value: &Expression, facts: &mut AbstractSt
     facts.nonzero.remove(name);
     facts.fixed_lengths.remove(name);
     facts.minimum_lengths.remove(name);
+    facts.element_minimum_lengths.remove(name);
+    facts.element_parents.remove(name);
+    facts
+        .element_parents
+        .retain(|child, parent| child != name && parent != name);
     facts.length_sources.remove(name);
     facts.aliases.remove(name);
     facts.scalar_aliases.remove(name);
+    facts.boolean_constants.remove(name);
+    facts.boolean_conditions.remove(name);
+    facts.boolean_condition_dependencies.remove(name);
+    facts.callable_aliases.remove(name);
+    facts.mutable_bindings.remove(name);
     facts
         .leq_pairs
         .retain(|(left, right)| left != name && right != name);
@@ -2613,6 +3109,16 @@ fn forget_lambda_parameter(expr: &Expression, facts: &mut AbstractState) {
             facts.integer_ranges.remove(name);
             facts.integer_alternatives.remove(name);
             facts.scalar_aliases.remove(name);
+            facts.boolean_constants.remove(name);
+            facts.boolean_conditions.remove(name);
+            facts.boolean_condition_dependencies.remove(name);
+            facts.callable_aliases.remove(name);
+            facts.mutable_bindings.remove(name);
+            facts.element_minimum_lengths.remove(name);
+            facts.element_parents.remove(name);
+            facts
+                .element_parents
+                .retain(|child, parent| child != name && parent != name);
             facts
                 .leq_pairs
                 .retain(|(left, right)| left != name && right != name);
@@ -2646,9 +3152,19 @@ fn forget_local_name(name: &str, facts: &mut AbstractState) {
     facts.nonzero.remove(name);
     facts.fixed_lengths.remove(name);
     facts.minimum_lengths.remove(name);
+    facts.element_minimum_lengths.remove(name);
+    facts.element_parents.remove(name);
+    facts
+        .element_parents
+        .retain(|child, parent| child != name && parent != name);
     facts.length_sources.remove(name);
     facts.aliases.remove(name);
     facts.scalar_aliases.remove(name);
+    facts.boolean_constants.remove(name);
+    facts.boolean_conditions.remove(name);
+    facts.boolean_condition_dependencies.remove(name);
+    facts.callable_aliases.remove(name);
+    facts.mutable_bindings.remove(name);
     facts
         .leq_pairs
         .retain(|(left, right)| left != name && right != name);
@@ -2667,9 +3183,37 @@ fn record_diagnostic(diagnostics: &mut AnalysisSink, message: String) {
     if diagnostics.suppress_output {
         return;
     }
-    if !diagnostics.diagnostics.contains(&message) {
-        diagnostics.diagnostics.push(message);
+    let source_occurrence = message.split('`').nth(1).and_then(|snippet| {
+        let latest = diagnostics
+            .proofs
+            .iter()
+            .rposition(|proof| proof.expression == snippet)?;
+        // One operation can produce multiple proof kinds. For example `/`
+        // records both a non-zero-divisor proof and a signed-overflow proof.
+        // Count occurrences among the same kind only: counting every proof
+        // would label the second `(/ 12 n)` as occurrence two rather than
+        // occurrence one, which cannot map back to its second source span.
+        let kind = diagnostics.proofs[latest].kind;
+        diagnostics.proofs[..=latest]
+            .iter()
+            .filter(|proof| proof.kind == kind && proof.expression == snippet)
+            .count()
+            .checked_sub(1)
+    });
+    // Diagnostics are deduplicated only when they describe the same analyzed
+    // operation. Identical source text may occur more than once in one form:
+    // `(car xs)` on two lines needs two warnings if both calls are unsafe,
+    // while a proven-safe first occurrence must not receive the later one's
+    // warning merely because their text matches.
+    if diagnostics.diagnostics.iter().any(|diagnostic| {
+        diagnostic.message == message && diagnostic.source_occurrence == source_occurrence
+    }) {
+        return;
     }
+    diagnostics.diagnostics.push(PendingDiagnostic {
+        message,
+        source_occurrence,
+    });
 }
 
 fn collect_altered_values(expr: &Expression, out: &mut HashMap<String, Vec<Expression>>) {
@@ -2964,8 +3508,7 @@ fn counter_updates_are_i32_safe<'a>(
         let Expression::Apply(items) = expression else {
             return true;
         };
-        if matches!(items.first(), Some(Expression::Word(op)) if op == "lambda" || op == "letrec")
-        {
+        if matches!(items.first(), Some(Expression::Word(op)) if op == "lambda" || op == "letrec") {
             return true;
         }
         if let [Expression::Word(op), Expression::Word(target), value] = items.as_slice() {
@@ -4510,6 +5053,34 @@ fn access_index_is_proven(
         return true;
     }
 
+    // Some collection expressions have a structural length contract without
+    // receiving a named fact (for example `(reverse xs)`).  Use that contract
+    // for literal accesses before falling back to name-based facts below.
+    if !matches!(vector, Expression::Word(_)) {
+        if let (Some(length), Some(index)) = (
+            vector_length_info(vector, facts),
+            integer_constant(index, facts).filter(|index| *index >= 0),
+        ) {
+            let index = index as usize;
+            if index < length.minimum || (allow_append && index == length.minimum) {
+                return true;
+            }
+        }
+    }
+
+    // A nonempty collection makes its last index safe.  Preserve both the
+    // direct spelling `(- (length xs) 1)` and a snapshot `(let n (length xs))`
+    // whose source remains `xs`.
+    if !allow_append
+        && facts
+            .minimum_lengths
+            .get(&vector_key)
+            .is_some_and(|minimum| *minimum > 0)
+        && is_last_index_of_vector(index, &vector_key, facts)
+    {
+        return true;
+    }
+
     // `set! xs (length xs) value` is Calque's append-at-end operation.
     if allow_append {
         if let Expression::Apply(length) = index {
@@ -4602,6 +5173,31 @@ fn access_index_is_proven(
         .copied()
         .or_else(|| literal_vector_length(vector))
         .is_some_and(|len| index < len || (allow_append && index == len))
+}
+
+fn is_last_index_of_vector(index: &Expression, vector_key: &str, facts: &AbstractState) -> bool {
+    let Expression::Apply(items) = index else {
+        return false;
+    };
+    let [Expression::Word(op), length, Expression::Int(1)] = items.as_slice() else {
+        return false;
+    };
+    if op != "-" {
+        return false;
+    }
+    match length {
+        Expression::Apply(length_call)
+            if matches!(length_call.first(), Some(Expression::Word(op)) if op == "length")
+                && length_call.len() == 2 =>
+        {
+            canonical_access(&length_call[1], facts) == vector_key
+        }
+        Expression::Word(name) => facts
+            .length_sources
+            .get(name)
+            .is_some_and(|source| source == vector_key),
+        _ => false,
+    }
 }
 
 fn access_index_status(
@@ -5063,6 +5659,10 @@ fn validate_static_bounds_expr(
                 integer_ranges: facts.integer_ranges.clone(),
                 integer_alternatives: facts.integer_alternatives.clone(),
                 scalar_aliases: facts.scalar_aliases.clone(),
+                boolean_constants: facts.boolean_constants.clone(),
+                callable_aliases: facts.callable_aliases.clone(),
+                mutable_bindings: facts.mutable_bindings.clone(),
+                call_summaries_enabled: facts.call_summaries_enabled,
                 leq_pairs: facts.leq_pairs.clone(),
                 affine_upper_bounds: facts.affine_upper_bounds.clone(),
                 product_upper_safe: facts.product_upper_safe.clone(),
@@ -5075,6 +5675,7 @@ fn validate_static_bounds_expr(
                 structural_summaries: facts.structural_summaries.clone(),
                 recursive_range_summaries: facts.recursive_range_summaries.clone(),
                 nonshrinking_vectors: facts.nonshrinking_vectors.clone(),
+                trusted_filter_names: facts.trusted_filter_names.clone(),
                 ..AbstractState::default()
             };
             for parameter in lambda.iter().skip(1).take(lambda.len().saturating_sub(2)) {
@@ -5129,6 +5730,10 @@ fn validate_static_bounds_expr(
                 integer_ranges: facts.integer_ranges.clone(),
                 integer_alternatives: facts.integer_alternatives.clone(),
                 scalar_aliases: facts.scalar_aliases.clone(),
+                boolean_constants: facts.boolean_constants.clone(),
+                callable_aliases: facts.callable_aliases.clone(),
+                mutable_bindings: facts.mutable_bindings.clone(),
+                call_summaries_enabled: facts.call_summaries_enabled,
                 leq_pairs: facts.leq_pairs.clone(),
                 affine_upper_bounds: facts.affine_upper_bounds.clone(),
                 product_upper_safe: facts.product_upper_safe.clone(),
@@ -5141,6 +5746,7 @@ fn validate_static_bounds_expr(
                 structural_summaries: facts.structural_summaries.clone(),
                 recursive_range_summaries: facts.recursive_range_summaries.clone(),
                 nonshrinking_vectors: facts.nonshrinking_vectors.clone(),
+                trusted_filter_names: facts.trusted_filter_names.clone(),
                 ..AbstractState::default()
             };
             for parameter in items.iter().skip(1).take(items.len().saturating_sub(2)) {
@@ -5153,7 +5759,43 @@ fn validate_static_bounds_expr(
         "let" | "mut" if items.len() >= 3 => {
             validate_static_bounds_expr(&items[2], facts, diagnostics);
             if let Expression::Word(name) = &items[1] {
-                let scalar_alias = (op == "let").then(|| canonical_scalar(&items[2], facts));
+                // A lexical/user binding can shadow the bundled `filter` or
+                // `select`.  The generic replacement might not preserve its
+                // input predicate, so it must lose the library refinement.
+                facts.trusted_filter_names.remove(name);
+                let element_minimum = collection_element_minimum_length(&items[2], facts);
+                // A `let` evaluates its right-hand side now.  It must keep a
+                // snapshot of that value, rather than a symbolic alias that
+                // follows a later `alter!` of a source variable.
+                let boolean_constant = (op == "let")
+                    .then(|| predicate_truth(&items[2], facts, 0))
+                    .flatten();
+                // Retain user-written predicates for a later Boolean guard.
+                // Do not retain library lambdas: they are bindings too, but
+                // not evaluated Boolean conditions and would needlessly grow
+                // every analysis state.
+                let boolean_condition = (op == "let"
+                    && facts.call_summaries_enabled
+                    && matches!(&items[2], Expression::Apply(rhs)
+                        if !matches!(rhs.first(), Some(Expression::Word(head)) if head == "lambda")))
+                .then(|| {
+                    (
+                        items[2].to_lisp(),
+                        boolean_condition_dependencies(&items[2], facts),
+                    )
+                });
+                let scalar_alias = (op == "let"
+                    && !expression_mentions_mutable_binding(&items[2], facts))
+                .then(|| canonical_scalar(&items[2], facts));
+                // Keep only simple function aliases. Storing every lambda or
+                // data-producing application from the standard library would
+                // make each path-state clone carry the whole library.
+                let callable_alias = (op == "let" && facts.call_summaries_enabled)
+                    .then(|| match &items[2] {
+                        Expression::Word(_) => Some(items[2].to_lisp()),
+                        _ => None,
+                    })
+                    .flatten();
                 let alias = match &items[2] {
                     Expression::Word(_) => Some(canonical_access(&items[2], facts)),
                     Expression::Apply(rhs) if matches!(rhs.first(), Some(Expression::Word(op)) if op == "get") => {
@@ -5172,15 +5814,37 @@ fn validate_static_bounds_expr(
                 if let Some(alias) = alias {
                     facts.aliases.insert(name.clone(), alias);
                 }
+                if let Some(boolean_constant) = boolean_constant {
+                    facts
+                        .boolean_constants
+                        .insert(name.clone(), boolean_constant);
+                }
+                if let Some((condition, dependencies)) = boolean_condition {
+                    facts.boolean_conditions.insert(name.clone(), condition);
+                    facts
+                        .boolean_condition_dependencies
+                        .insert(name.clone(), dependencies);
+                }
                 if let Some(scalar_alias) = scalar_alias {
                     facts.scalar_aliases.insert(name.clone(), scalar_alias);
                 }
+                if let Some(callable_alias) = callable_alias {
+                    facts.callable_aliases.insert(name.clone(), callable_alias);
+                }
+                if op == "mut" {
+                    facts.mutable_bindings.insert(name.clone());
+                }
+                if let Some(minimum) = element_minimum {
+                    facts.element_minimum_lengths.insert(name.clone(), minimum);
+                }
+                record_selected_element_parent(name, &items[2], facts);
             }
         }
         "alter!" if items.len() == 3 => {
             validate_static_bounds_expr(&items[2], facts, diagnostics);
             if let Expression::Word(name) = &items[1] {
                 assign_abstract_scalar(name, &items[2], facts);
+                facts.mutable_bindings.insert(name.clone());
             }
         }
         "if" if items.len() >= 3 => {
@@ -5277,9 +5941,19 @@ fn validate_static_bounds_expr(
                 validate_static_bounds_expr(child, &mut scoped, diagnostics);
             }
         }
+        "map" | "every?" | "some?" | "filter" | "exclude" if items.len() == 3 => {
+            // Each of these functions invokes its first argument once for an
+            // element of the second.  Analyse named functions, aliases,
+            // lambdas, and partial applications against that element.
+            validate_static_bounds_expr(&items[2], facts, diagnostics);
+            validate_unary_collection_callback(&items[1], &items[2], facts, diagnostics);
+        }
         _ => {
             for child in items.iter().skip(1) {
                 validate_static_bounds_expr(child, facts, diagnostics);
+            }
+            if !items.is_empty() {
+                validate_direct_safety_wrapper_call(op, &items[1..], facts, diagnostics);
             }
         }
     }
@@ -5315,6 +5989,9 @@ pub struct StaticAnalysisDiagnostic {
     /// Zero-based index in the user's top-level forms, excluding bundled and
     /// project-library forms.
     pub user_form_index: usize,
+    /// Occurrence of the diagnosed expression within its originating form,
+    /// when analysis has a corresponding operation proof.
+    pub source_occurrence: Option<usize>,
 }
 
 pub fn analyze_user_program_diagnostics_detailed(
@@ -5358,6 +6035,12 @@ pub fn analyze_user_program_report(
     for expression in &all_expressions[..start] {
         validate_static_bounds_expr(expression, &mut facts, &mut ignored_library_diagnostics);
     }
+    // The bundled filter has a stable semantic contract.  Seed that contract
+    // only after checking bundled forms so a later user or local `(let
+    // filter ...)` shadows it normally and loses the refinement.
+    facts.trusted_filter_names.insert("filter".to_string());
+    facts.trusted_filter_names.insert("select".to_string());
+    facts.call_summaries_enabled = true;
     let mut report = StaticAnalysisReport::default();
     for (user_form_index, expression) in all_expressions[start..].iter().enumerate() {
         let mut diagnostics = AnalysisSink {
@@ -5401,15 +6084,13 @@ pub fn analyze_user_program_report(
         }
         report
             .diagnostics
-            .extend(
-                diagnostics
-                    .diagnostics
-                    .into_iter()
-                    .map(|message| StaticAnalysisDiagnostic {
-                        message,
-                        user_form_index,
-                    }),
-            );
+            .extend(diagnostics.diagnostics.into_iter().map(|diagnostic| {
+                StaticAnalysisDiagnostic {
+                    message: diagnostic.message,
+                    user_form_index,
+                    source_occurrence: diagnostic.source_occurrence,
+                }
+            }));
         report.proofs.extend(diagnostics.proofs);
     }
     report
@@ -5578,7 +6259,12 @@ fn collect_termination_findings(
         let warnings = diagnostics
             .diagnostics
             .into_iter()
-            .filter_map(|message| message.strip_prefix("termination: ").map(str::to_string))
+            .filter_map(|diagnostic| {
+                diagnostic
+                    .message
+                    .strip_prefix("termination: ")
+                    .map(str::to_string)
+            })
             .collect::<Vec<_>>();
         if !warnings.is_empty() {
             findings.extend(warnings.into_iter().map(|reason| TerminationFinding {
@@ -5727,11 +6413,14 @@ fn collect_termination_findings(
                 let mut diagnostics = AnalysisSink::default();
                 if params.len() == lambda.len() - 2 {
                     if contains_unchanged_recursive_call(body, name, &params) {
-                        diagnostics.diagnostics.push(format!(
-                            "termination: recursive call to '{}' repeats all arguments unchanged: `{}`",
-                            name,
-                            expr.to_lisp()
-                        ));
+                        record_diagnostic(
+                            &mut diagnostics,
+                            format!(
+                                "termination: recursive call to '{}' repeats all arguments unchanged: `{}`",
+                                name,
+                                expr.to_lisp()
+                            ),
+                        );
                     }
                     analyze_recursive_progress(
                         body,
@@ -5745,7 +6434,12 @@ fn collect_termination_findings(
                 let warnings = diagnostics
                     .diagnostics
                     .into_iter()
-                    .filter_map(|message| message.strip_prefix("termination: ").map(str::to_string))
+                    .filter_map(|diagnostic| {
+                        diagnostic
+                            .message
+                            .strip_prefix("termination: ")
+                            .map(str::to_string)
+                    })
                     .collect::<Vec<_>>();
                 if !warnings.is_empty() {
                     findings.extend(warnings.into_iter().map(|reason| TerminationFinding {
