@@ -2210,13 +2210,8 @@ fn builtin_storage_summary(name: &str) -> Option<StorageSummary> {
         }),
         // Public aliases are not lowered as core primitives, so they retain
         // their source-level data-last parameter positions.
-        "Vector/push!"
-        | "Vector/append!"
-        | "Que/push!"
-        | "Que/enque!"
-        | "Que/append!"
-        | "Que/prepend!"
-        | "Set/add!" => Some(StorageSummary {
+        "Vector/push!" | "Vector/append!" | "Que/push!" | "Que/enque!" | "Que/append!"
+        | "Que/prepend!" | "Set/add!" => Some(StorageSummary {
             target_param: 1,
             value_param: 0,
         }),
@@ -11975,7 +11970,11 @@ fn compile_enum_constructor_func(
         if generic || is_ref_type(&field.typ) {
             out.push_str(&format!(
                 "    local.get {index}\n    call {}\n    drop\n",
-                if generic { "$rc_retain" } else { rc_retain_for_type(&field.typ) }
+                if generic {
+                    "$rc_retain"
+                } else {
+                    rc_retain_for_type(&field.typ)
+                }
             ));
         }
         out.push_str(&format!("    local.get $data\n    i32.const {}\n    i32.add\n    local.get {index}\n    i32.store\n", index * 4));
@@ -12366,7 +12365,11 @@ fn compile_record_constructor_func(record: &crate::types::RecordType) -> String 
             out.push_str(&format!(
                 "    local.get {}\n    call {}\n    drop\n",
                 index,
-                if generic { "$rc_retain" } else { rc_retain_for_type(&field.typ) }
+                if generic {
+                    "$rc_retain"
+                } else {
+                    rc_retain_for_type(&field.typ)
+                }
             ));
         }
         out.push_str(&format!(
@@ -14231,7 +14234,8 @@ fn vector_mutations_are_loop_replacement_sets(
             // Both nested loops and closures may mutate a captured vector.
             // Do not cache a surrounding `i < (length xs)` bound unless all
             // mutations are known indexed replacements at that same index.
-            if matches!(items.first(), Some(Expression::Word(op)) if op == "lambda" || op == "while") {
+            if matches!(items.first(), Some(Expression::Word(op)) if op == "lambda" || op == "while")
+            {
                 return false;
             }
             if let [Expression::Word(op), Expression::Word(target), ..] = &items[..] {
@@ -16954,7 +16958,9 @@ fn compile_expr(node: &TypedExpression, ctx: &Ctx<'_>) -> Result<String, String>
                                 .and_then(packed_scalar_record_vector)
                                 .is_some()
                             {
-                                return Ok(format!("{xs}\ni32.const 0\ncall $vec_get_packed_record_i32"));
+                                return Ok(format!(
+                                    "{xs}\ni32.const 0\ncall $vec_get_packed_record_i32"
+                                ));
                             }
                             if static_proof_is_safe(
                                 crate::static_analysis::ProofKind::NonEmpty,

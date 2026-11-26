@@ -600,18 +600,21 @@ impl ServerState {
         } else {
             self.infer_standalone_std_symbol_signature(&symbol)
         };
-        let type_info = source_constructor_call_sig.or_else(|| if doc.user_bound_symbols.contains(&symbol) {
-            occurrence_sig.or(scoped_sig).or(doc_sig).or(global_sig)
-        } else if is_standalone_symbol_expr_at_range(&doc.text, symbol_range, &symbol) {
-            std_fallback_sig.or(global_sig).or(scoped_sig).or(doc_sig)
-        } else {
-            occurrence_sig
-                .or(scoped_sig)
-                .or(doc_sig)
-                .or(global_sig)
-                .or(std_fallback_sig)
-        })
-        .or(enum_variant_sig)?;
+        let type_info = source_constructor_call_sig
+            .or_else(|| {
+                if doc.user_bound_symbols.contains(&symbol) {
+                    occurrence_sig.or(scoped_sig).or(doc_sig).or(global_sig)
+                } else if is_standalone_symbol_expr_at_range(&doc.text, symbol_range, &symbol) {
+                    std_fallback_sig.or(global_sig).or(scoped_sig).or(doc_sig)
+                } else {
+                    occurrence_sig
+                        .or(scoped_sig)
+                        .or(doc_sig)
+                        .or(global_sig)
+                        .or(std_fallback_sig)
+                }
+            })
+            .or(enum_variant_sig)?;
         let type_info = normalize_signature(&type_info);
         let symbol_effect = self
             .form_let_effects_at(doc, position)
@@ -987,7 +990,8 @@ impl ServerState {
         let call = text.get(start..end)?;
         let probe_source = format!("{text}\n{call}");
         self.with_core(|core| {
-            let program = que::parser::merge_std_and_program(&probe_source, core.std_defs.clone()).ok()?;
+            let program =
+                que::parser::merge_std_and_program(&probe_source, core.std_defs.clone()).ok()?;
             let (result, _) = que::infer::infer_with_builtins_typed(
                 &program,
                 (core.base_env.clone(), core.base_next_id),
@@ -1753,10 +1757,15 @@ fn make_static_analysis_warning(
     finding: que::static_analysis::StaticAnalysisDiagnostic,
 ) -> Vec<Diagnostic> {
     let message = finding.message;
+    let source_occurrence = finding.source_occurrence;
     let snippet = native_core::static_analysis_diagnostic_snippet(&message);
     let display_message = native_core::static_analysis_diagnostic_summary(&message);
-    let precise_ranges =
-        native_core::static_analysis_diagnostic_ranges(text, &message, finding.user_form_index);
+    let precise_ranges = native_core::static_analysis_diagnostic_ranges_for_occurrence(
+        text,
+        &message,
+        finding.user_form_index,
+        source_occurrence,
+    );
     let mut diagnostics = if precise_ranges.is_empty() {
         make_error_diagnostic(text, display_message.clone(), None, snippet.as_deref())
     } else {
@@ -2259,9 +2268,17 @@ mod tests {
             (Position::new(1, 12), "Node : Int -> Tree -> Tree -> Tree"),
             (Position::new(2, 27), "value : Int"),
         ] {
-            let hover = state.hover_for_text(source, position).expect("payload enum hover");
-            let HoverContents::Markup(markup) = hover.contents else { panic!("expected Markdown hover"); };
-            assert!(markup.value.contains(expected), "unexpected hover: {}", markup.value);
+            let hover = state
+                .hover_for_text(source, position)
+                .expect("payload enum hover");
+            let HoverContents::Markup(markup) = hover.contents else {
+                panic!("expected Markdown hover");
+            };
+            assert!(
+                markup.value.contains(expected),
+                "unexpected hover: {}",
+                markup.value
+            );
         }
     }
 
