@@ -16,6 +16,127 @@ fn has(diagnostics: &[String], needle: &str) -> bool {
     diagnostics.iter().any(|message| message.contains(needle))
 }
 
+#[test]
+fn immutable_scalar_bindings_snapshot_mutable_values() {
+    let missed = diagnostics("(mut n 0) (let saved n) (alter! n 1) (/ 10 saved)", 4);
+    assert!(
+        has(&missed, "divisor may be zero"),
+        "an immutable binding must keep the zero it captured: {missed:#?}"
+    );
+
+    let spurious = diagnostics("(mut n 1) (let saved n) (alter! n 0) (/ 10 saved)", 4);
+    assert!(
+        !has(&spurious, "divisor may be zero"),
+        "an immutable binding must not follow a later mutation: {spurious:#?}"
+    );
+}
+
+#[test]
+fn direct_partial_callbacks_receive_the_same_bounds_analysis_as_lambdas() {
+    let direct = diagnostics("(let map (lambda fn xs xs)) (map car [[1] [] [3]])", 2);
+    assert!(
+        has(&direct, "vector may be empty"),
+        "direct car callback must be checked against map elements: {direct:#?}"
+    );
+
+    let lambda = diagnostics(
+        "(let map (lambda fn xs xs)) (map (lambda xs (car xs)) [[1] [] [3]])",
+        2,
+    );
+    assert!(has(&lambda, "vector may be empty"));
+}
+
+#[test]
+fn higher_order_callbacks_cover_predicates_partial_applications_and_aliases() {
+    let predicate = diagnostics(
+        "(let every? (lambda predicate xs true)) (every? car [[true] [] [true]])",
+        2,
+    );
+    assert!(
+        has(&predicate, "vector may be empty"),
+        "predicate callbacks must be checked: {predicate:#?}"
+    );
+
+    let partial = diagnostics("(let map (lambda fn xs xs)) (map (% 12) [2 0 4])", 2);
+    assert!(
+        has(&partial, "divisor may be zero"),
+        "partial callbacks must be applied to an abstract element: {partial:#?}"
+    );
+
+    let alias = diagnostics(
+        "(let map (lambda fn xs xs)) (let head car) (map head [[1] [] [3]])",
+        3,
+    );
+    assert!(
+        has(&alias, "vector may be empty"),
+        "function aliases must retain callback preconditions: {alias:#?}"
+    );
+}
+
+#[test]
+fn immutable_boolean_constants_skip_unreachable_branches() {
+    let diagnostics = diagnostics("(let b false) (if b (car []) 42)", 2);
+    assert!(
+        !has(&diagnostics, "vector may be empty"),
+        "a false snapshot makes the unsafe branch unreachable: {diagnostics:#?}"
+    );
+}
+
+#[test]
+fn relational_collection_facts_survive_safe_aliases_and_transforms() {
+    let guarded_last = diagnostics(
+        "(let empty? (lambda xs (= (length xs) 0))) (let f (lambda xs (if (empty? xs) 0 (get (- (length xs) 1) xs))))",
+        2,
+    );
+    assert!(
+        !has(&guarded_last, "index not proven safe"),
+        "a nonempty guard proves the direct last index: {guarded_last:#?}"
+    );
+
+    let reversed = diagnostics(
+        "(let empty? (lambda xs (= (length xs) 0))) (let reverse (lambda xs xs)) (let f (lambda xs (if (empty? xs) 0 (car (reverse xs)))))",
+        3,
+    );
+    assert!(
+        !has(&reversed, "vector may be empty"),
+        "reverse preserves a nonempty collection: {reversed:#?}"
+    );
+
+    let boolean_alias = diagnostics(
+        "(let empty? (lambda xs (= (length xs) 0))) (let f (lambda xs (do (let is-empty (empty? xs)) (if is-empty 0 (car xs)))))",
+        2,
+    );
+    assert!(
+        !has(&boolean_alias, "vector may be empty"),
+        "an immutable Boolean predicate alias retains its branch fact: {boolean_alias:#?}"
+    );
+
+    let saved_length = diagnostics(
+        "(let f (lambda xs (do (let n (length xs)) (if (> n 0) (get (- n 1) xs) 0))))",
+        1,
+    );
+    assert!(
+        !has(&saved_length, "index not proven safe"),
+        "a saved length retains its source relationship: {saved_length:#?}"
+    );
+}
+
+#[test]
+fn branch_refinement_is_local_but_proves_the_guarded_access() {
+    let diagnostics = diagnostics(
+        "(let empty? (lambda xs (= (length xs) 0))) (let f (lambda xs (block (if (empty? xs) 0 (car xs)) (pop-val! xs))))",
+        2,
+    );
+    assert!(
+        !has(&diagnostics, "`(car xs)`"),
+        "the guarded access must use the false-branch nonempty fact: {diagnostics:#?}"
+    );
+    assert!(
+        has(&diagnostics, "`(pop-val! xs)`"),
+        "the following access is unguarded and must still warn: {diagnostics:#?}"
+    );
+}
+
 fn vector_literal(length: usize) -> String {
     format!(
         "[{}]",
@@ -316,7 +437,7 @@ fn model_check_alias_capture_and_comparison_direction_equivalence() {
         "(let max 2147483647) (let alias max) (let f (lambda x (if (>= x alias) x (+ x 1))))",
     ];
     for source in safe_forms {
-        let found = diagnostics(source, source.matches("(let ").count());
+        let found = diagnostics(&source, source.matches("(let ").count());
         assert!(
             !has(&found, "overflow possible"),
             "constant/ordering equivalence was not recognized\nsource: {source}\ndiagnostics: {found:#?}"
@@ -344,5 +465,31 @@ fn model_check_diagnostic_categories_are_stable_and_nonduplicated() {
         unique.len(),
         found.len(),
         "duplicate diagnostics: {found:#?}"
+    );
+}
+
+#[test]
+fn model_check_filter_element_refinement_is_invalidated_by_mutation() {
+    let source = r#"
+        (let empty? (lambda xs (= (length xs) 0)))
+        (let filter (lambda fn? xs (if (empty? xs) xs (do
+          (let out [])
+          (mut i 0)
+          (while (< i (length xs)) (do
+            (let item (get i xs))
+            (if (fn? item) (push! item out))
+            (alter! i (+ i 1))))
+          out))))
+        (let exclude (lambda fn? xs (filter (lambda item (not (fn? item))) xs)))
+        (let xs [[] [1] [2]])
+        (let ys (exclude empty? xs))
+        (let first (get 0 ys))
+        (pop-val! first)
+        (car first)
+    "#;
+    let found = diagnostics(source, source.matches("(let ").count());
+    assert!(
+        found.iter().any(|message| message.contains("(car first)")),
+        "mutating a selected element must invalidate its nonempty refinement\n{found:#?}"
     );
 }

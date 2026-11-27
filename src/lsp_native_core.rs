@@ -1458,6 +1458,7 @@ pub fn diagnostic_summary_without_snippet(message: &str) -> String {
 pub fn static_analysis_diagnostic_snippet(message: &str) -> Option<String> {
     if !message.starts_with("static bounds:")
         && !message.starts_with("static arithmetic:")
+        && !message.starts_with("static table:")
         && !message.starts_with("termination:")
     {
         return None;
@@ -1482,6 +1483,7 @@ pub fn static_analysis_diagnostic_summary(message: &str) -> String {
         first_line
             .strip_prefix("static bounds: ")
             .or_else(|| first_line.strip_prefix("static arithmetic: "))
+            .or_else(|| first_line.strip_prefix("static table: "))
             .unwrap_or(first_line),
     )
 }
@@ -1577,14 +1579,54 @@ pub fn static_analysis_diagnostic_ranges(
     message: &str,
     user_form_index: usize,
 ) -> Vec<CoreRange> {
+    static_analysis_diagnostic_ranges_for_occurrence(text, message, user_form_index, None)
+}
+
+/// As `static_analysis_diagnostic_ranges`, but selects one matching source
+/// occurrence when analysis identified which same-text operation produced the
+/// finding. This prevents one unsafe `(car xs)` from warning at every
+/// identical `(car xs)` in the same form.
+pub fn static_analysis_diagnostic_ranges_for_occurrence(
+    text: &str,
+    message: &str,
+    user_form_index: usize,
+    source_occurrence: Option<usize>,
+) -> Vec<CoreRange> {
+    static_analysis_diagnostic_ranges_for_origin(
+        text,
+        message,
+        user_form_index,
+        source_occurrence,
+        None,
+    )
+}
+
+/// Maps a static-analysis warning using the user-facing call prefix preserved
+/// before higher-order callback or wrapper expansion.  A generated operation
+/// such as `(car __static_analysis_element)` has no literal source spelling;
+/// its originating `(map car ...)` does.
+pub fn static_analysis_diagnostic_ranges_for_origin(
+    text: &str,
+    message: &str,
+    user_form_index: usize,
+    source_occurrence: Option<usize>,
+    source_snippet: Option<&str>,
+) -> Vec<CoreRange> {
     let destructuring_ranges = destructuring_source_ranges(text, message, user_form_index);
     if !destructuring_ranges.is_empty() {
         return destructuring_ranges;
     }
-    let Some(snippet) = static_analysis_diagnostic_snippet(message) else {
+    let Some(snippet) = source_snippet
+        .map(str::to_string)
+        .or_else(|| static_analysis_diagnostic_snippet(message))
+    else {
         return Vec::new();
     };
-    diagnostic_ranges_in_user_form(text, message, &snippet, user_form_index)
+    let ranges = diagnostic_ranges_in_user_form(text, message, &snippet, user_form_index);
+    match source_occurrence {
+        Some(occurrence) => ranges.get(occurrence).copied().into_iter().collect(),
+        None => ranges,
+    }
 }
 
 fn generated_lambda_argument_index(message: &str) -> Option<usize> {
@@ -1807,7 +1849,9 @@ pub fn collect_user_bound_symbols_from_exprs(exprs: &[Expression], out: &mut Has
 }
 
 fn is_source_type_parameter_name(name: &str) -> bool {
-    name.chars().next().is_some_and(|first| first.is_ascii_uppercase())
+    name.chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_uppercase())
         && !matches!(name, "Int" | "Dec" | "Bool" | "Char")
 }
 
@@ -1886,7 +1930,8 @@ pub fn enum_variant_type_in_source(text: &str, symbol: &str) -> Option<String> {
                     match variant {
                         Expression::Word(name) if name == symbol => return Some(result.clone()),
                         Expression::Apply(parts) => {
-                            if !matches!(parts.first(), Some(Expression::Word(name)) if name == symbol) {
+                            if !matches!(parts.first(), Some(Expression::Word(name)) if name == symbol)
+                            {
                                 continue;
                             }
                             // `(Node value Int left Tree)` is a curried

@@ -46,3 +46,6 @@ examples/demo/*
 !docs/src/examples/grid-paths.md
 !docs/src/examples/enum-table-serialization.md
 miscs/ai
+miscs/ollama-calque/
+miscs/que-viz/
+miscs/website

@@ -855,10 +855,12 @@ fn emit_debug_analysis_warnings(path: &str, source: &str, typed: &TypedExpressio
     ) {
         let message = crate::lsp_native_core::restore_generated_source_names(&finding.message);
         let summary = crate::lsp_native_core::static_analysis_diagnostic_summary(&message);
-        let range = crate::lsp_native_core::static_analysis_diagnostic_ranges(
+        let range = crate::lsp_native_core::static_analysis_diagnostic_ranges_for_origin(
             source,
             &finding.message,
             finding.user_form_index,
+            finding.source_occurrence,
+            finding.source_snippet.as_deref(),
         )
         .into_iter()
         .next();

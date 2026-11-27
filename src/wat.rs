@@ -872,6 +872,10 @@ fn builtin_fn_tag(name: &str) -> Option<i32> {
         "capacity!" => Some(41),
         "fst" => Some(23),
         "snd" => Some(24),
+        // `car` has a direct fast lowering, but it is also a normal
+        // first-class function.  Give the latter a distinct runtime tag so
+        // aliases such as `(let head car)` can be passed to `map`.
+        "car" => Some(42),
         "+." => Some(25),
         "-." => Some(26),
         "*." => Some(27),
@@ -894,7 +898,7 @@ fn builtin_tag_arity(tag: i32) -> Option<usize> {
         1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 25 | 26
         | 27 | 28 | 29 | 30 | 31 | 32 | 33 | 34 | 37 | 39 | 41 => Some(2),
         21 => Some(3),
-        18 | 19 | 20 | 22 | 23 | 24 | 35 | 36 | 38 | 40 => Some(1),
+        18 | 19 | 20 | 22 | 23 | 24 | 35 | 36 | 38 | 40 | 42 => Some(1),
         _ => None,
     }
 }
@@ -1938,14 +1942,56 @@ fn collect_top_level_let_names(items: &[Expression]) -> HashSet<String> {
     names
 }
 
+/// Immutable top-level bindings can alias a built-in or user helper.  Retain
+/// the simple word-to-word part of that graph while planning main so an
+/// effect through `(let clear empty!)` is treated just like `empty!` itself.
+fn collect_top_level_callable_aliases(items: &[Expression]) -> HashMap<String, String> {
+    let mut aliases = HashMap::new();
+    for item in items.iter().skip(1) {
+        let Expression::Apply(binding) = item else {
+            continue;
+        };
+        let [Expression::Word(keyword), Expression::Word(name), Expression::Word(target)] =
+            binding.as_slice()
+        else {
+            continue;
+        };
+        if keyword == "let" {
+            aliases.insert(name.clone(), target.clone());
+        }
+    }
+    aliases
+}
+
+fn resolve_top_level_callable_alias<'a>(
+    name: &'a str,
+    aliases: &'a HashMap<String, String>,
+) -> &'a str {
+    let mut current = name;
+    let mut seen = HashSet::new();
+    while seen.insert(current.to_string()) {
+        let Some(next) = aliases.get(current) else {
+            break;
+        };
+        current = next;
+    }
+    current
+}
+
 fn collect_main_mutated_top_level_let_names(items: &[Expression]) -> HashSet<String> {
     let top_level_let_names = collect_top_level_let_names(items);
+    let callable_aliases = collect_top_level_callable_aliases(items);
     let mut out = HashSet::new();
     for item in items.iter().skip(1) {
         if is_top_level_binding_form(item) || is_extern_decl_form(item) {
             continue;
         }
-        collect_main_mutated_top_level_let_names_in_expr(item, &top_level_let_names, &mut out);
+        collect_main_mutated_top_level_let_names_in_expr(
+            item,
+            &top_level_let_names,
+            &callable_aliases,
+            &mut out,
+        );
     }
     out
 }
@@ -1972,18 +2018,20 @@ fn is_extern_decl_form(expr: &Expression) -> bool {
 fn collect_main_mutated_top_level_let_names_in_expr(
     expr: &Expression,
     top_level_let_names: &HashSet<String>,
+    callable_aliases: &HashMap<String, String>,
     out: &mut HashSet<String>,
 ) {
     let Expression::Apply(items) = expr else {
         return;
     };
     if let Some(Expression::Word(op)) = items.first() {
+        let op = resolve_top_level_callable_alias(op, callable_aliases);
         // Core collection forms have already been lowered to the private
         // receiver-first ABI at this point.  Public/library mutators, on the
         // other hand, deliberately put their mutated data last.  Treating all
         // bang names as receiver-first used to let `(Table/set! key value t)`
         // be lifted past its earlier top-level effects.
-        let target = match op.as_str() {
+        let target = match op {
             "set!" | "push!" | "pop!" | "pop-val!" | "alter!" | "&alter!" => items.get(1),
             _ if op.ends_with('!') => items.last(),
             _ => None,
@@ -1995,7 +2043,12 @@ fn collect_main_mutated_top_level_let_names_in_expr(
         }
     }
     for item in items {
-        collect_main_mutated_top_level_let_names_in_expr(item, top_level_let_names, out);
+        collect_main_mutated_top_level_let_names_in_expr(
+            item,
+            top_level_let_names,
+            callable_aliases,
+            out,
+        );
     }
 }
 
@@ -6611,6 +6664,14 @@ fn emit_vector_runtime(
       call $tuple_snd
     else
     local.get $f
+    i32.const 42
+    i32.eq
+    if (result i32)
+      local.get $a
+      i32.const 0
+      call $vec_get_i32
+    else
+    local.get $f
     i32.const 18
     i32.eq
     if (result i32)
@@ -6643,6 +6704,7 @@ fn emit_vector_runtime(
           end
         end
       end
+    end
     end
     end
     end
@@ -14460,7 +14522,8 @@ fn vector_mutations_are_loop_replacement_sets(
             // Both nested loops and closures may mutate a captured vector.
             // Do not cache a surrounding `i < (length xs)` bound unless all
             // mutations are known indexed replacements at that same index.
-            if matches!(items.first(), Some(Expression::Word(op)) if op == "lambda" || op == "while") {
+            if matches!(items.first(), Some(Expression::Word(op)) if op == "lambda" || op == "while")
+            {
                 return false;
             }
             if let [Expression::Word(op), Expression::Word(target), ..] = &items[..] {
@@ -16983,6 +17046,14 @@ fn compile_expr(node: &TypedExpression, ctx: &Ctx<'_>) -> Result<String, String>
                     compile_borrowed_top_level_cached_ref(w, ctx, ctx.tmp_i32)
                 {
                     Ok(borrowed)
+                } else if let Some(tag) = builtin_fn_tag(w) {
+                    // Builtins are ordinary first-class function values.
+                    // Their type signatures also appear in `fn_sigs`, but
+                    // unlike user functions they have no generated function
+                    // id; dispatch uses this runtime tag instead.  Check the
+                    // tag before `fn_sigs` so `(let head car)` works just as
+                    // `(let clear empty!)` does.
+                    Ok(format!("i32.const {}", tag))
                 } else if let Some((params, _ret)) = ctx.fn_sigs.get(w) {
                     if params.is_empty() {
                         Ok(format!("call ${}", ident(w)))
@@ -17004,8 +17075,6 @@ fn compile_expr(node: &TypedExpression, ctx: &Ctx<'_>) -> Result<String, String>
                         .iter()
                         .position(|variant| variant.name == *w)
                         .ok_or_else(|| format!("Unknown enum variant '{}'", w))?;
-                    Ok(format!("i32.const {}", tag))
-                } else if let Some(tag) = builtin_fn_tag(w) {
                     Ok(format!("i32.const {}", tag))
                 } else {
                     Err(format!("Unsupported free word in wasm backend: '{}'", w))
