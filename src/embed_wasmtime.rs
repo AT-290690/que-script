@@ -5,15 +5,98 @@
 //! asynchronous host functions for a later layer.
 
 use crate::embed::{self, CompiledModule};
+pub use crate::embed::{EmbedError, EmbedResult};
 use crate::types::Type;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 use wasmtime::{
-    Caller, Extern, FuncType, Instance as WasmtimeInstance, Linker, Module, Store, Val, ValType,
+    Caller, Config, Extern, FuncType, Instance as WasmtimeInstance, Linker, Module, Store,
+    StoreLimits, StoreLimitsBuilder, Val, ValType,
 };
 
 type I32HostCallback = Arc<dyn Fn(&[i32]) -> i32 + Send + Sync + 'static>;
-type StringHostCallback = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync + 'static>;
+type StringHostCallback = Arc<dyn Fn(&str) -> EmbedResult<String> + Send + Sync + 'static>;
+// Wasmtime stores the deadline relative to the engine's current epoch. `MAX`
+// would overflow that addition in debug builds, so use a deadline that is
+// practically unreachable for an ordinary embedding process instead.
+const INACTIVE_EPOCH_DEADLINE: u64 = 1_000_000_000;
+
+/// Resource limits applied to every instance created by an [`Engine`].
+///
+/// All limits are opt-in. This preserves the existing embedding behavior for
+/// trusted applications, while allowing a host that runs user-authored scripts
+/// to establish a deterministic instruction budget and a linear-memory cap.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExecutionLimits {
+    /// Maximum Wasm fuel available to one exported Calque call.
+    ///
+    /// Most Wasm instructions consume one unit. Exhausting this budget traps
+    /// the call; the next top-level call receives a fresh budget.
+    pub fuel: Option<u64>,
+    /// Maximum bytes to which Calque's linear memory may grow for one instance.
+    pub memory_bytes: Option<usize>,
+}
+
+impl ExecutionLimits {
+    /// A convenient explicit sandbox policy for a host that accepts scripts
+    /// from outside its own trusted codebase.
+    pub const fn sandboxed(fuel: u64, memory_bytes: usize) -> Self {
+        Self {
+            fuel: Some(fuel),
+            memory_bytes: Some(memory_bytes),
+        }
+    }
+}
+
+/// A cancellation signal for an in-progress Calque call.
+///
+/// Clone this value into the thread or task which owns cancellation, then pass
+/// the original to [`Instance::call_cancellable`] or
+/// [`Instance::call_i32_cancellable`]. Cancellation stops executing Wasm; it
+/// cannot interrupt a host callback that has already blocked in Rust.
+#[derive(Clone, Default)]
+pub struct CancellationToken {
+    state: Arc<CancellationState>,
+}
+
+#[derive(Default)]
+struct CancellationState {
+    cancelled: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl CancellationToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Request cancellation. The active call traps at its next Wasm epoch
+    /// check, which is independent of Calque source-level cancellation.
+    pub fn cancel(&self) {
+        let mut cancelled = self
+            .state
+            .cancelled
+            .lock()
+            .expect("cancellation lock poisoned");
+        *cancelled = true;
+        self.state.changed.notify_all();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self
+            .state
+            .cancelled
+            .lock()
+            .expect("cancellation lock poisoned")
+    }
+}
+
+struct StoreState {
+    limits: StoreLimits,
+    fuel: Option<u64>,
+}
 
 /// A value that can cross the safe Rust/Calque embedding boundary.
 ///
@@ -66,20 +149,50 @@ struct StringHostFunction {
 /// The engine owns the allowed host imports. Calque source has no ambient
 /// access to Rust capabilities: an `extern` can instantiate only when the host
 /// registered the matching module/import pair.
+#[derive(Clone)]
 pub struct Engine {
     engine: wasmtime::Engine,
     i32_host_functions: Vec<I32HostFunction>,
     string_host_functions: Vec<StringHostFunction>,
+    limits: ExecutionLimits,
 }
 
 impl Engine {
-    pub fn new() -> Result<Self, String> {
-        let engine = wasmtime::Engine::default();
+    /// Create an unrestricted engine. Use [`Self::with_limits`] when the host
+    /// runs untrusted or resource-bounded scripts.
+    pub fn new() -> EmbedResult<Self> {
+        Self::with_limits(ExecutionLimits::default())
+    }
+
+    /// Create an engine whose instances receive the supplied resource limits.
+    ///
+    /// Epoch interruption is enabled for every embedding engine so the typed
+    /// timeout and cancellation APIs remain available. Calls that do not opt
+    /// into those APIs receive an effectively infinite deadline.
+    pub fn with_limits(limits: ExecutionLimits) -> EmbedResult<Self> {
+        let mut config = Config::new();
+        config.epoch_interruption(true);
+        if limits.fuel.is_some() {
+            config.consume_fuel(true);
+        }
+        let engine = wasmtime::Engine::new(&config).map_err(|error| EmbedError::Engine {
+            message: error.to_string(),
+        })?;
         Ok(Self {
             engine,
             i32_host_functions: Vec::new(),
             string_host_functions: Vec::new(),
+            limits,
         })
+    }
+
+    /// Advance the engine's interruption epoch.
+    ///
+    /// Most hosts should prefer [`Instance::call_with_timeout`] or a
+    /// [`CancellationToken`]. This lower-level hook is useful when a host owns
+    /// a shared scheduler and wants several instances to share its ticks.
+    pub fn increment_epoch(&self) {
+        self.engine.increment_epoch();
     }
 
     /// Register a scalar Wasm host import.
@@ -108,7 +221,7 @@ impl Engine {
     /// JSON, HTTP bodies, database query text, and similar integrations.
     pub fn register_string<F>(&mut self, module: &str, name: &str, callback: F)
     where
-        F: Fn(&str) -> Result<String, String> + Send + Sync + 'static,
+        F: Fn(&str) -> EmbedResult<String> + Send + Sync + 'static,
     {
         self.string_host_functions.push(StringHostFunction {
             module: module.to_string(),
@@ -123,17 +236,34 @@ impl Engine {
         source: &str,
         exports: &[&str],
         enable_optimizer: bool,
-    ) -> Result<CompiledModule, String> {
+    ) -> EmbedResult<CompiledModule> {
         embed::compile_module(source, exports, enable_optimizer)
     }
 
     /// Instantiate a previously compiled module with the functions registered
     /// on this engine.
-    pub fn instantiate(&self, compiled: &CompiledModule) -> Result<Instance, String> {
-        let module = Module::new(&self.engine, &compiled.wasm)
-            .map_err(|error| format!("failed to load Calque Wasm module: {error}"))?;
-        let mut store = Store::new(&self.engine, ());
-        let mut linker = Linker::new(&self.engine);
+    pub fn instantiate(&self, compiled: &CompiledModule) -> EmbedResult<Instance> {
+        let module =
+            Module::new(&self.engine, &compiled.wasm).map_err(|error| EmbedError::Module {
+                message: error.to_string(),
+            })?;
+        let mut store = Store::new(
+            &self.engine,
+            StoreState {
+                limits: store_limits(&self.limits),
+                fuel: self.limits.fuel,
+            },
+        );
+        store.limiter(|state| &mut state.limits);
+        if let Some(fuel) = self.limits.fuel {
+            store.set_fuel(fuel).map_err(|error| EmbedError::Engine {
+                message: format!("failed to configure Calque fuel: {error}"),
+            })?;
+        }
+        // Epoch interruption is enabled for timeout/cancellation support, but
+        // ordinary calls must not inherit an immediate deadline.
+        store.set_epoch_deadline(INACTIVE_EPOCH_DEADLINE);
+        let mut linker = Linker::<StoreState>::new(&self.engine);
 
         for host in &self.i32_host_functions {
             let callback = Arc::clone(&host.callback);
@@ -161,16 +291,18 @@ impl Engine {
                         Ok(())
                     },
                 )
-                .map_err(|error| {
-                    format!(
+                .map_err(|error| EmbedError::Instantiation {
+                    message: format!(
                         "failed to register Calque host import {}.{}: {error}",
                         host.module, host.name
-                    )
+                    ),
                 })?;
         }
 
         for host in &self.string_host_functions {
             let callback = Arc::clone(&host.callback);
+            let module_name = host.module.clone();
+            let import_name = host.name.clone();
             let signature = FuncType::new(&self.engine, [ValType::I32], [ValType::I32]);
             linker
                 .func_new(
@@ -185,7 +317,16 @@ impl Engine {
                             }
                         }
                         .map_err(wasmtime::Error::msg)?;
-                        let output = callback(&input).map_err(wasmtime::Error::msg)?;
+                        let output = callback(&input).map_err(|error| {
+                            wasmtime::Error::msg(
+                                EmbedError::HostCallback {
+                                    module: module_name.clone(),
+                                    name: import_name.clone(),
+                                    message: error.to_string(),
+                                }
+                                .to_string(),
+                            )
+                        })?;
                         results[0] = Val::I32(
                             caller_encode_string(&mut caller, &output)
                                 .map_err(wasmtime::Error::msg)?,
@@ -193,20 +334,24 @@ impl Engine {
                         Ok(())
                     },
                 )
-                .map_err(|error| {
-                    format!(
+                .map_err(|error| EmbedError::Instantiation {
+                    message: format!(
                         "failed to register Calque string host import {}.{}: {error}",
                         host.module, host.name
-                    )
+                    ),
                 })?;
         }
 
-        let instance = linker
-            .instantiate(&mut store, &module)
-            .map_err(|error| format!("failed to instantiate Calque module: {error}"))?;
+        let instance =
+            linker
+                .instantiate(&mut store, &module)
+                .map_err(|error| EmbedError::Instantiation {
+                    message: error.to_string(),
+                })?;
         Ok(Instance {
             store,
             instance,
+            engine: self.engine.clone(),
             exports: compiled
                 .exports
                 .iter()
@@ -222,32 +367,62 @@ impl Engine {
 /// [`Self::call`] is the normal typed API. [`Self::call_i32`] remains available
 /// for hosts that deliberately use the raw scalar Wasm ABI.
 pub struct Instance {
-    store: Store<()>,
+    store: Store<StoreState>,
     instance: WasmtimeInstance,
+    engine: wasmtime::Engine,
     exports: HashMap<String, crate::wat::ModuleExport>,
 }
 
 impl Instance {
     /// Call a selected Calque export using the raw scalar `i32` ABI.
-    pub fn call_i32(&mut self, export: &str, args: &[i32]) -> Result<i32, String> {
+    pub fn call_i32(&mut self, export: &str, args: &[i32]) -> EmbedResult<i32> {
+        self.reset_call_fuel()?;
         self.call_raw_i32(export, args)
+    }
+
+    /// Call a scalar export with a deterministic time-independent fuel budget.
+    pub fn call_i32_cancellable(
+        &mut self,
+        export: &str,
+        args: &[i32],
+        cancellation: &CancellationToken,
+    ) -> EmbedResult<i32> {
+        self.call_interruptibly(cancellation, None, |instance| {
+            instance.call_i32(export, args)
+        })
+    }
+
+    /// Call a scalar export and stop it if it does not finish in `timeout`.
+    pub fn call_i32_with_timeout(
+        &mut self,
+        export: &str,
+        args: &[i32],
+        timeout: Duration,
+    ) -> EmbedResult<i32> {
+        let cancellation = CancellationToken::new();
+        self.call_interruptibly(&cancellation, Some(timeout), |instance| {
+            instance.call_i32(export, args)
+        })
     }
 
     /// Call a selected Calque export with values checked against its inferred
     /// boundary type. Managed values are built and decoded through Calque's
     /// exported runtime helpers, and are released on every return path.
-    pub fn call(&mut self, export: &str, args: &[Value]) -> Result<Value, String> {
-        let interface = self
-            .exports
-            .get(export)
-            .cloned()
-            .ok_or_else(|| format!("Calque module has no exported function '{export}'"))?;
+    pub fn call(&mut self, export: &str, args: &[Value]) -> EmbedResult<Value> {
+        self.reset_call_fuel()?;
+        let interface =
+            self.exports
+                .get(export)
+                .cloned()
+                .ok_or_else(|| EmbedError::MissingExport {
+                    name: export.to_string(),
+                })?;
         if interface.params.len() != args.len() {
-            return Err(format!(
-                "Calque export '{export}' expects {} argument(s), got {}",
-                interface.params.len(),
-                args.len()
-            ));
+            return Err(EmbedError::ArityMismatch {
+                export: export.to_string(),
+                expected: interface.params.len(),
+                actual: args.len(),
+            });
         }
 
         let mut encoded = Vec::with_capacity(args.len());
@@ -279,25 +454,160 @@ impl Instance {
         }
     }
 
-    fn call_raw_i32(&mut self, export: &str, args: &[i32]) -> Result<i32, String> {
+    /// Call an export while another thread retains the ability to cancel it.
+    ///
+    /// The token only interrupts executing Wasm. A host callback that blocks
+    /// in Rust must enforce its own timeout policy.
+    pub fn call_cancellable(
+        &mut self,
+        export: &str,
+        args: &[Value],
+        cancellation: &CancellationToken,
+    ) -> EmbedResult<Value> {
+        self.call_interruptibly(cancellation, None, |instance| instance.call(export, args))
+    }
+
+    /// Call an export with a wall-clock deadline.
+    ///
+    /// The deadline is enforced with Wasmtime epoch interruption. It is a
+    /// safety boundary for running Wasm and does not forcibly stop a blocked
+    /// Rust host callback.
+    pub fn call_with_timeout(
+        &mut self,
+        export: &str,
+        args: &[Value],
+        timeout: Duration,
+    ) -> EmbedResult<Value> {
+        let cancellation = CancellationToken::new();
+        self.call_interruptibly(&cancellation, Some(timeout), |instance| {
+            instance.call(export, args)
+        })
+    }
+
+    fn reset_call_fuel(&mut self) -> EmbedResult<()> {
+        // `get_fuel` reports an error when fuel accounting was not enabled on
+        // this engine, so avoid probing it for the unrestricted default.
+        if let Some(fuel) = self.store.data().fuel {
+            self.store
+                .set_fuel(fuel)
+                .map_err(|error| EmbedError::Engine {
+                    message: format!("failed to reset Calque fuel: {error}"),
+                })?;
+        }
+        Ok(())
+    }
+
+    fn call_interruptibly<T>(
+        &mut self,
+        cancellation: &CancellationToken,
+        timeout: Option<Duration>,
+        operation: impl FnOnce(&mut Self) -> EmbedResult<T>,
+    ) -> EmbedResult<T> {
+        if cancellation.is_cancelled() {
+            return Err(EmbedError::Cancelled);
+        }
+
+        // An epoch changes only interrupt a store whose deadline is close
+        // enough. Restore the inactive deadline below so a cancellation from
+        // an earlier call cannot affect later ordinary calls.
+        self.store.set_epoch_deadline(1);
+        let complete = Arc::new(AtomicBool::new(false));
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let state = Arc::clone(&cancellation.state);
+        let engine = self.engine.clone();
+        let complete_for_watcher = Arc::clone(&complete);
+        let interrupted_for_watcher = Arc::clone(&interrupted);
+
+        let result = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let started = Instant::now();
+                let mut cancelled = state.cancelled.lock().expect("cancellation lock poisoned");
+                loop {
+                    if complete_for_watcher.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if *cancelled {
+                        break;
+                    }
+
+                    match timeout {
+                        Some(timeout) => {
+                            let remaining = timeout.saturating_sub(started.elapsed());
+                            if remaining.is_zero() {
+                                break;
+                            }
+                            let (next, timed_out) = state
+                                .changed
+                                .wait_timeout(cancelled, remaining)
+                                .expect("cancellation lock poisoned");
+                            cancelled = next;
+                            if timed_out.timed_out() {
+                                break;
+                            }
+                        }
+                        None => {
+                            cancelled = state
+                                .changed
+                                .wait(cancelled)
+                                .expect("cancellation lock poisoned");
+                        }
+                    }
+                }
+
+                if !complete_for_watcher.load(Ordering::Acquire) {
+                    interrupted_for_watcher.store(true, Ordering::Release);
+                    engine.increment_epoch();
+                }
+            });
+
+            let result = operation(self);
+            complete.store(true, Ordering::Release);
+            cancellation.state.changed.notify_all();
+            result
+        });
+
+        self.store.set_epoch_deadline(INACTIVE_EPOCH_DEADLINE);
+        if interrupted.load(Ordering::Acquire) {
+            return Err(match timeout {
+                Some(timeout) => EmbedError::Timeout {
+                    milliseconds: timeout.as_millis(),
+                },
+                None => EmbedError::Cancelled,
+            });
+        }
+        result
+    }
+
+    fn call_raw_i32(&mut self, export: &str, args: &[i32]) -> EmbedResult<i32> {
         let function = self
             .instance
             .get_func(&mut self.store, export)
-            .ok_or_else(|| format!("Calque module has no exported function '{export}'"))?;
+            .ok_or_else(|| EmbedError::MissingExport {
+                name: export.to_string(),
+            })?;
         let params = args.iter().copied().map(Val::I32).collect::<Vec<_>>();
         let mut results = [Val::I32(0)];
-        function
-            .call(&mut self.store, &params, &mut results)
-            .map_err(|error| format!("Calque export '{export}' trapped: {error}"))?;
+        if let Err(error) = function.call(&mut self.store, &params, &mut results) {
+            if self.store.data().fuel.is_some() && self.store.get_fuel().ok() == Some(0) {
+                return Err(EmbedError::FuelExhausted {
+                    export: export.to_string(),
+                });
+            }
+            return Err(EmbedError::Runtime {
+                export: Some(export.to_string()),
+                message: error.to_string(),
+            });
+        }
         match results[0] {
             Val::I32(value) => Ok(value),
-            _ => Err(format!(
-                "Calque export '{export}' did not return an i32 ABI value"
-            )),
+            _ => Err(EmbedError::Runtime {
+                export: Some(export.to_string()),
+                message: "did not return an i32 ABI value".to_string(),
+            }),
         }
     }
 
-    fn encode_value(&mut self, typ: &Type, value: &Value) -> Result<i32, String> {
+    fn encode_value(&mut self, typ: &Type, value: &Value) -> EmbedResult<i32> {
         match (typ, value) {
             (Type::Unit, Value::Unit) => Ok(0),
             (Type::Int, Value::Int(value)) => Ok(*value),
@@ -321,21 +631,23 @@ impl Instance {
                     .iter()
                     .enumerate()
                     .find(|(_, candidate)| candidate.name == *variant)
-                    .ok_or_else(|| {
-                        format!(
+                    .ok_or_else(|| EmbedError::Type {
+                        message: format!(
                             "Calque enum '{}' has no variant '{}'",
                             enum_type.name, variant
-                        )
+                        ),
                     })?;
                 if enum_type.boxed {
                     self.encode_nominal(Some(tag as i32), &definition.fields, fields)
                 } else if fields.is_empty() {
                     Ok(tag as i32)
                 } else {
-                    Err(format!(
-                        "Calque immediate enum '{}' variant '{}' cannot carry fields",
-                        enum_type.name, variant
-                    ))
+                    Err(EmbedError::Type {
+                        message: format!(
+                            "Calque immediate enum '{}' variant '{}' cannot carry fields",
+                            enum_type.name, variant
+                        ),
+                    })
                 }
             }
             (Type::List(inner), Value::String(value)) if matches!(**inner, Type::Char) => {
@@ -345,24 +657,26 @@ impl Instance {
             (Type::List(inner), Value::Vector(values)) => self.encode_vector(inner, values),
             (Type::Tuple(types), Value::Tuple(values)) => {
                 if types.len() != values.len() {
-                    return Err(format!(
-                        "Calque tuple expects {} field(s), got {}",
-                        types.len(),
-                        values.len()
-                    ));
+                    return Err(EmbedError::Type {
+                        message: format!(
+                            "Calque tuple expects {} field(s), got {}",
+                            types.len(),
+                            values.len()
+                        ),
+                    });
                 }
                 self.encode_values_as_vector(types, values, true)
             }
-            (Type::Var(_) | Type::Function(_, _), _) => Err(format!(
-                "Calque embedding cannot pass non-concrete type '{typ}'"
-            )),
-            _ => Err(format!(
-                "Calque value does not match expected type '{typ}': {value:?}"
-            )),
+            (Type::Var(_) | Type::Function(_, _), _) => Err(EmbedError::Type {
+                message: format!("Calque embedding cannot pass non-concrete type '{typ}'"),
+            }),
+            _ => Err(EmbedError::Type {
+                message: format!("Calque value does not match expected type '{typ}': {value:?}"),
+            }),
         }
     }
 
-    fn encode_vector(&mut self, element_type: &Type, values: &[Value]) -> Result<i32, String> {
+    fn encode_vector(&mut self, element_type: &Type, values: &[Value]) -> EmbedResult<i32> {
         let types = std::iter::repeat_n(element_type.clone(), values.len()).collect::<Vec<_>>();
         self.encode_values_as_vector(&types, values, is_managed_type(element_type))
     }
@@ -372,13 +686,15 @@ impl Instance {
         tag: Option<i32>,
         field_types: &[crate::types::RecordField],
         fields: &[Value],
-    ) -> Result<i32, String> {
+    ) -> EmbedResult<i32> {
         if fields.len() != field_types.len() {
-            return Err(format!(
-                "Calque nominal value expects {} field(s), got {}",
-                field_types.len(),
-                fields.len()
-            ));
+            return Err(EmbedError::Type {
+                message: format!(
+                    "Calque nominal value expects {} field(s), got {}",
+                    field_types.len(),
+                    fields.len()
+                ),
+            });
         }
         let ref_words = nominal_ref_words(field_types);
         let pointer = match tag {
@@ -427,7 +743,7 @@ impl Instance {
         types: &[Type],
         values: &[Value],
         elements_are_references: bool,
-    ) -> Result<i32, String> {
+    ) -> EmbedResult<i32> {
         let vector = self.call_raw_i32("make_vec", &[i32::from(elements_are_references)])?;
         for (typ, value) in types.iter().zip(values) {
             let encoded = match self.encode_value(typ, value) {
@@ -453,15 +769,19 @@ impl Instance {
         Ok(vector)
     }
 
-    fn decode_value(&mut self, typ: &Type, raw: i32) -> Result<Value, String> {
+    fn decode_value(&mut self, typ: &Type, raw: i32) -> EmbedResult<Value> {
         match typ {
             Type::Unit => Ok(Value::Unit),
             Type::Int => Ok(Value::Int(raw)),
             Type::Dec => Ok(Value::Dec(raw)),
             Type::Bool => Ok(Value::Bool(raw != 0)),
-            Type::Char => char::from_u32(raw as u32)
-                .map(Value::Char)
-                .ok_or_else(|| format!("Calque returned invalid Char code point {raw}")),
+            Type::Char => {
+                char::from_u32(raw as u32)
+                    .map(Value::Char)
+                    .ok_or_else(|| EmbedError::Type {
+                        message: format!("Calque returned invalid Char code point {raw}"),
+                    })
+            }
             Type::Enum(enum_type) if !enum_type.boxed => Ok(Value::EnumTag(raw)),
             Type::Enum(enum_type) => {
                 let tag = self.call_raw_i32("enum_tag", &[raw])?;
@@ -469,11 +789,11 @@ impl Instance {
                     .variants()
                     .get(tag as usize)
                     .cloned()
-                    .ok_or_else(|| {
-                        format!(
+                    .ok_or_else(|| EmbedError::Type {
+                        message: format!(
                             "Calque returned invalid tag {tag} for enum '{}'",
                             enum_type.name
-                        )
+                        ),
                     })?;
                 let fields = self.decode_nominal_fields(&variant.fields, raw)?;
                 Ok(Value::Enum {
@@ -487,7 +807,9 @@ impl Instance {
                 let mut out = String::with_capacity(values.len());
                 for value in values {
                     let Value::Char(character) = value else {
-                        return Err("Calque string contained a non-character value".to_string());
+                        return Err(EmbedError::Type {
+                            message: "Calque string contained a non-character value".to_string(),
+                        });
                     };
                     out.push(character);
                 }
@@ -499,9 +821,9 @@ impl Instance {
                 name: record.name.clone(),
                 fields: self.decode_nominal_fields(&record.fields, raw)?,
             }),
-            Type::Var(_) | Type::Function(_, _) => Err(format!(
-                "Calque embedding cannot decode non-concrete type '{typ}'"
-            )),
+            Type::Var(_) | Type::Function(_, _) => Err(EmbedError::Type {
+                message: format!("Calque embedding cannot decode non-concrete type '{typ}'"),
+            }),
         }
     }
 
@@ -509,7 +831,7 @@ impl Instance {
         &mut self,
         field_types: &[crate::types::RecordField],
         pointer: i32,
-    ) -> Result<Vec<Value>, String> {
+    ) -> EmbedResult<Vec<Value>> {
         field_types
             .iter()
             .enumerate()
@@ -520,10 +842,12 @@ impl Instance {
             .collect()
     }
 
-    fn decode_vector(&mut self, element_type: &Type, pointer: i32) -> Result<Vec<Value>, String> {
+    fn decode_vector(&mut self, element_type: &Type, pointer: i32) -> EmbedResult<Vec<Value>> {
         let len = self.call_raw_i32("vec_len", &[pointer])?;
         if len < 0 {
-            return Err(format!("Calque vector reported negative length {len}"));
+            return Err(EmbedError::Type {
+                message: format!("Calque vector reported negative length {len}"),
+            });
         }
         let mut out = Vec::with_capacity(len as usize);
         for index in 0..len {
@@ -533,13 +857,15 @@ impl Instance {
         Ok(out)
     }
 
-    fn decode_tuple(&mut self, types: &[Type], pointer: i32) -> Result<Vec<Value>, String> {
+    fn decode_tuple(&mut self, types: &[Type], pointer: i32) -> EmbedResult<Vec<Value>> {
         let len = self.call_raw_i32("vec_len", &[pointer])?;
         if len != types.len() as i32 {
-            return Err(format!(
-                "Calque tuple expected {} field(s), runtime returned {len}",
-                types.len()
-            ));
+            return Err(EmbedError::Type {
+                message: format!(
+                    "Calque tuple expected {} field(s), runtime returned {len}",
+                    types.len()
+                ),
+            });
         }
         types
             .iter()
@@ -559,9 +885,17 @@ impl Instance {
         }
     }
 
-    fn release(&mut self, pointer: i32) -> Result<(), String> {
+    fn release(&mut self, pointer: i32) -> EmbedResult<()> {
         self.call_raw_i32("release", &[pointer]).map(|_| ())
     }
+}
+
+fn store_limits(limits: &ExecutionLimits) -> StoreLimits {
+    let mut builder = StoreLimitsBuilder::new();
+    if let Some(memory_bytes) = limits.memory_bytes {
+        builder = builder.memory_size(memory_bytes);
+    }
+    builder.build()
 }
 
 fn is_managed_type(typ: &Type) -> bool {
@@ -582,7 +916,11 @@ fn nominal_ref_words(fields: &[crate::types::RecordField]) -> Vec<i32> {
     words
 }
 
-fn caller_call_i32(caller: &mut Caller<'_, ()>, export: &str, args: &[i32]) -> Result<i32, String> {
+fn caller_call_i32(
+    caller: &mut Caller<'_, StoreState>,
+    export: &str,
+    args: &[i32],
+) -> Result<i32, String> {
     let function = match caller.get_export(export) {
         Some(Extern::Func(function)) => function,
         _ => return Err(format!("Calque runtime does not export '{export}'")),
@@ -600,7 +938,10 @@ fn caller_call_i32(caller: &mut Caller<'_, ()>, export: &str, args: &[i32]) -> R
     }
 }
 
-fn caller_decode_string(caller: &mut Caller<'_, ()>, pointer: i32) -> Result<String, String> {
+fn caller_decode_string(
+    caller: &mut Caller<'_, StoreState>,
+    pointer: i32,
+) -> Result<String, String> {
     let len = caller_call_i32(caller, "vec_len", &[pointer])?;
     if len < 0 {
         return Err(format!("Calque string reported negative length {len}"));
@@ -615,7 +956,7 @@ fn caller_decode_string(caller: &mut Caller<'_, ()>, pointer: i32) -> Result<Str
     Ok(output)
 }
 
-fn caller_encode_string(caller: &mut Caller<'_, ()>, value: &str) -> Result<i32, String> {
+fn caller_encode_string(caller: &mut Caller<'_, StoreState>, value: &str) -> Result<i32, String> {
     let pointer = caller_call_i32(caller, "make_vec", &[0])?;
     for character in value.chars() {
         if let Err(error) = caller_call_i32(caller, "vec_push", &[pointer, character as i32]) {
@@ -915,5 +1256,104 @@ mod tests {
                 fields: vec![Value::Int(42)],
             })
         );
+    }
+
+    #[test]
+    fn fuel_limit_stops_an_unbounded_calque_call() {
+        let engine = Engine::with_limits(ExecutionLimits {
+            fuel: Some(10_000),
+            memory_bytes: None,
+        })
+        .expect("Wasmtime engine should initialize");
+        let module = engine
+            .compile_module(
+                r#"
+                    (let spin
+                      (lambda ()
+                        (block
+                          (mut n 0)
+                          (while true (++ n))
+                          n)))
+                "#,
+                &["spin"],
+                false,
+            )
+            .expect("Calque module should compile");
+        let mut instance = engine
+            .instantiate(&module)
+            .expect("Calque module should instantiate");
+
+        let error = instance
+            .call_i32("spin", &[])
+            .expect_err("fuel-limited call should trap");
+        assert!(matches!(error, EmbedError::FuelExhausted { .. }));
+    }
+
+    #[test]
+    fn memory_limit_rejects_excessive_calque_allocation() {
+        let engine = Engine::with_limits(ExecutionLimits {
+            fuel: None,
+            memory_bytes: Some(2 * 1024 * 1024),
+        })
+        .expect("Wasmtime engine should initialize");
+        let module = engine
+            .compile_module(
+                r#"
+                    (let allocate
+                      (lambda size
+                        (length (Vector/new (lambda _ 0) size))))
+                "#,
+                &["allocate"],
+                true,
+            )
+            .expect("Calque module should compile");
+        let mut instance = engine
+            .instantiate(&module)
+            .expect("small memory-limited module should instantiate");
+
+        assert_eq!(instance.call_i32("allocate", &[8]), Ok(8));
+        assert!(
+            instance.call_i32("allocate", &[2_000_000]).is_err(),
+            "allocation beyond the configured Wasm memory cap should fail"
+        );
+    }
+
+    #[test]
+    fn timeout_and_explicit_cancellation_stop_unbounded_calque_calls() {
+        let engine = Engine::new().expect("Wasmtime engine should initialize");
+        let module = engine
+            .compile_module(
+                r#"
+                    (let spin
+                      (lambda ()
+                        (block
+                          (mut n 0)
+                          (while true (++ n))
+                          n)))
+                "#,
+                &["spin"],
+                false,
+            )
+            .expect("Calque module should compile");
+        let mut instance = engine
+            .instantiate(&module)
+            .expect("Calque module should instantiate");
+
+        let timeout = instance
+            .call_i32_with_timeout("spin", &[], Duration::from_millis(10))
+            .expect_err("timeout should stop unbounded Wasm");
+        assert!(matches!(timeout, EmbedError::Timeout { .. }));
+
+        let cancellation = CancellationToken::new();
+        let canceller = cancellation.clone();
+        let join = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            canceller.cancel();
+        });
+        let cancelled = instance
+            .call_i32_cancellable("spin", &[], &cancellation)
+            .expect_err("cancellation should stop unbounded Wasm");
+        join.join().expect("canceller should not panic");
+        assert!(matches!(cancelled, EmbedError::Cancelled));
     }
 }

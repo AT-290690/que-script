@@ -239,6 +239,37 @@ assert_eq!(instance.call_i32("final-price", &[120])?, 108);
 `Bool`, `Char`, `Dec`, and zero-payload enum values, all represented as Wasm
 `i32`.
 
+### Rust API compatibility
+
+The embedding API is public through `que::embed` and, with the
+`embed-wasmtime` feature, `que::embed_wasmtime`. Its public fallible methods
+return `EmbedResult<T>` and its errors are matchable as `EmbedError` rather
+than requiring hosts to parse error text:
+
+```rust
+use que::embed_wasmtime::{EmbedError, EmbedResult};
+
+fn report(error: EmbedError) -> EmbedResult<()> {
+    match error {
+        EmbedError::FuelExhausted { export } => {
+            eprintln!("{export} used its instruction budget");
+        }
+        EmbedError::Timeout { milliseconds } => {
+            eprintln!("script exceeded {milliseconds} ms");
+        }
+        EmbedError::Type { message } => eprintln!("bad host value: {message}"),
+        other => eprintln!("Calque failed: {other}"),
+    }
+    Ok(())
+}
+```
+
+`EmbedError` is `#[non_exhaustive]`; downstream matches must retain a fallback
+arm so future releases can add more detail. The documented public embedding
+items and the `embed-wasmtime` feature name follow semantic versioning: patch
+releases within a `0.1.x` line do not introduce source-incompatible API
+changes; any breaking embedding change requires the next minor version.
+
 For calling Calque exports, prefer `Instance::call`. It checks the inferred
 Calque boundary type and safely marshals scalar values, strings, vectors, and
 tuples through Calque's own exported runtime helpers:
@@ -350,6 +381,65 @@ The compiler returns a module interface containing each selected function's
 inferred Calque parameter and result types. It rejects a polymorphic function
 at this boundary because `T -> T` has no single concrete Rust/Wasm ABI until a
 host chooses a specialization.
+
+### Resource limits, timeouts, and cancellation
+
+`Engine::new()` is deliberately unrestricted for trusted, application-owned
+scripts. A host that accepts user-authored scripts should construct an engine
+with an explicit policy instead:
+
+```rust
+use que::embed_wasmtime::{Engine, ExecutionLimits};
+
+let engine = Engine::with_limits(ExecutionLimits::sandboxed(
+    5_000_000,        // Wasm instructions per exported call
+    32 * 1024 * 1024, // bytes of Wasm linear memory per instance
+))?;
+```
+
+`fuel` is deterministic: each `Instance::call` or `Instance::call_i32` starts
+with the configured budget again. Exhausting it traps only that call. The
+memory cap applies to each Wasm instance's linear memory; it prevents the
+guest from growing its heap beyond the selected byte limit.
+
+For a wall-clock deadline, use the typed timeout variants. They return an
+error if the call has not completed in time:
+
+```rust
+use std::time::Duration;
+
+let result = instance.call_with_timeout(
+    "final-price",
+    &[Value::Int(120)],
+    Duration::from_millis(50),
+)?;
+```
+
+For externally initiated cancellation, give the running call a token and
+clone that token into the controlling thread or task:
+
+```rust
+use que::embed_wasmtime::CancellationToken;
+
+let cancellation = CancellationToken::new();
+let signal = cancellation.clone();
+std::thread::spawn(move || {
+    // After a client disconnect, shutdown signal, or host-specific deadline:
+    signal.cancel();
+});
+
+let result = instance.call_cancellable(
+    "final-price",
+    &[Value::Int(120)],
+    &cancellation,
+)?;
+```
+
+Timeouts and cancellation interrupt executing Wasm, not Rust code already
+running inside a registered host callback. Such callbacks must use their own
+I/O and timeout controls. Wasmtime epochs are shared by an `Engine`, so hosts
+that run independently cancellable calls concurrently should use a separate
+`Engine` for each isolation domain.
 
 For example, a Rust Wasmtime host can also register imports directly at the
 raw Wasm level:

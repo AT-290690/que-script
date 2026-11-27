@@ -196,17 +196,29 @@ pub struct ModuleExport {
     pub result: Type,
 }
 
+/// A concrete host import required by a compiled Calque module.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModuleImport {
+    pub module: String,
+    pub name: String,
+    pub local_name: String,
+    pub params: Vec<Type>,
+    pub result: Type,
+}
+
 /// WAT plus the inferred interface for a Calque module with selected exports.
 #[derive(Clone, Debug)]
 pub struct CompiledWatModule {
     pub wat: String,
     pub exports: Vec<ModuleExport>,
+    pub imports: Vec<ModuleImport>,
 }
 
 struct WatBuildOutput {
     monolithic_wat: String,
     split: SplitWatModules,
     exports: Vec<ModuleExport>,
+    imports: Vec<ModuleImport>,
 }
 
 #[derive(Clone)]
@@ -2009,7 +2021,7 @@ fn is_top_level_binding_form(expr: &Expression) -> bool {
 
 fn is_extern_decl_form(expr: &Expression) -> bool {
     matches!(expr, Expression::Apply(_))
-        && crate::externals::parse_extern_decl(expr)
+        && crate::externals::parse_extern_header(expr)
             .ok()
             .flatten()
             .is_some()
@@ -18918,8 +18930,22 @@ fn compile_program_to_wat_build_typed_with_opts(
             }
             for i in 1..items.len() {
                 if let Expression::Apply(let_items) = &items[i] {
-                    if let Ok(Some(extern_decl)) = crate::externals::parse_extern_decl(&items[i]) {
-                        externs.insert(extern_decl.local_name.clone(), extern_decl);
+                    if let Ok(Some(header)) = crate::externals::parse_extern_header(&items[i]) {
+                        let typ = child_at(i)
+                            .and_then(|node| node.children.get(4))
+                            .and_then(|node| node.typ.clone())
+                            .ok_or_else(|| {
+                                format!("Missing inferred extern signature for '{}'", header.local_name)
+                            })?;
+                        externs.insert(
+                            header.local_name.clone(),
+                            crate::externals::ExternDecl {
+                                module: header.module,
+                                import: header.import,
+                                local_name: header.local_name,
+                                typ,
+                            },
+                        );
                         continue;
                     }
                     if let [Expression::Word(kw), Expression::Word(name), rhs] = &let_items[..] {

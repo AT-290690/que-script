@@ -11,6 +11,111 @@ use crate::parser::{self, Expression};
 use crate::types;
 use crate::wat::{self, ModuleExport};
 use std::collections::HashSet;
+use std::error::Error;
+use std::fmt;
+
+/// Result returned by Calque's public Rust embedding API.
+pub type EmbedResult<T> = Result<T, EmbedError>;
+
+/// A structured failure from compiling or running embedded Calque.
+///
+/// The enum is non-exhaustive so Calque can add detail without making a
+/// downstream `match` source-incompatible. Match the named variants relevant
+/// to a host policy and include a wildcard arm for future versions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EmbedError {
+    /// Calque source, type inference, or Wasm generation failed.
+    Compilation { message: String },
+    /// Wasmtime could not initialize the configured engine.
+    Engine { message: String },
+    /// Wasmtime rejected the generated module before instantiation.
+    Module { message: String },
+    /// A selected export does not exist in the embedded module.
+    MissingExport { name: String },
+    /// A host supplied the wrong number of arguments to an export.
+    ArityMismatch {
+        export: String,
+        expected: usize,
+        actual: usize,
+    },
+    /// A value does not match the concrete Calque boundary type.
+    Type { message: String },
+    /// A registered host callback returned an error.
+    HostCallback {
+        module: String,
+        name: String,
+        message: String,
+    },
+    /// Wasmtime could not instantiate the module with the registered imports.
+    Instantiation { message: String },
+    /// A Calque export or runtime helper trapped.
+    Runtime {
+        export: Option<String>,
+        message: String,
+    },
+    /// A call exhausted the configured deterministic Wasm fuel budget.
+    FuelExhausted { export: String },
+    /// A call was cancelled before it completed.
+    Cancelled,
+    /// A call did not finish within the requested wall-clock deadline.
+    Timeout { milliseconds: u128 },
+}
+
+impl fmt::Display for EmbedError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Compilation { message } => {
+                write!(formatter, "Calque compilation failed: {message}")
+            }
+            Self::Engine { message } => {
+                write!(formatter, "failed to initialize Wasmtime: {message}")
+            }
+            Self::Module { message } => {
+                write!(formatter, "failed to load Calque Wasm module: {message}")
+            }
+            Self::MissingExport { name } => {
+                write!(formatter, "Calque module has no exported function '{name}'")
+            }
+            Self::ArityMismatch {
+                export,
+                expected,
+                actual,
+            } => write!(
+                formatter,
+                "Calque export '{export}' expects {expected} argument(s), got {actual}"
+            ),
+            Self::Type { message } => write!(formatter, "Calque boundary type error: {message}"),
+            Self::HostCallback {
+                module,
+                name,
+                message,
+            } => write!(
+                formatter,
+                "Calque host callback {module}.{name} failed: {message}"
+            ),
+            Self::Instantiation { message } => {
+                write!(formatter, "failed to instantiate Calque module: {message}")
+            }
+            Self::Runtime { export, message } => match export {
+                Some(export) => write!(formatter, "Calque export '{export}' trapped: {message}"),
+                None => write!(formatter, "Calque runtime trapped: {message}"),
+            },
+            Self::FuelExhausted { export } => {
+                write!(
+                    formatter,
+                    "Calque export '{export}' exhausted its fuel budget"
+                )
+            }
+            Self::Cancelled => write!(formatter, "Calque call was cancelled"),
+            Self::Timeout { milliseconds } => {
+                write!(formatter, "Calque call timed out after {milliseconds} ms")
+            }
+        }
+    }
+}
+
+impl Error for EmbedError {}
 
 /// A compiled Calque module ready for a Rust Wasm host to instantiate.
 #[derive(Clone, Debug)]
@@ -34,36 +139,42 @@ pub fn compile_module(
     source: &str,
     exports: &[&str],
     enable_optimizer: bool,
-) -> Result<CompiledModule, String> {
+) -> EmbedResult<CompiledModule> {
     let requested_exports = exports
         .iter()
         .map(|name| (*name).to_string())
         .collect::<Vec<_>>();
-    let user_bindings = source_top_level_binding_names(source)?;
+    let user_bindings = source_top_level_binding_names(source)
+        .map_err(|message| EmbedError::Compilation { message })?;
     for name in &requested_exports {
         if !user_bindings.contains(name) {
-            return Err(format!(
-                "module export '{name}' is not a top-level binding in this Calque source"
-            ));
+            return Err(EmbedError::MissingExport { name: name.clone() });
         }
     }
 
     // Embedded Rust hosts must use the library shipped with the same Calque
     // crate, not whichever que-lib.lisp happens to be installed system-wide.
     let source_with_export_roots = source_with_export_roots(source, &requested_exports);
-    let std_ast = baked::load_embedded_ast()?;
-    let mut definitions = baked::ast_to_definitions(std_ast, "embedded Calque library")?;
-    externals::extend_with_builtin_host_externs(&mut definitions)?;
-    let merged = parser::merge_std_and_program(&source_with_export_roots, definitions)?;
+    let std_ast =
+        baked::load_embedded_ast().map_err(|message| EmbedError::Compilation { message })?;
+    let mut definitions = baked::ast_to_definitions(std_ast, "embedded Calque library")
+        .map_err(|message| EmbedError::Compilation { message })?;
+    externals::extend_with_builtin_host_externs(&mut definitions)
+        .map_err(|message| EmbedError::Compilation { message })?;
+    let merged = parser::merge_std_and_program(&source_with_export_roots, definitions)
+        .map_err(|message| EmbedError::Compilation { message })?;
     let (env, next_id) = types::create_builtin_environment(types::TypeEnv::new());
-    let (_, typed) = infer::infer_with_builtins_typed(&merged, (env, next_id))?;
+    let (_, typed) = infer::infer_with_builtins_typed(&merged, (env, next_id))
+        .map_err(|message| EmbedError::Compilation { message })?;
     let compiled = wat::compile_program_to_wat_typed_module_with_opts(
         &typed,
         &requested_exports,
         enable_optimizer,
-    )?;
-    let wasm = ::wat::parse_str(&compiled.wat)
-        .map_err(|error| format!("internal error: generated invalid Wasm text: {error}"))?;
+    )
+    .map_err(|message| EmbedError::Compilation { message })?;
+    let wasm = ::wat::parse_str(&compiled.wat).map_err(|error| EmbedError::Compilation {
+        message: format!("internal error: generated invalid Wasm text: {error}"),
+    })?;
 
     Ok(CompiledModule {
         wasm,
@@ -73,7 +184,7 @@ pub fn compile_module(
 }
 
 /// Convenience form for the normal optimized embedded-module build.
-pub fn compile_module_optimized(source: &str, exports: &[&str]) -> Result<CompiledModule, String> {
+pub fn compile_module_optimized(source: &str, exports: &[&str]) -> EmbedResult<CompiledModule> {
     compile_module(source, exports, true)
 }
 
@@ -142,7 +253,9 @@ mod tests {
         let error = compile_module_optimized(r#"(let id (lambda value value))"#, &["id"])
             .expect_err("generic export must not receive an implicit Wasm ABI");
         assert!(
-            error.contains("unsupported Rust/Wasm boundary type"),
+            error
+                .to_string()
+                .contains("unsupported Rust/Wasm boundary type"),
             "{error}"
         );
     }
