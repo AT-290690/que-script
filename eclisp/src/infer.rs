@@ -3079,6 +3079,23 @@ fn infer_match(exprs: &[Expression], ctx: &mut InferenceContext) -> Result<Type,
             if clause_index + 1 != clauses.len() / 2 {
                 return Err("match '_' branch must be last".to_string());
             }
+            // Enum variants are a closed set. Once every declared variant
+            // has an explicit branch, a final wildcard can never receive a
+            // value, so report it instead of quietly accepting dead code.
+            if enum_type.as_ref().is_some_and(|declared_enum| {
+                declared_enum
+                    .variants()
+                    .iter()
+                    .all(|variant| covered.contains(variant.name.as_str()))
+            }) {
+                return Err(format!(
+                    "unreachable match '_' branch: all variants of {} are already covered",
+                    enum_type
+                        .as_ref()
+                        .expect("enum type was checked above")
+                        .name
+                ));
+            }
             has_default = true;
         } else {
             let Some(declared_enum) = ctx.enum_for_variant(pattern) else {

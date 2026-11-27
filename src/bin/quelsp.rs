@@ -1758,13 +1758,15 @@ fn make_static_analysis_warning(
 ) -> Vec<Diagnostic> {
     let message = finding.message;
     let source_occurrence = finding.source_occurrence;
+    let source_snippet = finding.source_snippet;
     let snippet = native_core::static_analysis_diagnostic_snippet(&message);
     let display_message = native_core::static_analysis_diagnostic_summary(&message);
-    let precise_ranges = native_core::static_analysis_diagnostic_ranges_for_occurrence(
+    let precise_ranges = native_core::static_analysis_diagnostic_ranges_for_origin(
         text,
         &message,
         finding.user_form_index,
         source_occurrence,
+        source_snippet.as_deref(),
     );
     let mut diagnostics = if precise_ranges.is_empty() {
         make_error_diagnostic(text, display_message.clone(), None, snippet.as_deref())
