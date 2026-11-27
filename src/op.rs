@@ -86,6 +86,10 @@ enum FuseSource {
         start: Expression,
         end: Expression,
     },
+    RangeIntExclusive {
+        start: Expression,
+        end: Expression,
+    },
     RangeFloat {
         start: Expression,
         end: Expression,
@@ -387,7 +391,11 @@ fn scalar_record_binding(node: &TypedExpression) -> Option<ScalarRecordBinding> 
     let Type::Record(record) = rhs.typ.as_ref()? else {
         return None;
     };
-    if record.fields.iter().any(|field| is_managed_value_type(&field.typ)) {
+    if record
+        .fields
+        .iter()
+        .any(|field| is_managed_value_type(&field.typ))
+    {
         return None;
     }
     let Expression::Apply(rhs_items) = &rhs.expr else {
@@ -1899,6 +1907,15 @@ fn parse_fuse_source(base_expr: Expression) -> FuseSource {
         }
         Expression::Apply(items)
             if items.len() == 3
+                && matches!(items.first(), Some(Expression::Word(w)) if w == "range/exclusive") =>
+        {
+            FuseSource::RangeIntExclusive {
+                start: items[1].clone(),
+                end: items[2].clone(),
+            }
+        }
+        Expression::Apply(items)
+            if items.len() == 3
                 && matches!(items.first(), Some(Expression::Word(w)) if w == "range/dec") =>
         {
             FuseSource::RangeFloat {
@@ -3155,6 +3172,38 @@ fn make_loop_source_bindings(
             });
             Some((setup, start_expr, end_expr, value))
         }
+        FuseSource::RangeIntExclusive { start, end } => {
+            let from_name = fuse_tmp_name("__fuse_from", suffix);
+            let to_name = fuse_tmp_name("__fuse_to", suffix);
+            let from_word = Expression::Word(from_name.clone());
+            let to_word = Expression::Word(to_name.clone());
+            let mut setup = Vec::new();
+            setup.push(Expression::Apply(vec![
+                Expression::Word("let".to_string()),
+                Expression::Word(from_name),
+                start,
+            ]));
+            setup.push(Expression::Apply(vec![
+                Expression::Word("let".to_string()),
+                Expression::Word(to_name),
+                end,
+            ]));
+            // range/exclusive emits start through end - 1; the fused loop end is exclusive.
+            let start_expr = Expression::Int(0);
+            let end_expr = Expression::Apply(vec![
+                Expression::Word("-".to_string()),
+                to_word,
+                from_word.clone(),
+            ]);
+            let value = Box::new(move |i_expr: &Expression| {
+                Expression::Apply(vec![
+                    Expression::Word("+".to_string()),
+                    from_word.clone(),
+                    i_expr.clone(),
+                ])
+            });
+            Some((setup, start_expr, end_expr, value))
+        }
         FuseSource::RangeFloat { start, end } => {
             let from_name = fuse_tmp_name("__fuse_from", suffix);
             let to_name = fuse_tmp_name("__fuse_to", suffix);
@@ -3441,6 +3490,52 @@ fn make_short_circuit_source_bindings(
                         from_word.clone(),
                     ]),
                     Expression::Int(1),
+                ]),
+            ]);
+            let value = Box::new(move |i_expr: &Expression| {
+                Expression::Apply(vec![
+                    Expression::Word("+".to_string()),
+                    from_word.clone(),
+                    i_expr.clone(),
+                ])
+            });
+            Some((setup, idx_ref_name, cond, value))
+        }
+        FuseSource::RangeIntExclusive { start, end } => {
+            let idx_ref_name = fuse_tmp_name("__fuse_i", suffix);
+            let from_name = fuse_tmp_name("__fuse_from", suffix);
+            let to_name = fuse_tmp_name("__fuse_to", suffix);
+            let from_word = Expression::Word(from_name.clone());
+            let mut setup = Vec::new();
+            setup.push(Expression::Apply(vec![
+                Expression::Word("let".to_string()),
+                Expression::Word(from_name),
+                start,
+            ]));
+            setup.push(Expression::Apply(vec![
+                Expression::Word("let".to_string()),
+                Expression::Word(to_name.clone()),
+                end,
+            ]));
+            setup.push(Expression::Apply(vec![
+                Expression::Word("let".to_string()),
+                Expression::Word(idx_ref_name.clone()),
+                Expression::Apply(vec![
+                    Expression::Word("vector".to_string()),
+                    Expression::Int(0),
+                ]),
+            ]));
+            let cond = Expression::Apply(vec![
+                Expression::Word("<".to_string()),
+                Expression::Apply(vec![
+                    Expression::Word("get".to_string()),
+                    Expression::Word(idx_ref_name.clone()),
+                    Expression::Int(0),
+                ]),
+                Expression::Apply(vec![
+                    Expression::Word("-".to_string()),
+                    Expression::Word(to_name),
+                    from_word.clone(),
                 ]),
             ]);
             let value = Box::new(move |i_expr: &Expression| {
