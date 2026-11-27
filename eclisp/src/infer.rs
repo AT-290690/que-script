@@ -153,8 +153,8 @@ fn collect_top_level_extern_names(root: &TypedExpression) -> HashSet<String> {
         return out;
     }
     for item in items.iter().skip(1) {
-        if let Ok(Some(decl)) = crate::externals::parse_extern_decl(item) {
-            out.insert(decl.local_name);
+        if let Ok(Some(header)) = crate::externals::parse_extern_header(item) {
+            out.insert(header.local_name);
         }
     }
     out
@@ -697,7 +697,7 @@ fn validate_impure_function_name_suffix(root: &TypedExpression) -> Result<(), St
                 let Some(let_node) = root.children.get(idx) else {
                     continue;
                 };
-                if let Ok(Some(_extern_decl)) = crate::externals::parse_extern_decl(&items[idx]) {
+                if let Ok(Some(_extern_decl)) = crate::externals::parse_extern_header(&items[idx]) {
                     continue;
                 }
                 if let Some(message) = check_impure_binding_name(
@@ -849,7 +849,7 @@ fn validate_nested_function_names(
         let mut scoped_mutates_final_arg = known_mutates_final_arg.clone();
         for idx in 1..items.len() {
             let child = &node.children[idx];
-            if let Ok(Some(_extern_decl)) = crate::externals::parse_extern_decl(&items[idx]) {
+            if let Ok(Some(_extern_decl)) = crate::externals::parse_extern_header(&items[idx]) {
                 continue;
             }
             let is_recursive_binding = matches!(
@@ -2767,9 +2767,7 @@ fn infer_extern(exprs: &[Expression], ctx: &mut InferenceContext) -> Result<Type
             "extern expects: (extern module import local-name (arg1 ... -> ret))".to_string(),
         );
     };
-    let typ = crate::externals::parse_extern_decl(&Expression::Apply(exprs.to_vec()))?
-        .ok_or_else(|| "invalid extern declaration".to_string())?
-        .typ;
+    let typ = parse_type_hint(_type_expr, ctx)?;
     let scheme = TypeScheme::monotype(typ.clone());
     if let Some(current) = ctx
         .env
@@ -2780,6 +2778,8 @@ fn infer_extern(exprs: &[Expression], ctx: &mut InferenceContext) -> Result<Type
         if current.typ == scheme.typ && current.vars == scheme.vars {
             if ctx.collect_expr_types {
                 ctx.expr_types.insert(expression_id(&exprs[3]), typ.clone());
+                ctx.expr_types
+                    .insert(expression_id(_type_expr), typ.clone());
             }
             return Ok(Type::Unit);
         }
@@ -2790,7 +2790,8 @@ fn infer_extern(exprs: &[Expression], ctx: &mut InferenceContext) -> Result<Type
     }
     ctx.env.insert(local_name.clone(), scheme)?;
     if ctx.collect_expr_types {
-        ctx.expr_types.insert(expression_id(&exprs[3]), typ);
+        ctx.expr_types.insert(expression_id(&exprs[3]), typ.clone());
+        ctx.expr_types.insert(expression_id(_type_expr), typ);
     }
     Ok(Type::Unit)
 }
