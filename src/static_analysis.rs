@@ -47,6 +47,8 @@ pub enum ProofKind {
     NonEmpty,
     IntegerArithmetic,
     NonZeroDivisor,
+    /// A `Table/get-unsafe` is guarded by a matching `Table/has?` fact.
+    TableKeyPresent,
     Termination,
 }
 
@@ -121,6 +123,12 @@ struct AnalysisSink {
     suppress_output: bool,
     user_form_index: usize,
     next_operation_index: usize,
+    /// Source-facing origins for diagnostics produced while analysing an
+    /// expanded higher-order callback or wrapper.  The expanded expression
+    /// itself may not occur in source (`(car __static_analysis_element)`), so
+    /// preserve the call site that caused the expansion instead.
+    diagnostic_origins: Vec<DiagnosticOrigin>,
+    next_origin_occurrences: HashMap<String, usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -130,9 +138,56 @@ struct PendingDiagnostic {
     /// diagnostic. This is presentation metadata: it lets the LSP select one
     /// source range when `(car xs)` appears more than once.
     source_occurrence: Option<usize>,
+    /// A source-level call prefix chosen before analysis expanded a callback
+    /// or wrapper.  This is deliberately separate from `message`: the latter
+    /// can describe synthetic expressions which have no source spelling.
+    source_snippet: Option<String>,
+    proof_kind: Option<ProofKind>,
+    proof_status: Option<ProofStatus>,
+    /// Which matching generated operation raised this finding inside an
+    /// expanded origin. This keeps two unsafe steps in `(comp car fst car)`
+    /// distinct while allowing one step to be refined from unknown to
+    /// definitely-invalid after specialization.
+    proof_occurrence: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+struct DiagnosticOrigin {
+    snippet: String,
+    occurrence: usize,
 }
 
 impl AnalysisSink {
+    fn reserve_diagnostic_origin(&mut self, snippet: String) -> DiagnosticOrigin {
+        let occurrence = self
+            .next_origin_occurrences
+            .entry(snippet.clone())
+            .or_default();
+        let origin = DiagnosticOrigin {
+            snippet,
+            occurrence: *occurrence,
+        };
+        *occurrence += 1;
+        origin
+    }
+
+    fn push_diagnostic_origin(&mut self, snippet: String) {
+        let origin = self.reserve_diagnostic_origin(snippet);
+        self.diagnostic_origins.push(origin);
+    }
+
+    fn push_reserved_diagnostic_origin(&mut self, origin: DiagnosticOrigin) {
+        self.diagnostic_origins.push(origin);
+    }
+
+    fn pop_diagnostic_origin(&mut self) {
+        self.diagnostic_origins.pop();
+    }
+
+    fn diagnostic_origin(&self) -> Option<&DiagnosticOrigin> {
+        self.diagnostic_origins.last()
+    }
+
     fn record_proof(
         &mut self,
         kind: ProofKind,
@@ -285,6 +340,10 @@ fn alternatives_for_key(key: &str, state: &AbstractState) -> Option<Vec<IntInter
 #[derive(Clone, Default, PartialEq, Eq)]
 struct AbstractState {
     safe_pairs: HashSet<(String, String)>,
+    /// `(table, key)` pairs known to be present on the current control-flow
+    /// path.  These facts are deliberately short-lived: mutations clear them
+    /// unless the operation itself establishes a precise replacement fact.
+    known_table_keys: HashSet<(String, String)>,
     nonnegative: HashSet<String>,
     integer_constants: HashMap<String, i32>,
     integer_ranges: HashMap<String, IntInterval>,
@@ -303,19 +362,6 @@ struct AbstractState {
     product_lower_safe: HashSet<(String, String)>,
     fixed_lengths: HashMap<String, usize>,
     minimum_lengths: HashMap<String, usize>,
-    /// Minimum length guaranteed for every direct element of a collection.
-    /// This is a refinement carried by collection-producing operations such as
-    /// `filter`: it is distinct from the length of the collection itself.
-    element_minimum_lengths: HashMap<String, usize>,
-    /// A selected element aliases an element in its parent collection.  If the
-    /// selected value is mutated, the parent's element refinement is no longer
-    /// valid.  Keys and values use canonical access identities.
-    element_parents: HashMap<String, String>,
-    /// Names whose filtering contract comes from the bundled library. This is
-    /// deliberately seeded only after library forms have been analysed, then
-    /// removed on a user/local rebinding so a shadowed `filter` cannot create
-    /// an unsound refinement.
-    trusted_filter_names: HashSet<String>,
     length_sources: HashMap<String, String>,
     /// Value-numbering table for immutable aliases and projected vectors.
     /// The canonical expression is the symbolic identity used by proofs.
@@ -407,22 +453,6 @@ fn join_states(left: &AbstractState, right: &AbstractState) -> AbstractState {
                 .map(|right_min| (name.clone(), (*left_min).min(*right_min)))
         })
         .collect();
-    let element_minimum_lengths = left
-        .element_minimum_lengths
-        .iter()
-        .filter_map(|(name, left_minimum)| {
-            right
-                .element_minimum_lengths
-                .get(name)
-                .map(|right_minimum| (name.clone(), (*left_minimum).min(*right_minimum)))
-        })
-        .collect();
-    let element_parents = left
-        .element_parents
-        .iter()
-        .filter(|(child, parent)| right.element_parents.get(*child) == Some(*parent))
-        .map(|(child, parent)| (child.clone(), parent.clone()))
-        .collect();
     let aliases = left
         .aliases
         .iter()
@@ -496,6 +526,11 @@ fn join_states(left: &AbstractState, right: &AbstractState) -> AbstractState {
             .intersection(&right.safe_pairs)
             .cloned()
             .collect(),
+        known_table_keys: left
+            .known_table_keys
+            .intersection(&right.known_table_keys)
+            .cloned()
+            .collect(),
         nonnegative: left
             .nonnegative
             .intersection(&right.nonnegative)
@@ -515,9 +550,6 @@ fn join_states(left: &AbstractState, right: &AbstractState) -> AbstractState {
         product_lower_safe,
         fixed_lengths,
         minimum_lengths,
-        element_minimum_lengths,
-        element_parents,
-        trusted_filter_names: left.trusted_filter_names.clone(),
         length_sources,
         aliases,
         scalar_aliases,
@@ -1662,146 +1694,6 @@ fn vector_length_info(expr: &Expression, state: &AbstractState) -> Option<Vector
     vector_length_info_at_depth(expr, state, 0)
 }
 
-const ELEMENT_REFINEMENT_PLACEHOLDER: &str = "__static_analysis_element";
-
-/// Expand a unary predicate into a condition over a stable placeholder.  The
-/// regular predicate-summary machinery already knows how to refine `length`
-/// tests, including aliases and user-defined predicate wrappers; collection
-/// refinements can reuse that machinery instead of recognising `empty?` by
-/// name.
-fn predicate_condition_for_element(
-    predicate: &Expression,
-    state: &AbstractState,
-) -> Option<Expression> {
-    let placeholder = Expression::Word(ELEMENT_REFINEMENT_PLACEHOLDER.to_string());
-    let (params, body) = match predicate {
-        Expression::Word(name) => {
-            let summary = state.predicate_summaries.get(name)?;
-            let parsed = crate::parser::build(&summary.body).ok()?;
-            (
-                summary.params.clone(),
-                single_built_expression(&parsed).clone(),
-            )
-        }
-        Expression::Apply(lambda)
-            if matches!(lambda.first(), Some(Expression::Word(op)) if op == "lambda")
-                && lambda.len() == 3 =>
-        {
-            let parameter = word(&lambda[1])?.to_string();
-            (vec![parameter], lambda[2].clone())
-        }
-        _ => return None,
-    };
-    if params.len() != 1 {
-        return None;
-    }
-    let substitutions = HashMap::from([(params[0].as_str(), &placeholder)]);
-    Some(substitute_predicate_body(&body, &substitutions))
-}
-
-/// Return the length lower bound implied by a predicate branch.  For example,
-/// `empty?` is zero on its true branch and at least one on its false branch;
-/// `not-empty?`, aliases, and equivalent user predicates work through the
-/// same branch-refinement engine.
-fn predicate_element_minimum_length(
-    predicate: &Expression,
-    keep_when_true: bool,
-    state: &AbstractState,
-) -> Option<usize> {
-    let condition = predicate_condition_for_element(predicate, state)?;
-    let refined = state_for_branch(&condition, state, keep_when_true);
-    refined
-        .minimum_lengths
-        .get(ELEMENT_REFINEMENT_PLACEHOLDER)
-        .copied()
-        .filter(|minimum| *minimum > 0)
-}
-
-/// Refine the direct elements of a collection returned by the standard
-/// filter family.  Wrapper functions are expanded through existing immutable
-/// value summaries, which keeps this useful for aliases such as `select` and
-/// user-defined thin wrappers without assuming a particular predicate name.
-fn collection_element_minimum_length_at_depth(
-    expr: &Expression,
-    state: &AbstractState,
-    expansion_depth: usize,
-) -> Option<usize> {
-    let key = canonical_access(expr, state);
-    if let Some(minimum) = state.element_minimum_lengths.get(&key) {
-        return Some(*minimum);
-    }
-    let Expression::Apply(items) = expr else {
-        return None;
-    };
-    match items.as_slice() {
-        [Expression::Word(op), predicate, _]
-            if op == "filter" && state.trusted_filter_names.contains(op) =>
-        {
-            predicate_element_minimum_length(predicate, true, state)
-        }
-        [Expression::Word(op), args @ ..] if expansion_depth < 16 => {
-            let summary = state.value_summaries.get(op)?;
-            if summary.params.len() != args.len() {
-                return None;
-            }
-            let substitutions: HashMap<&str, &Expression> = summary
-                .params
-                .iter()
-                .map(String::as_str)
-                .zip(args)
-                .collect();
-            let expanded = substitute_predicate_body(&summary.body, &substitutions);
-            collection_element_minimum_length_at_depth(&expanded, state, expansion_depth + 1)
-        }
-        _ => None,
-    }
-}
-
-fn collection_element_minimum_length(expr: &Expression, state: &AbstractState) -> Option<usize> {
-    collection_element_minimum_length_at_depth(expr, state, 0)
-}
-
-fn record_selected_element_parent(name: &str, value: &Expression, facts: &mut AbstractState) {
-    let child = canonical_access(&Expression::Word(name.to_string()), facts);
-    let parent = match value {
-        Expression::Apply(items)
-            if matches!(items.first(), Some(Expression::Word(op)) if op == "get")
-                && items.len() == 3 =>
-        {
-            let parent = canonical_access(&items[2], facts);
-            facts
-                .element_minimum_lengths
-                .contains_key(&parent)
-                .then_some(parent)
-        }
-        Expression::Word(_) => facts
-            .element_parents
-            .get(&canonical_access(value, facts))
-            .cloned(),
-        _ => None,
-    };
-    if let Some(parent) = parent {
-        facts.element_parents.insert(child, parent);
-    }
-}
-
-fn invalidate_element_refinement_for_mutation(vector: &str, facts: &mut AbstractState) {
-    let mut invalid = HashSet::from([vector.to_string()]);
-    let mut current = vector.to_string();
-    while let Some(parent) = facts.element_parents.get(&current).cloned() {
-        if !invalid.insert(parent.clone()) {
-            break;
-        }
-        current = parent;
-    }
-    facts
-        .element_minimum_lengths
-        .retain(|collection, _| !invalid.contains(collection));
-    facts
-        .element_parents
-        .retain(|child, parent| !invalid.contains(child) && !invalid.contains(parent));
-}
-
 /// Check a unary callback at a single abstract argument.  This handles the
 /// three ways a function value can arise in Que: a named function (including
 /// a library wrapper such as `last`), a partial application such as `(% 12)`,
@@ -1870,14 +1762,9 @@ fn validate_unary_collection_callback(
     facts: &AbstractState,
     diagnostics: &mut AnalysisSink,
 ) {
-    let mut scoped = facts.clone();
-    if let Some(minimum) = collection_element_minimum_length(input, facts) {
-        scoped
-            .minimum_lengths
-            .insert(ELEMENT_REFINEMENT_PLACEHOLDER.to_string(), minimum);
-    }
-    let element = Expression::Word(ELEMENT_REFINEMENT_PLACEHOLDER.to_string());
-    validate_unary_callback_application(callback, &element, &scoped, diagnostics, 0);
+    let _ = input;
+    let element = Expression::Word("__static_analysis_element".to_string());
+    validate_unary_callback_application(callback, &element, facts, diagnostics, 0);
 }
 
 /// A direct call to a small non-recursive wrapper may carry a safety
@@ -1916,7 +1803,11 @@ fn validate_direct_safety_wrapper_call(
         .zip(arguments)
         .collect();
     let expanded = substitute_predicate_body(&summary.body, &substitutions);
+    // A wrapper body can introduce a generated `get`/`car`/division. Preserve
+    // the user-written call as the diagnostic origin before expanding it.
+    diagnostics.push_diagnostic_origin(format!("({op}"));
     validate_static_bounds_expr(&expanded, &mut facts.clone(), diagnostics);
+    diagnostics.pop_diagnostic_origin();
 }
 
 fn vector_length_info_at_depth(
@@ -1949,23 +1840,6 @@ fn vector_length_info_at_depth(
                 })
         }
         Expression::Apply(items) => match items.as_slice() {
-            // `reverse` changes element order, but never its length.  Its
-            // implementation is recursive, so a normal value summary is not
-            // available; retain this small structural contract directly.
-            [Expression::Word(op), source] if op == "reverse" => {
-                vector_length_info_at_depth(source, state, expansion_depth)
-            }
-            [Expression::Word(op), _, source] if op == "get" => {
-                let source = canonical_access(source, state);
-                state
-                    .element_minimum_lengths
-                    .get(&source)
-                    .copied()
-                    .map(|minimum| VectorLengthInfo {
-                        exact: None,
-                        minimum,
-                    })
-            }
             [Expression::Word(op), length]
                 if matches!(op.as_str(), "__vec_new_zeroed_i32" | "__vec_new_uninit_i32") =>
             {
@@ -2387,6 +2261,40 @@ fn state_for_false_branch(expr: &Expression, facts: &AbstractState) -> AbstractS
     state_for_branch(expr, facts, false)
 }
 
+fn table_membership_key(
+    key: &Expression,
+    table: &Expression,
+    facts: &AbstractState,
+) -> (String, String) {
+    (canonical_access(table, facts), canonical_access(key, facts))
+}
+
+/// Carry the narrow, path-local implication of `Table/has?` into the branch
+/// where its result is true.  This mirrors the collection-length facts: it is
+/// useful for a following unsafe operation, but never escapes an uncertain
+/// control-flow join.
+fn collect_table_guard_facts(expr: &Expression, facts: &mut AbstractState, is_true: bool) {
+    let Expression::Apply(items) = expr else {
+        return;
+    };
+    match items.as_slice() {
+        [Expression::Word(op), inner] if op == "not" => {
+            collect_table_guard_facts(inner, facts, !is_true);
+        }
+        [Expression::Word(op), operands @ ..] if op == "and" && is_true => {
+            for operand in operands {
+                collect_table_guard_facts(operand, facts, true);
+            }
+        }
+        [Expression::Word(op), key, table] if op == "Table/has?" && is_true => {
+            facts
+                .known_table_keys
+                .insert(table_membership_key(key, table, facts));
+        }
+        _ => {}
+    }
+}
+
 fn known_integer_predicate(expr: &Expression, state: &AbstractState) -> Option<bool> {
     let Expression::Apply(items) = expr else {
         return None;
@@ -2776,6 +2684,7 @@ fn state_for_branch(expr: &Expression, facts: &AbstractState, is_true: bool) -> 
             .and_modify(|known| *known = (*known).max(minimum))
             .or_insert(minimum);
     }
+    collect_table_guard_facts(expr, &mut next, is_true);
     collect_numeric_guard_facts(expr, &mut next, is_true, 0);
     next
 }
@@ -2856,11 +2765,58 @@ fn predicate_truth(
     }
 }
 
-fn apply_vector_mutation(items: &[Expression], facts: &mut AbstractState) {
-    let Some(op) = items.first().and_then(word) else {
+/// Resolve immutable function aliases before consulting operation summaries.
+/// This is deliberately generic: `(let clear empty!)` and aliases of
+/// user-defined mutators must have the same abstract effects as a direct call.
+fn resolved_callable_name(name: &str, facts: &AbstractState) -> String {
+    let mut current = name;
+    let mut seen = HashSet::new();
+    while seen.insert(current.to_string()) {
+        let Some(next) = facts.callable_aliases.get(current) else {
+            break;
+        };
+        current = next;
+    }
+    current.to_string()
+}
+
+fn apply_table_mutation(items: &[Expression], facts: &mut AbstractState) {
+    let Some(head) = items.first().and_then(word) else {
         return;
     };
-    let xs_index = match op {
+    let op = resolved_callable_name(head, facts);
+    match op.as_str() {
+        "Table/set!" if items.len() == 4 => {
+            let membership = table_membership_key(&items[1], &items[3], facts);
+            facts.known_table_keys.insert(membership);
+            facts.boolean_conditions.clear();
+            facts.boolean_condition_dependencies.clear();
+        }
+        "Table/remove!" if items.len() == 3 => {
+            let membership = table_membership_key(&items[1], &items[2], facts);
+            facts.known_table_keys.remove(&membership);
+            facts.boolean_conditions.clear();
+            facts.boolean_condition_dependencies.clear();
+        }
+        // These operations can add, remove, or replace an unknown set of
+        // keys. Keep the analysis sound rather than guessing from an opaque
+        // key collection or callback.
+        "Table/drop!" | "Table/merge!" | "Table/update!" | "Table/update-or!"
+        | "Table/push-or!" => {
+            facts.known_table_keys.clear();
+            facts.boolean_conditions.clear();
+            facts.boolean_condition_dependencies.clear();
+        }
+        _ => {}
+    }
+}
+
+fn apply_vector_mutation(items: &[Expression], facts: &mut AbstractState) {
+    let Some(head) = items.first().and_then(word) else {
+        return;
+    };
+    let op = resolved_callable_name(head, facts);
+    let xs_index = match op.as_str() {
         "push!" => 2,
         "set!" => 3,
         _ => 1,
@@ -2871,6 +2827,16 @@ fn apply_vector_mutation(items: &[Expression], facts: &mut AbstractState) {
     let xs = canonical_access(xs_expr, facts);
     let nested_prefix = "(get ".to_string();
 
+    // A vector update may mutate either a table's backing storage or a
+    // structural key.  Membership proofs do not survive such unrestricted
+    // mutation. `Table/set!` restores its exact fact afterwards.
+    if matches!(
+        op.as_str(),
+        "push!" | "set!" | "pop!" | "pop-val!" | "empty!"
+    ) {
+        facts.known_table_keys.clear();
+    }
+
     // Boolean condition aliases such as `(let is-empty (empty? xs))` remain
     // useful only while every collection they observed is unchanged.
     let invalid_conditions: Vec<String> = facts
@@ -2880,18 +2846,18 @@ fn apply_vector_mutation(items: &[Expression], facts: &mut AbstractState) {
         .map(|(name, _)| name.clone())
         .collect();
     for name in invalid_conditions {
+        // A Boolean `let` snapshots the predicate's truth value, but that
+        // value is not a lasting proof about a collection.  Once the
+        // collection changes, both the predicate spelling and a folded
+        // Boolean constant derived from it must stop refining later control
+        // flow.  Otherwise `(let nonempty (not (empty? xs))) (empty! xs)`
+        // could incorrectly make `(car xs)` look safe.
+        facts.boolean_constants.remove(&name);
         facts.boolean_conditions.remove(&name);
         facts.boolean_condition_dependencies.remove(&name);
     }
 
-    // A refined collection may hold mutable vectors by reference.  Writing
-    // the collection itself, or mutating one selected element, can invalidate
-    // the statement that every element is non-empty.
-    if matches!(op, "push!" | "set!" | "pop!" | "pop-val!") {
-        invalidate_element_refinement_for_mutation(&xs, facts);
-    }
-
-    match op {
+    match op.as_str() {
         "push!" => {
             facts
                 .fixed_lengths
@@ -2968,10 +2934,31 @@ fn apply_vector_mutation(items: &[Expression], facts: &mut AbstractState) {
                 .length_sources
                 .retain(|_, source| source != &xs && !source.starts_with(&nested_prefix));
         }
+        "empty!" => {
+            // Clearing invalidates every indexed-access and cached-length
+            // proof for this vector, including aliases and projections of
+            // elements it used to contain.  Preserve the precise new length
+            // of zero so definitely-invalid accesses receive the stronger
+            // diagnostic instead of being optimized into stale reads.
+            facts
+                .safe_pairs
+                .retain(|(name, _)| name != &xs && !name.starts_with(&nested_prefix));
+            facts
+                .fixed_lengths
+                .retain(|name, _| name != &xs && !name.starts_with(&nested_prefix));
+            facts.fixed_lengths.insert(xs.clone(), 0);
+            facts
+                .minimum_lengths
+                .retain(|name, _| name != &xs && !name.starts_with(&nested_prefix));
+            facts.minimum_lengths.insert(xs.clone(), 0);
+            facts
+                .length_sources
+                .retain(|_, source| source != &xs && !source.starts_with(&nested_prefix));
+        }
         _ => {}
     }
 
-    let Some(summary) = facts.structural_summaries.get(op).cloned() else {
+    let Some(summary) = facts.structural_summaries.get(&op).cloned() else {
         return;
     };
     if summary.params.len() != items.len().saturating_sub(1) {
@@ -3038,6 +3025,9 @@ fn assign_abstract_scalar(name: &str, value: &Expression, facts: &mut AbstractSt
     });
     let remains_nonzero = divisor_is_proven_nonzero(value, facts);
     facts.safe_pairs.retain(|(_, index)| index != name);
+    facts
+        .known_table_keys
+        .retain(|(table, key)| table != name && key != name);
     facts.nonnegative.remove(name);
     facts.integer_constants.remove(name);
     facts.integer_ranges.remove(name);
@@ -3045,11 +3035,6 @@ fn assign_abstract_scalar(name: &str, value: &Expression, facts: &mut AbstractSt
     facts.nonzero.remove(name);
     facts.fixed_lengths.remove(name);
     facts.minimum_lengths.remove(name);
-    facts.element_minimum_lengths.remove(name);
-    facts.element_parents.remove(name);
-    facts
-        .element_parents
-        .retain(|child, parent| child != name && parent != name);
     facts.length_sources.remove(name);
     facts.aliases.remove(name);
     facts.scalar_aliases.remove(name);
@@ -3114,11 +3099,9 @@ fn forget_lambda_parameter(expr: &Expression, facts: &mut AbstractState) {
             facts.boolean_condition_dependencies.remove(name);
             facts.callable_aliases.remove(name);
             facts.mutable_bindings.remove(name);
-            facts.element_minimum_lengths.remove(name);
-            facts.element_parents.remove(name);
             facts
-                .element_parents
-                .retain(|child, parent| child != name && parent != name);
+                .known_table_keys
+                .retain(|(table, key)| table != name && key != name);
             facts
                 .leq_pairs
                 .retain(|(left, right)| left != name && right != name);
@@ -3152,11 +3135,6 @@ fn forget_local_name(name: &str, facts: &mut AbstractState) {
     facts.nonzero.remove(name);
     facts.fixed_lengths.remove(name);
     facts.minimum_lengths.remove(name);
-    facts.element_minimum_lengths.remove(name);
-    facts.element_parents.remove(name);
-    facts
-        .element_parents
-        .retain(|child, parent| child != name && parent != name);
     facts.length_sources.remove(name);
     facts.aliases.remove(name);
     facts.scalar_aliases.remove(name);
@@ -3183,7 +3161,7 @@ fn record_diagnostic(diagnostics: &mut AnalysisSink, message: String) {
     if diagnostics.suppress_output {
         return;
     }
-    let source_occurrence = message.split('`').nth(1).and_then(|snippet| {
+    let proof = message.split('`').nth(1).and_then(|snippet| {
         let latest = diagnostics
             .proofs
             .iter()
@@ -3193,26 +3171,66 @@ fn record_diagnostic(diagnostics: &mut AnalysisSink, message: String) {
         // Count occurrences among the same kind only: counting every proof
         // would label the second `(/ 12 n)` as occurrence two rather than
         // occurrence one, which cannot map back to its second source span.
-        let kind = diagnostics.proofs[latest].kind;
-        diagnostics.proofs[..=latest]
+        let proof = &diagnostics.proofs[latest];
+        let occurrence = diagnostics.proofs[..=latest]
             .iter()
-            .filter(|proof| proof.kind == kind && proof.expression == snippet)
+            .filter(|candidate| candidate.kind == proof.kind && candidate.expression == snippet)
             .count()
-            .checked_sub(1)
+            .checked_sub(1)?;
+        Some((occurrence, proof.kind, proof.status))
     });
-    // Diagnostics are deduplicated only when they describe the same analyzed
-    // operation. Identical source text may occur more than once in one form:
-    // `(car xs)` on two lines needs two warnings if both calls are unsafe,
-    // while a proven-safe first occurrence must not receive the later one's
-    // warning merely because their text matches.
-    if diagnostics.diagnostics.iter().any(|diagnostic| {
-        diagnostic.message == message && diagnostic.source_occurrence == source_occurrence
-    }) {
+    let origin = diagnostics.diagnostic_origin().cloned();
+    let source_occurrence = origin
+        .as_ref()
+        .map(|origin| origin.occurrence)
+        .or_else(|| proof.map(|(occurrence, _, _)| occurrence));
+    let source_snippet = origin.as_ref().map(|origin| origin.snippet.clone());
+    let proof_kind = proof.map(|(_, kind, _)| kind);
+    let proof_status = proof.map(|(_, _, status)| status);
+    let proof_occurrence = proof.map(|(occurrence, _, _)| occurrence);
+
+    // Diagnostics are keyed by their source occurrence and safety category,
+    // not rendered expression text. Expansion can report both `(/ 12 n)` and
+    // a specialized `(/ 12 0)` for one source call; retain the stronger
+    // finding. Identical source calls at distinct positions remain distinct.
+    let existing = diagnostics.diagnostics.iter().position(|diagnostic| {
+        if source_snippet.is_some() {
+            diagnostic.source_occurrence == source_occurrence
+                && diagnostic.source_snippet == source_snippet
+                && diagnostic.proof_kind == proof_kind
+                && diagnostic.proof_occurrence == proof_occurrence
+        } else {
+            // Keep the established message-based behavior when analysis has
+            // no expanded source origin. It already distinguishes ordinary
+            // direct source occurrences correctly.
+            diagnostic.message == message && diagnostic.source_occurrence == source_occurrence
+        }
+    });
+    if let Some(index) = existing {
+        let strength = |status: Option<ProofStatus>| match status {
+            Some(ProofStatus::DefinitelyInvalid) => 2,
+            Some(ProofStatus::Unknown) => 1,
+            Some(ProofStatus::ProvenSafe) | None => 0,
+        };
+        if strength(proof_status) > strength(diagnostics.diagnostics[index].proof_status) {
+            diagnostics.diagnostics[index] = PendingDiagnostic {
+                message,
+                source_occurrence,
+                source_snippet,
+                proof_kind,
+                proof_status,
+                proof_occurrence,
+            };
+        }
         return;
     }
     diagnostics.diagnostics.push(PendingDiagnostic {
         message,
         source_occurrence,
+        source_snippet,
+        proof_kind,
+        proof_status,
+        proof_occurrence,
     });
 }
 
@@ -5281,6 +5299,27 @@ fn validate_static_bounds_expr(
     };
     let op = items.first().and_then(word).unwrap_or("");
 
+    if op == "Table/get-unsafe" && items.len() == 3 {
+        let present = facts
+            .known_table_keys
+            .contains(&table_membership_key(&items[1], &items[2], facts));
+        let status = if present {
+            ProofStatus::ProvenSafe
+        } else {
+            ProofStatus::Unknown
+        };
+        diagnostics.record_proof(ProofKind::TableKeyPresent, status, expr, Vec::new());
+        if !present {
+            record_diagnostic(
+                diagnostics,
+                format!(
+                    "static table: key may be absent: `{}`\nhelp: guard it with `(Table/has? key table)`, or use `Table/get*`",
+                    expr.to_lisp()
+                ),
+            );
+        }
+    }
+
     if matches!(op, "/" | "%") && items.len() == 3 {
         let divisor_alternatives = integer_interval_alternatives(&items[2], facts);
         let divisor_status = if divisor_is_proven_nonzero(&items[2], facts) {
@@ -5675,7 +5714,6 @@ fn validate_static_bounds_expr(
                 structural_summaries: facts.structural_summaries.clone(),
                 recursive_range_summaries: facts.recursive_range_summaries.clone(),
                 nonshrinking_vectors: facts.nonshrinking_vectors.clone(),
-                trusted_filter_names: facts.trusted_filter_names.clone(),
                 ..AbstractState::default()
             };
             for parameter in lambda.iter().skip(1).take(lambda.len().saturating_sub(2)) {
@@ -5746,7 +5784,6 @@ fn validate_static_bounds_expr(
                 structural_summaries: facts.structural_summaries.clone(),
                 recursive_range_summaries: facts.recursive_range_summaries.clone(),
                 nonshrinking_vectors: facts.nonshrinking_vectors.clone(),
-                trusted_filter_names: facts.trusted_filter_names.clone(),
                 ..AbstractState::default()
             };
             for parameter in items.iter().skip(1).take(items.len().saturating_sub(2)) {
@@ -5759,11 +5796,6 @@ fn validate_static_bounds_expr(
         "let" | "mut" if items.len() >= 3 => {
             validate_static_bounds_expr(&items[2], facts, diagnostics);
             if let Expression::Word(name) = &items[1] {
-                // A lexical/user binding can shadow the bundled `filter` or
-                // `select`.  The generic replacement might not preserve its
-                // input predicate, so it must lose the library refinement.
-                facts.trusted_filter_names.remove(name);
-                let element_minimum = collection_element_minimum_length(&items[2], facts);
                 // A `let` evaluates its right-hand side now.  It must keep a
                 // snapshot of that value, rather than a symbolic alias that
                 // follows a later `alter!` of a source variable.
@@ -5790,7 +5822,11 @@ fn validate_static_bounds_expr(
                 // Keep only simple function aliases. Storing every lambda or
                 // data-producing application from the standard library would
                 // make each path-state clone carry the whole library.
-                let callable_alias = (op == "let" && facts.call_summaries_enabled)
+                // A simple function-word alias is cheap to retain and is
+                // needed independently of user-call expansion: mutations
+                // through `(let clear empty!)` must invalidate bounds facts
+                // even in the proof-only lowering pass.
+                let callable_alias = (op == "let")
                     .then(|| match &items[2] {
                         Expression::Word(_) => Some(items[2].to_lisp()),
                         _ => None,
@@ -5834,10 +5870,6 @@ fn validate_static_bounds_expr(
                 if op == "mut" {
                     facts.mutable_bindings.insert(name.clone());
                 }
-                if let Some(minimum) = element_minimum {
-                    facts.element_minimum_lengths.insert(name.clone(), minimum);
-                }
-                record_selected_element_parent(name, &items[2], facts);
             }
         }
         "alter!" if items.len() == 3 => {
@@ -5845,6 +5877,10 @@ fn validate_static_bounds_expr(
             if let Expression::Word(name) = &items[1] {
                 assign_abstract_scalar(name, &items[2], facts);
                 facts.mutable_bindings.insert(name.clone());
+                // A scalar can be used as a table key, so after an in-place
+                // update we cannot retain a structural membership fact that
+                // mentions the old value.
+                facts.known_table_keys.clear();
             }
         }
         "if" if items.len() >= 3 => {
@@ -5945,8 +5981,22 @@ fn validate_static_bounds_expr(
             // Each of these functions invokes its first argument once for an
             // element of the second.  Analyse named functions, aliases,
             // lambdas, and partial applications against that element.
+            // A bare callback such as `car` has no source spelling after the
+            // synthetic element is substituted, so retain its containing
+            // collection call. Complex callbacks retain their own operation
+            // occurrence sequence (for example both `car`s in
+            // `(comp car fst car)`) and must not be collapsed to one origin.
+            let origin = matches!(&items[1], Expression::Word(_)).then(|| {
+                diagnostics.reserve_diagnostic_origin(format!("({op} {}", items[1].to_lisp()))
+            });
             validate_static_bounds_expr(&items[2], facts, diagnostics);
+            if let Some(origin) = origin {
+                diagnostics.push_reserved_diagnostic_origin(origin);
+            }
             validate_unary_collection_callback(&items[1], &items[2], facts, diagnostics);
+            if matches!(&items[1], Expression::Word(_)) {
+                diagnostics.pop_diagnostic_origin();
+            }
         }
         _ => {
             for child in items.iter().skip(1) {
@@ -5957,6 +6007,7 @@ fn validate_static_bounds_expr(
             }
         }
     }
+    apply_table_mutation(items, facts);
     apply_vector_mutation(items, facts);
 }
 
@@ -5992,6 +6043,9 @@ pub struct StaticAnalysisDiagnostic {
     /// Occurrence of the diagnosed expression within its originating form,
     /// when analysis has a corresponding operation proof.
     pub source_occurrence: Option<usize>,
+    /// Source call prefix retained before higher-order or wrapper expansion.
+    /// This maps generated safety operations back to the call the user wrote.
+    pub source_snippet: Option<String>,
 }
 
 pub fn analyze_user_program_diagnostics_detailed(
@@ -6035,11 +6089,6 @@ pub fn analyze_user_program_report(
     for expression in &all_expressions[..start] {
         validate_static_bounds_expr(expression, &mut facts, &mut ignored_library_diagnostics);
     }
-    // The bundled filter has a stable semantic contract.  Seed that contract
-    // only after checking bundled forms so a later user or local `(let
-    // filter ...)` shadows it normally and loses the refinement.
-    facts.trusted_filter_names.insert("filter".to_string());
-    facts.trusted_filter_names.insert("select".to_string());
     facts.call_summaries_enabled = true;
     let mut report = StaticAnalysisReport::default();
     for (user_form_index, expression) in all_expressions[start..].iter().enumerate() {
@@ -6089,6 +6138,7 @@ pub fn analyze_user_program_report(
                     message: diagnostic.message,
                     user_form_index,
                     source_occurrence: diagnostic.source_occurrence,
+                    source_snippet: diagnostic.source_snippet,
                 }
             }));
         report.proofs.extend(diagnostics.proofs);
@@ -7275,6 +7325,54 @@ mod tests {
     }
 
     #[test]
+    fn diagnostics_merge_expanded_findings_at_one_origin_by_strongest_certainty() {
+        let generic = single_built_expression(
+            &crate::parser::build("(/ 12 n)").expect("generic division should build"),
+        )
+        .clone();
+        let specialized = single_built_expression(
+            &crate::parser::build("(/ 12 0)").expect("specialized division should build"),
+        )
+        .clone();
+        let mut diagnostics = AnalysisSink::default();
+        diagnostics.push_diagnostic_origin("(f".to_string());
+        diagnostics.record_proof(
+            ProofKind::NonZeroDivisor,
+            ProofStatus::Unknown,
+            &generic,
+            Vec::new(),
+        );
+        record_diagnostic(
+            &mut diagnostics,
+            "static arithmetic: divisor may be zero: `(/ 12 n)`".to_string(),
+        );
+        diagnostics.record_proof(
+            ProofKind::NonZeroDivisor,
+            ProofStatus::DefinitelyInvalid,
+            &specialized,
+            Vec::new(),
+        );
+        record_diagnostic(
+            &mut diagnostics,
+            "static arithmetic: divisor may be zero (definitely zero): `(/ 12 0)`".to_string(),
+        );
+        diagnostics.pop_diagnostic_origin();
+
+        assert_eq!(diagnostics.diagnostics.len(), 1);
+        assert!(
+            diagnostics.diagnostics[0]
+                .message
+                .contains("definitely zero"),
+            "{:#?}",
+            diagnostics.diagnostics
+        );
+        assert_eq!(
+            diagnostics.diagnostics[0].source_snippet.as_deref(),
+            Some("(f")
+        );
+    }
+
+    #[test]
     fn structured_proofs_distinguish_safe_invalid_and_unknown_operations() {
         let findings = report(
             "(let xs [1 2]) (get 1 xs) (get 9 xs) (let divide (lambda x (/ 10 x))) (+ 2147483647 1)",
@@ -8178,6 +8276,27 @@ mod tests {
         assert!(analyze(source, 6)
             .expect_err("an alias resize must invalidate the shared vector identity")
             .contains("index not proven safe"));
+    }
+
+    #[test]
+    fn emptying_a_vector_kills_cached_length_and_nonempty_proofs() {
+        let saved_length = "(let xs [1]) (let n (length xs)) (empty! xs) (get (- n 1) xs)";
+        assert!(analyze(saved_length, 4)
+            .expect_err("clearing a vector must invalidate its cached length")
+            .contains("index not proven safe"));
+
+        let saved_predicate =
+            "(let xs [1]) (let nonempty (not (empty? xs))) (empty! xs) (if nonempty (car xs) 0)";
+        assert!(
+            analyze(saved_predicate, 4).is_err(),
+            "clearing a vector must invalidate a saved nonempty predicate"
+        );
+
+        let through_alias = "(let xs [1]) (let clear empty!) (clear xs) (get 0 xs)";
+        assert!(
+            analyze(through_alias, 4).is_err(),
+            "a callable alias of a mutator must invalidate vector proofs"
+        );
     }
 
     #[test]

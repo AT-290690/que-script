@@ -1458,6 +1458,7 @@ pub fn diagnostic_summary_without_snippet(message: &str) -> String {
 pub fn static_analysis_diagnostic_snippet(message: &str) -> Option<String> {
     if !message.starts_with("static bounds:")
         && !message.starts_with("static arithmetic:")
+        && !message.starts_with("static table:")
         && !message.starts_with("termination:")
     {
         return None;
@@ -1482,6 +1483,7 @@ pub fn static_analysis_diagnostic_summary(message: &str) -> String {
         first_line
             .strip_prefix("static bounds: ")
             .or_else(|| first_line.strip_prefix("static arithmetic: "))
+            .or_else(|| first_line.strip_prefix("static table: "))
             .unwrap_or(first_line),
     )
 }
@@ -1590,11 +1592,34 @@ pub fn static_analysis_diagnostic_ranges_for_occurrence(
     user_form_index: usize,
     source_occurrence: Option<usize>,
 ) -> Vec<CoreRange> {
+    static_analysis_diagnostic_ranges_for_origin(
+        text,
+        message,
+        user_form_index,
+        source_occurrence,
+        None,
+    )
+}
+
+/// Maps a static-analysis warning using the user-facing call prefix preserved
+/// before higher-order callback or wrapper expansion.  A generated operation
+/// such as `(car __static_analysis_element)` has no literal source spelling;
+/// its originating `(map car ...)` does.
+pub fn static_analysis_diagnostic_ranges_for_origin(
+    text: &str,
+    message: &str,
+    user_form_index: usize,
+    source_occurrence: Option<usize>,
+    source_snippet: Option<&str>,
+) -> Vec<CoreRange> {
     let destructuring_ranges = destructuring_source_ranges(text, message, user_form_index);
     if !destructuring_ranges.is_empty() {
         return destructuring_ranges;
     }
-    let Some(snippet) = static_analysis_diagnostic_snippet(message) else {
+    let Some(snippet) = source_snippet
+        .map(str::to_string)
+        .or_else(|| static_analysis_diagnostic_snippet(message))
+    else {
         return Vec::new();
     };
     let ranges = diagnostic_ranges_in_user_form(text, message, &snippet, user_form_index);

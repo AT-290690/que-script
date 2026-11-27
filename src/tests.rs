@@ -171,6 +171,22 @@ xs)"#,
     }
 
     #[test]
+    fn test_enum_match_rejects_unreachable_default_after_all_variants() {
+        let exprs = crate::parser::parse("(do (enum Letter A B) (match A A 1 B 2 _ 3))").unwrap();
+        let err = crate::infer::infer_with_builtins_typed(
+            exprs.first().expect("enum program should parse"),
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .expect_err("wildcard after every enum variant must be unreachable");
+        assert!(
+            err.contains(
+                "unreachable match '_' branch: all variants of Letter are already covered"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn test_enum_tags_do_not_unify_with_ints() {
         let exprs = crate::parser::parse("(do (enum Letter A B C) (+ A 1))").unwrap();
         let err = crate::infer::infer_with_builtins_typed(
@@ -8329,37 +8345,6 @@ parse-value"#;
     }
 
     #[test]
-    fn test_wasm_lsp_filter_refines_nonempty_elements_for_map_callbacks() {
-        let sources = [
-            "; use-strict-warnings!\n(let solve (comp (exclude empty?) (map (comp car fst car))))\n(solve [[{[1] 2}]])",
-            "; use-strict-warnings!\n(let missing? (lambda xs (<= (length xs) 0)))\n(let solve (comp (exclude missing?) (map (comp car fst car))))\n(solve [[{[1] 2}]])",
-            "; use-strict-warnings!\n(let solve (comp (filter (lambda xs (not (empty? xs)))) (map (comp car fst car))))\n(solve [[{[1] 2}]])",
-        ];
-        for source in sources {
-            let diagnostics_json = crate::wasm_api::lsp_diagnostics(source.to_string());
-            let diagnostics: serde_json::Value =
-                serde_json::from_str(&diagnostics_json).expect("diagnostics should be valid JSON");
-            let nonempty_warnings = diagnostics
-                .as_array()
-                .expect("diagnostics should be an array")
-                .iter()
-                .filter(|item| {
-                    item.get("message")
-                        .and_then(|value| value.as_str())
-                        .is_some_and(|message| message.contains("vector may be empty"))
-                })
-                .count();
-            // `exclude`/`filter` proves the outer `(car entry)` safe.  The
-            // remaining warning is the inner key vector, whose singleton
-            // invariant belongs to Table/frequency rather than filtering.
-            assert_eq!(
-                nonempty_warnings, 1,
-                "filter-derived nonempty element fact was lost: {diagnostics_json}"
-            );
-        }
-    }
-
-    #[test]
     fn test_wasm_lsp_empty_predicate_proves_only_its_false_branch() {
         let source = "; use-strict-warnings!\n(sig f ([Int] -> Int))\n(let f (lambda (xs)\n  (block\n    (if (empty? xs) 0 (car xs))\n    (car xs))))\n(f [7])";
         let diagnostics_json = crate::wasm_api::lsp_diagnostics(source.to_string());
@@ -8434,6 +8419,74 @@ parse-value"#;
                 .collect::<Vec<_>>(),
             vec![serde_json::json!(4), serde_json::json!(5)],
             "each unsafe division needs one warning at its own source occurrence: {diagnostics_json}"
+        );
+    }
+
+    #[test]
+    fn test_wasm_lsp_maps_higher_order_callback_warnings_to_each_map_call() {
+        let source = "; use-strict-warnings!\n(block\n  (map car [[1] []])\n  (map car [[2] []]))";
+        let diagnostics_json = crate::wasm_api::lsp_diagnostics(source.to_string());
+        let diagnostics: serde_json::Value =
+            serde_json::from_str(&diagnostics_json).expect("diagnostics should be valid JSON");
+        let callback_warnings: Vec<_> = diagnostics
+            .as_array()
+            .expect("diagnostics should be an array")
+            .iter()
+            .filter(|item| {
+                item.get("message")
+                    .and_then(|value| value.as_str())
+                    .is_some_and(|message| message.contains("vector may be empty"))
+            })
+            .collect();
+        assert_eq!(callback_warnings.len(), 2, "{diagnostics_json}");
+        assert_eq!(
+            callback_warnings
+                .iter()
+                .map(|warning| warning["range"]["start"]["line"].clone())
+                .collect::<Vec<_>>(),
+            vec![serde_json::json!(2), serde_json::json!(3)],
+            "each higher-order callback warning should map to its own map call: {diagnostics_json}"
+        );
+    }
+
+    #[test]
+    fn test_wasm_lsp_table_membership_proves_get_unsafe_and_warns_without_it() {
+        let guarded = "; use-strict-warnings!\n(let table (Table/new))\n(Table/set! \"answer\" 42 table)\n(if (Table/has? \"answer\" table)\n  (Table/get-unsafe \"answer\" table)\n  0)";
+        let guarded_json = crate::wasm_api::lsp_diagnostics(guarded.to_string());
+        assert!(
+            !guarded_json.contains("key may be absent"),
+            "membership guard should prove lookup safe: {guarded_json}"
+        );
+
+        let unsafe_source =
+            "; use-strict-warnings!\n(let table (Table/new))\n(Table/get-unsafe \"answer\" table)";
+        let unsafe_json = crate::wasm_api::lsp_diagnostics(unsafe_source.to_string());
+        let diagnostics: serde_json::Value =
+            serde_json::from_str(&unsafe_json).expect("diagnostics should be valid JSON");
+        let warning = diagnostics
+            .as_array()
+            .expect("diagnostics should be an array")
+            .iter()
+            .find(|item| {
+                item.get("message")
+                    .and_then(|value| value.as_str())
+                    .is_some_and(|message| message.contains("key may be absent"))
+            })
+            .expect("unguarded Table/get-unsafe should warn: {unsafe_json}");
+        assert_eq!(warning["range"]["start"]["line"], serde_json::json!(2));
+
+        let removed = "; use-strict-warnings!\n(let table (Table/new))\n(Table/set! \"answer\" 42 table)\n(Table/remove! \"answer\" table)\n(Table/get-unsafe \"answer\" table)";
+        let removed_json = crate::wasm_api::lsp_diagnostics(removed.to_string());
+        assert!(
+            removed_json.contains("key may be absent"),
+            "removing a known key must invalidate its lookup proof: {removed_json}"
+        );
+
+        let stale_boolean = "; use-strict-warnings!\n(let table (Table/new))\n(Table/set! \"answer\" 42 table)\n(let exists (Table/has? \"answer\" table))\n(Table/remove! \"answer\" table)\n(if exists (Table/get-unsafe \"answer\" table) 0)";
+        let stale_boolean_json = crate::wasm_api::lsp_diagnostics(stale_boolean.to_string());
+        assert!(
+            stale_boolean_json.contains("key may be absent"),
+            "a saved has? result must not prove a lookup after mutation: {stale_boolean_json}"
         );
     }
 
@@ -11418,6 +11471,56 @@ n"#;
         );
         drop(prev_tco);
         assert_eq!(result, "[1 2 10]");
+    }
+
+    #[test]
+    fn test_runtime_builtin_car_alias_can_be_passed_to_map() {
+        let output = run_program_output_with_std_and_opts(
+            r#"(do
+                (let head car)
+                (map head [[1] [2] [3]]))"#,
+            true,
+        );
+        assert_eq!(output, "[1 2 3]");
+    }
+
+    #[test]
+    fn test_checked_bounds_are_not_elided_after_clear_through_an_alias() {
+        let error = run_program_error_with_debug_guards(
+            r#"(do
+                (let xs [1])
+                (let clear empty!)
+                (clear xs)
+                (get 0 xs))"#,
+        );
+        assert!(
+            !error.is_empty(),
+            "clearing through an alias must retain the later get bounds check"
+        );
+    }
+
+    #[test]
+    fn test_top_level_builtin_mutator_alias_preserves_let_snapshot_order() {
+        let length = run_program_output(
+            r#"(do
+                (let xs [1])
+                (let clear empty!)
+                (let saved (length xs))
+                (clear xs)
+                [saved (length xs)])"#,
+        );
+        assert_eq!(length, "[1 0]");
+
+        let boolean = run_program_output_with_std_and_opts(
+            r#"(do
+                (let xs [1])
+                (let clear empty!)
+                (let saved (not (empty? xs)))
+                (clear xs)
+                [saved saved (empty? xs)])"#,
+            true,
+        );
+        assert_eq!(boolean, "[true true true]");
     }
 
     #[test]
