@@ -18935,7 +18935,10 @@ fn compile_program_to_wat_build_typed_with_opts(
                             .and_then(|node| node.children.get(4))
                             .and_then(|node| node.typ.clone())
                             .ok_or_else(|| {
-                                format!("Missing inferred extern signature for '{}'", header.local_name)
+                                format!(
+                                    "Missing inferred extern signature for '{}'",
+                                    header.local_name
+                                )
                             })?;
                         externs.insert(
                             header.local_name.clone(),
@@ -19080,6 +19083,29 @@ fn compile_program_to_wat_build_typed_with_opts(
             used_extern_defs.insert(name, decl);
         }
     }
+    let mut module_imports = used_extern_defs
+        .values()
+        .map(|extern_decl| {
+            let (mut params, result) = function_parts(&extern_decl.typ);
+            if params.len() == 1 && matches!(params[0], Type::Unit) {
+                params.clear();
+            }
+            ModuleImport {
+                module: extern_decl.module.clone(),
+                name: extern_decl.import.clone(),
+                local_name: extern_decl.local_name.clone(),
+                params,
+                result,
+            }
+        })
+        .collect::<Vec<_>>();
+    module_imports.sort_by(|left, right| {
+        (&left.module, &left.name, &left.local_name).cmp(&(
+            &right.module,
+            &right.name,
+            &right.local_name,
+        ))
+    });
     let definitely_materialized_top_level_scalar_names =
         collect_definitely_materialized_top_level_scalar_names(&top_defs);
     let definitely_materialized_main_scalar_names =
@@ -20125,6 +20151,7 @@ fn compile_program_to_wat_build_typed_with_opts(
             user_wat,
         },
         exports: module_exports,
+        imports: module_imports,
     })
 }
 
@@ -20158,6 +20185,7 @@ pub fn compile_program_to_wat_typed_module_with_opts(
         |output| CompiledWatModule {
             wat: output.monolithic_wat,
             exports: output.exports,
+            imports: output.imports,
         },
     )
 }

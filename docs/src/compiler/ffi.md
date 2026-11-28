@@ -310,8 +310,8 @@ inputs are borrowed by the Calque call and cleaned up by the host wrapper after
 the result has been decoded. The Rust application never needs to know or touch
 Calque's linear-memory layout.
 
-For a rich callback in the other direction, register a string host import and
-declare the matching Calque `extern`:
+For a text-only callback in the other direction, `register_string` remains a
+small convenience wrapper:
 
 ```rust
 engine.register_string("app", "greet", |name| {
@@ -327,9 +327,44 @@ engine.register_string("app", "greet", |name| {
     (app/greet! name)))
 ```
 
-The string callback is deliberately synchronous: Rust owns async work, awaits
-it at the application boundary, then calls Calque with completed data. Rich
-vector/tuple callbacks use the same planned ABI shape but are not exposed yet.
+For any concrete boundary type, use `register_value`. The matching Calque
+`extern` is the schema: Rust receives decoded `Value` arguments and must return
+a `Value` matching its declared result type.
+
+```rust
+use que::embed_wasmtime::Value;
+
+engine.register_value("app", "shift", |args| {
+    let Value::Record { name, fields } = &args[0] else {
+        unreachable!("the Calque extern signature has already checked Point")
+    };
+    assert_eq!(name, "Point");
+    Ok(Value::Enum {
+        name: "Reply".into(),
+        variant: "At".into(),
+        fields: vec![Value::Record {
+            name: "Point".into(),
+            fields: vec![Value::Int(10), fields[1].clone()],
+        }],
+    })
+});
+```
+
+```que
+(record Point x Int y Int)
+(enum Reply Empty (At point Point))
+(extern app shift app/shift! (Point [Int] {Int Int} Reply -> Reply))
+```
+
+`register_value` supports scalars, strings, vectors, tuples, records, and
+payload enums, including nesting among them. It validates names, variants,
+field counts, and element types while crossing the boundary. It intentionally
+rejects function/closure values and unresolved generic parameters; tables are
+also excluded until their identity and ownership semantics have an explicit
+host representation.
+
+All callbacks are synchronous: Rust owns async work, awaits it at the
+application boundary, then calls Calque with completed data.
 
 The typed value API marshals records as `Value::Record { name, fields }` and
 payload enums as `Value::Enum { name, variant, fields }`, including nested

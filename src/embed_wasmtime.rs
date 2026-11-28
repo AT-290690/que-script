@@ -18,6 +18,7 @@ use wasmtime::{
 
 type I32HostCallback = Arc<dyn Fn(&[i32]) -> i32 + Send + Sync + 'static>;
 type StringHostCallback = Arc<dyn Fn(&str) -> EmbedResult<String> + Send + Sync + 'static>;
+type ValueHostCallback = Arc<dyn Fn(&[Value]) -> EmbedResult<Value> + Send + Sync + 'static>;
 // Wasmtime stores the deadline relative to the engine's current epoch. `MAX`
 // would overflow that addition in debug builds, so use a deadline that is
 // practically unreachable for an ordinary embedding process instead.
@@ -144,6 +145,13 @@ struct StringHostFunction {
     callback: StringHostCallback,
 }
 
+#[derive(Clone)]
+struct ValueHostFunction {
+    module: String,
+    name: String,
+    callback: ValueHostCallback,
+}
+
 /// A Rust-owned Calque execution engine backed by Wasmtime.
 ///
 /// The engine owns the allowed host imports. Calque source has no ambient
@@ -154,6 +162,7 @@ pub struct Engine {
     engine: wasmtime::Engine,
     i32_host_functions: Vec<I32HostFunction>,
     string_host_functions: Vec<StringHostFunction>,
+    value_host_functions: Vec<ValueHostFunction>,
     limits: ExecutionLimits,
 }
 
@@ -182,6 +191,7 @@ impl Engine {
             engine,
             i32_host_functions: Vec::new(),
             string_host_functions: Vec::new(),
+            value_host_functions: Vec::new(),
             limits,
         })
     }
@@ -224,6 +234,24 @@ impl Engine {
         F: Fn(&str) -> EmbedResult<String> + Send + Sync + 'static,
     {
         self.string_host_functions.push(StringHostFunction {
+            module: module.to_string(),
+            name: name.to_string(),
+            callback: Arc::new(callback),
+        });
+    }
+
+    /// Register a typed Calque host import.
+    ///
+    /// The matching source `extern` declaration supplies the concrete
+    /// signature. Its arguments and result are converted to [`Value`], which
+    /// supports scalars, vectors, tuples, records, and payload enums. Function
+    /// values and unresolved generic parameters intentionally remain outside
+    /// this safe host boundary.
+    pub fn register_value<F>(&mut self, module: &str, name: &str, callback: F)
+    where
+        F: Fn(&[Value]) -> EmbedResult<Value> + Send + Sync + 'static,
+    {
+        self.value_host_functions.push(ValueHostFunction {
             module: module.to_string(),
             name: name.to_string(),
             callback: Arc::new(callback),
@@ -337,6 +365,78 @@ impl Engine {
                 .map_err(|error| EmbedError::Instantiation {
                     message: format!(
                         "failed to register Calque string host import {}.{}: {error}",
+                        host.module, host.name
+                    ),
+                })?;
+        }
+
+        for host in &self.value_host_functions {
+            let interface = compiled
+                .imports
+                .iter()
+                .find(|import| import.module == host.module && import.name == host.name)
+                .cloned()
+                .ok_or_else(|| EmbedError::Instantiation {
+                    message: format!(
+                        "typed host callback {}.{} has no matching Calque extern declaration",
+                        host.module, host.name
+                    ),
+                })?;
+            let callback = Arc::clone(&host.callback);
+            let module_name = host.module.clone();
+            let import_name = host.name.clone();
+            let params_types = interface.params;
+            let result_type = interface.result;
+            let signature = FuncType::new(
+                &self.engine,
+                std::iter::repeat_n(ValType::I32, params_types.len()),
+                [ValType::I32],
+            );
+            linker
+                .func_new(
+                    &host.module,
+                    &host.name,
+                    signature,
+                    move |mut caller, params, results| {
+                        if params.len() != params_types.len() {
+                            return Err(wasmtime::Error::msg(format!(
+                                "Calque typed host import received {} argument(s), expected {}",
+                                params.len(),
+                                params_types.len()
+                            )));
+                        }
+                        let mut values = Vec::with_capacity(params.len());
+                        for (raw, typ) in params.iter().zip(&params_types) {
+                            let Val::I32(raw) = raw else {
+                                return Err(wasmtime::Error::msg(
+                                    "Calque typed host import received a non-i32 ABI value",
+                                ));
+                            };
+                            values.push(
+                                caller_decode_value(&mut caller, typ, *raw)
+                                    .map_err(wasmtime::Error::msg)?,
+                            );
+                        }
+                        let output = callback(&values).map_err(|error| {
+                            wasmtime::Error::msg(
+                                EmbedError::HostCallback {
+                                    module: module_name.clone(),
+                                    name: import_name.clone(),
+                                    message: error.to_string(),
+                                }
+                                .to_string(),
+                            )
+                        })?;
+                        results[0] = Val::I32(
+                            caller_encode_value(&mut caller, &result_type, &output)
+                                .map_err(wasmtime::Error::msg)?,
+                        );
+                        Ok(())
+                    },
+                )
+                .map_err(|error| EmbedError::Instantiation {
+                    message: format!(
+                        "failed to register Calque typed host import {}.{}: {error}",
                         host.module, host.name
                     ),
                 })?;
@@ -967,6 +1067,285 @@ fn caller_encode_string(caller: &mut Caller<'_, StoreState>, value: &str) -> Res
     Ok(pointer)
 }
 
+fn caller_release(caller: &mut Caller<'_, StoreState>, pointer: i32) {
+    let _ = caller_call_i32(caller, "release", &[pointer]);
+}
+
+fn caller_encode_value(
+    caller: &mut Caller<'_, StoreState>,
+    typ: &Type,
+    value: &Value,
+) -> Result<i32, String> {
+    match (typ, value) {
+        (Type::Unit, Value::Unit) => Ok(0),
+        (Type::Int, Value::Int(value)) | (Type::Dec, Value::Dec(value)) => Ok(*value),
+        (Type::Bool, Value::Bool(value)) => Ok(i32::from(*value)),
+        (Type::Char, Value::Char(value)) => Ok(*value as i32),
+        (Type::Enum(enum_type), Value::EnumTag(value)) if !enum_type.boxed => Ok(*value),
+        (Type::Record(record), Value::Record { name, fields }) if name == &record.name => {
+            caller_encode_nominal(caller, None, &record.fields, fields)
+        }
+        (
+            Type::Enum(enum_type),
+            Value::Enum {
+                name,
+                variant,
+                fields,
+            },
+        ) if name == &enum_type.name => {
+            let variants = enum_type.variants();
+            let (tag, definition) = variants
+                .iter()
+                .enumerate()
+                .find(|(_, candidate)| candidate.name == *variant)
+                .ok_or_else(|| {
+                    format!(
+                        "Calque enum '{}' has no variant '{}'",
+                        enum_type.name, variant
+                    )
+                })?;
+            if enum_type.boxed {
+                caller_encode_nominal(caller, Some(tag as i32), &definition.fields, fields)
+            } else if fields.is_empty() {
+                Ok(tag as i32)
+            } else {
+                Err(format!(
+                    "Calque immediate enum '{}' variant '{}' cannot carry fields",
+                    enum_type.name, variant
+                ))
+            }
+        }
+        (Type::List(inner), Value::String(value)) if matches!(**inner, Type::Char) => {
+            let chars = value.chars().map(Value::Char).collect::<Vec<_>>();
+            caller_encode_vector(caller, inner, &chars)
+        }
+        (Type::List(inner), Value::Vector(values)) => caller_encode_vector(caller, inner, values),
+        (Type::Tuple(types), Value::Tuple(values)) => {
+            if types.len() != values.len() {
+                return Err(format!(
+                    "Calque tuple expects {} field(s), got {}",
+                    types.len(),
+                    values.len()
+                ));
+            }
+            caller_encode_values_as_vector(caller, types, values, true)
+        }
+        (Type::Var(_) | Type::Function(_, _), _) => Err(format!(
+            "Calque embedding cannot pass non-concrete type '{typ}'"
+        )),
+        _ => Err(format!(
+            "Calque value does not match expected type '{typ}': {value:?}"
+        )),
+    }
+}
+
+fn caller_encode_vector(
+    caller: &mut Caller<'_, StoreState>,
+    element_type: &Type,
+    values: &[Value],
+) -> Result<i32, String> {
+    let types = std::iter::repeat_n(element_type.clone(), values.len()).collect::<Vec<_>>();
+    caller_encode_values_as_vector(caller, &types, values, is_managed_type(element_type))
+}
+
+fn caller_encode_nominal(
+    caller: &mut Caller<'_, StoreState>,
+    tag: Option<i32>,
+    field_types: &[crate::types::RecordField],
+    fields: &[Value],
+) -> Result<i32, String> {
+    if fields.len() != field_types.len() {
+        return Err(format!(
+            "Calque nominal value expects {} field(s), got {}",
+            field_types.len(),
+            fields.len()
+        ));
+    }
+    let ref_words = nominal_ref_words(field_types);
+    let pointer = match tag {
+        Some(tag) => caller_call_i32(
+            caller,
+            "make_enum",
+            &[tag, field_types.len() as i32, ref_words.len() as i32],
+        )?,
+        None => caller_call_i32(
+            caller,
+            "make_record",
+            &[field_types.len() as i32, ref_words.len() as i32],
+        )?,
+    };
+    for (index, word) in ref_words.iter().enumerate() {
+        if let Err(error) = caller_call_i32(
+            caller,
+            "nominal_set_ref_word",
+            &[pointer, index as i32, *word],
+        ) {
+            caller_release(caller, pointer);
+            return Err(error);
+        }
+    }
+    for (index, (field, value)) in field_types.iter().zip(fields).enumerate() {
+        let encoded = match caller_encode_value(caller, &field.typ, value) {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                caller_release(caller, pointer);
+                return Err(error);
+            }
+        };
+        if let Err(error) =
+            caller_call_i32(caller, "nominal_set", &[pointer, index as i32, encoded])
+        {
+            if is_managed_type(&field.typ) {
+                caller_release(caller, encoded);
+            }
+            caller_release(caller, pointer);
+            return Err(error);
+        }
+        if is_managed_type(&field.typ) {
+            caller_release(caller, encoded);
+        }
+    }
+    Ok(pointer)
+}
+
+fn caller_encode_values_as_vector(
+    caller: &mut Caller<'_, StoreState>,
+    types: &[Type],
+    values: &[Value],
+    elements_are_references: bool,
+) -> Result<i32, String> {
+    let vector = caller_call_i32(caller, "make_vec", &[i32::from(elements_are_references)])?;
+    for (typ, value) in types.iter().zip(values) {
+        let encoded = match caller_encode_value(caller, typ, value) {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                caller_release(caller, vector);
+                return Err(error);
+            }
+        };
+        if let Err(error) = caller_call_i32(caller, "vec_push", &[vector, encoded]) {
+            if is_managed_type(typ) {
+                caller_release(caller, encoded);
+            }
+            caller_release(caller, vector);
+            return Err(error);
+        }
+        if is_managed_type(typ) {
+            caller_release(caller, encoded);
+        }
+    }
+    Ok(vector)
+}
+
+fn caller_decode_value(
+    caller: &mut Caller<'_, StoreState>,
+    typ: &Type,
+    raw: i32,
+) -> Result<Value, String> {
+    match typ {
+        Type::Unit => Ok(Value::Unit),
+        Type::Int => Ok(Value::Int(raw)),
+        Type::Dec => Ok(Value::Dec(raw)),
+        Type::Bool => Ok(Value::Bool(raw != 0)),
+        Type::Char => char::from_u32(raw as u32)
+            .map(Value::Char)
+            .ok_or_else(|| format!("Calque returned invalid Char code point {raw}")),
+        Type::Enum(enum_type) if !enum_type.boxed => Ok(Value::EnumTag(raw)),
+        Type::Enum(enum_type) => {
+            let tag = caller_call_i32(caller, "enum_tag", &[raw])?;
+            let variant = enum_type
+                .variants()
+                .get(tag as usize)
+                .cloned()
+                .ok_or_else(|| {
+                    format!(
+                        "Calque returned invalid tag {tag} for enum '{}'",
+                        enum_type.name
+                    )
+                })?;
+            Ok(Value::Enum {
+                name: enum_type.name.clone(),
+                variant: variant.name,
+                fields: caller_decode_nominal_fields(caller, &variant.fields, raw)?,
+            })
+        }
+        Type::List(inner) if matches!(**inner, Type::Char) => {
+            let values = caller_decode_vector(caller, inner, raw)?;
+            let mut out = String::with_capacity(values.len());
+            for value in values {
+                let Value::Char(character) = value else {
+                    return Err("Calque string contained a non-character value".to_string());
+                };
+                out.push(character);
+            }
+            Ok(Value::String(out))
+        }
+        Type::List(inner) => Ok(Value::Vector(caller_decode_vector(caller, inner, raw)?)),
+        Type::Tuple(types) => Ok(Value::Tuple(caller_decode_tuple(caller, types, raw)?)),
+        Type::Record(record) => Ok(Value::Record {
+            name: record.name.clone(),
+            fields: caller_decode_nominal_fields(caller, &record.fields, raw)?,
+        }),
+        Type::Var(_) | Type::Function(_, _) => Err(format!(
+            "Calque embedding cannot decode non-concrete type '{typ}'"
+        )),
+    }
+}
+
+fn caller_decode_nominal_fields(
+    caller: &mut Caller<'_, StoreState>,
+    field_types: &[crate::types::RecordField],
+    pointer: i32,
+) -> Result<Vec<Value>, String> {
+    field_types
+        .iter()
+        .enumerate()
+        .map(|(index, field)| {
+            caller_call_i32(caller, "nominal_get", &[pointer, index as i32])
+                .and_then(|raw| caller_decode_value(caller, &field.typ, raw))
+        })
+        .collect()
+}
+
+fn caller_decode_vector(
+    caller: &mut Caller<'_, StoreState>,
+    element_type: &Type,
+    pointer: i32,
+) -> Result<Vec<Value>, String> {
+    let len = caller_call_i32(caller, "vec_len", &[pointer])?;
+    if len < 0 {
+        return Err(format!("Calque vector reported negative length {len}"));
+    }
+    let mut out = Vec::with_capacity(len as usize);
+    for index in 0..len {
+        let raw = caller_call_i32(caller, "vec_get", &[pointer, index])?;
+        out.push(caller_decode_value(caller, element_type, raw)?);
+    }
+    Ok(out)
+}
+
+fn caller_decode_tuple(
+    caller: &mut Caller<'_, StoreState>,
+    types: &[Type],
+    pointer: i32,
+) -> Result<Vec<Value>, String> {
+    let len = caller_call_i32(caller, "vec_len", &[pointer])?;
+    if len != types.len() as i32 {
+        return Err(format!(
+            "Calque tuple expected {} field(s), runtime returned {len}",
+            types.len()
+        ));
+    }
+    types
+        .iter()
+        .enumerate()
+        .map(|(index, typ)| {
+            caller_call_i32(caller, "vec_get", &[pointer, index as i32])
+                .and_then(|raw| caller_decode_value(caller, typ, raw))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1085,6 +1464,88 @@ mod tests {
         assert_eq!(
             instance.call("welcome", &[Value::String("Ada".to_string())]),
             Ok(Value::String("hello, Ada".to_string()))
+        );
+    }
+
+    #[test]
+    fn typed_host_callback_round_trips_vectors_tuples_records_and_enums() {
+        let mut engine = Engine::new().expect("Wasmtime engine should initialize");
+        engine.register_value("app", "transform", |args| {
+            assert_eq!(args.len(), 4);
+            assert_eq!(
+                args[0],
+                Value::Record {
+                    name: "Point".to_string(),
+                    fields: vec![Value::Int(3), Value::Int(4)],
+                }
+            );
+            assert_eq!(args[1], Value::Vector(vec![Value::Int(1), Value::Int(2)]),);
+            assert_eq!(args[2], Value::Tuple(vec![Value::Int(8), Value::Int(9)]),);
+            assert_eq!(
+                args[3],
+                Value::Enum {
+                    name: "Reply".to_string(),
+                    variant: "At".to_string(),
+                    fields: vec![Value::Record {
+                        name: "Point".to_string(),
+                        fields: vec![Value::Int(1), Value::Int(1)],
+                    }],
+                }
+            );
+            Ok(Value::Enum {
+                name: "Reply".to_string(),
+                variant: "At".to_string(),
+                fields: vec![Value::Record {
+                    name: "Point".to_string(),
+                    fields: vec![Value::Int(11), Value::Int(13)],
+                }],
+            })
+        });
+        let module = engine
+            .compile_module(
+                r#"
+                    (record Point x Int y Int)
+                    (enum Reply Empty (At point Point))
+                    (extern app transform app/transform! (Point [Int] {Int Int} Reply -> Reply))
+                    (let invoke
+                      (lambda point xs pair reply
+                        (app/transform! point xs pair reply)))
+                "#,
+                &["invoke"],
+                true,
+            )
+            .expect("module should compile");
+        let mut instance = engine
+            .instantiate(&module)
+            .expect("module should instantiate");
+        assert_eq!(
+            instance.call(
+                "invoke",
+                &[
+                    Value::Record {
+                        name: "Point".to_string(),
+                        fields: vec![Value::Int(3), Value::Int(4)],
+                    },
+                    Value::Vector(vec![Value::Int(1), Value::Int(2)]),
+                    Value::Tuple(vec![Value::Int(8), Value::Int(9)]),
+                    Value::Enum {
+                        name: "Reply".to_string(),
+                        variant: "At".to_string(),
+                        fields: vec![Value::Record {
+                            name: "Point".to_string(),
+                            fields: vec![Value::Int(1), Value::Int(1)],
+                        }],
+                    },
+                ],
+            ),
+            Ok(Value::Enum {
+                name: "Reply".to_string(),
+                variant: "At".to_string(),
+                fields: vec![Value::Record {
+                    name: "Point".to_string(),
+                    fields: vec![Value::Int(11), Value::Int(13)],
+                }],
+            })
         );
     }
 
