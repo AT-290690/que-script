@@ -91,7 +91,13 @@ fn collect_let_pattern_references(
 /// `deserialize` call constructs an Option.
 fn collect_type_hint_idents(expr: &Expression, acc: &mut HashSet<String>) {
     match expr {
-        Expression::Word(word) if !matches!(word.as_str(), "_" | "->") => {
+        // Primitive type spellings are never runtime dependencies.  Keeping
+        // them here can accidentally retain a library value with the same
+        // name (the numeric library deliberately has `(let Int 0)`), which
+        // then shadows the type-level builtin in the merged program.
+        Expression::Word(word)
+            if !matches!(word.as_str(), "_" | "->" | "Int" | "Dec" | "Bool" | "Char") =>
+        {
             acc.insert(word.clone());
         }
         Expression::Apply(items) => {

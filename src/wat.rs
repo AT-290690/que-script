@@ -183,9 +183,42 @@ pub struct SplitWatModules {
     pub user_wat: String,
 }
 
+/// A concrete top-level Calque function exposed from a compiled module.
+///
+/// The Wasm ABI represents every parameter and result as `i32`: scalar values
+/// are immediate and managed values are pointers into Calque linear memory.
+/// The richer Rust-facing conversion layer is intentionally built above this
+/// compiler-level description.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModuleExport {
+    pub name: String,
+    pub params: Vec<Type>,
+    pub result: Type,
+}
+
+/// A concrete host import required by a compiled Calque module.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModuleImport {
+    pub module: String,
+    pub name: String,
+    pub local_name: String,
+    pub params: Vec<Type>,
+    pub result: Type,
+}
+
+/// WAT plus the inferred interface for a Calque module with selected exports.
+#[derive(Clone, Debug)]
+pub struct CompiledWatModule {
+    pub wat: String,
+    pub exports: Vec<ModuleExport>,
+    pub imports: Vec<ModuleImport>,
+}
+
 struct WatBuildOutput {
     monolithic_wat: String,
     split: SplitWatModules,
+    exports: Vec<ModuleExport>,
+    imports: Vec<ModuleImport>,
 }
 
 #[derive(Clone)]
@@ -1530,6 +1563,50 @@ fn function_parts(typ: &Type) -> (Vec<Type>, Type) {
     }
 }
 
+/// Module exports use the first embedding ABI. It marshals concrete scalar,
+/// collection, record, and payload-enum values. Polymorphic values and
+/// first-class functions still need specialization or a callback ABI.
+fn is_supported_module_boundary_type(typ: &Type) -> bool {
+    fn visit(typ: &Type, active_nominals: &mut HashSet<String>) -> bool {
+        match typ {
+            Type::Int | Type::Dec | Type::Bool | Type::Char | Type::Unit => true,
+            Type::Var(_) | Type::Function(_, _) => false,
+            Type::List(inner) => visit(inner, active_nominals),
+            Type::Tuple(items) => items.iter().all(|item| visit(item, active_nominals)),
+            Type::Record(record) => {
+                let identity = format!("{}<{:?}>", record.name, record.type_args);
+                if !active_nominals.insert(identity.clone()) {
+                    return true;
+                }
+                let supported = record
+                    .fields
+                    .iter()
+                    .all(|field| visit(&field.typ, active_nominals));
+                active_nominals.remove(&identity);
+                supported
+            }
+            Type::Enum(enum_type) => {
+                if !enum_type.boxed {
+                    return true;
+                }
+                let identity = format!("{}<{:?}>", enum_type.name, enum_type.type_args);
+                if !active_nominals.insert(identity.clone()) {
+                    return true;
+                }
+                let supported = enum_type
+                    .variants()
+                    .iter()
+                    .flat_map(|variant| &variant.fields)
+                    .all(|field| visit(&field.typ, active_nominals));
+                active_nominals.remove(&identity);
+                supported
+            }
+        }
+    }
+
+    visit(typ, &mut HashSet::new())
+}
+
 fn is_special_word(w: &str) -> bool {
     matches!(
         w,
@@ -1944,7 +2021,7 @@ fn is_top_level_binding_form(expr: &Expression) -> bool {
 
 fn is_extern_decl_form(expr: &Expression) -> bool {
     matches!(expr, Expression::Apply(_))
-        && crate::externals::parse_extern_decl(expr)
+        && crate::externals::parse_extern_header(expr)
             .ok()
             .flatten()
             .is_some()
@@ -2992,6 +3069,7 @@ fn emit_vector_runtime(
     closure_defs: &HashMap<String, ClosureDef>,
     apply_arities: &HashSet<usize>,
     uses_packed_scalar_record_vectors: bool,
+    emit_embedding_nominal_helpers: bool,
 ) -> String {
     fn parse_env_i32(name: &str, default: i32, min: i32, max: i32) -> i32 {
         std::env::var(name)
@@ -3854,6 +3932,19 @@ fn emit_vector_runtime(
     call $vec_push_i32
   )
 
+  ;; Embedders construct and inspect managed vectors through these narrow
+  ;; wrappers instead of depending on the private linear-memory layout.
+  (func (export "vec_len") (param $ptr i32) (result i32)
+    local.get $ptr
+    call $vec_len
+  )
+
+  (func (export "vec_get") (param $ptr i32) (param $idx i32) (result i32)
+    local.get $ptr
+    local.get $idx
+    call $vec_get_i32
+  )
+
   (func (export "make_tuple") (param $a i32) (param $b i32) (result i32)
     local.get $a
     local.get $b
@@ -3869,6 +3960,8 @@ fn emit_vector_runtime(
     local.get $ptr
     call $rc_release
   )
+
+  ;; __EMBED_NOMINAL_HELPERS__
 
   (func $closure_new (param $fn i32) (param $n i32) (result i32)
     (local $ptr i32)
@@ -7152,7 +7245,152 @@ fn emit_vector_runtime(
         },
     );
 
+    let embedding_nominal_helpers = if emit_embedding_nominal_helpers {
+        r#"
+  ;; Stable nominal-value helpers for Rust embedding. The host supplies the
+  ;; field ownership bitmap derived from the inferred Calque type, then these
+  ;; helpers retain/release managed fields exactly like generated constructors.
+  (func (export "make_record") (param $len i32) (param $ref_words i32) (result i32)
+    local.get $len
+    local.get $ref_words
+    call $record_new_i32
+  )
+
+  (func (export "make_enum") (param $tag i32) (param $len i32) (param $ref_words i32) (result i32)
+    local.get $tag
+    local.get $len
+    local.get $ref_words
+    call $enum_new_i32
+  )
+
+  (func (export "nominal_set_ref_word") (param $ptr i32) (param $word i32) (param $value i32) (result i32)
+    local.get $ptr
+    i32.const 24
+    i32.add
+    i32.load
+    local.get $word
+    i32.const 4
+    i32.mul
+    i32.add
+    local.get $value
+    i32.store
+    i32.const 0
+  )
+
+  (func (export "nominal_get") (param $ptr i32) (param $index i32) (result i32)
+    (local $len i32)
+    local.get $ptr
+    i32.load
+    local.set $len
+    local.get $index
+    i32.const 0
+    i32.lt_s
+    local.get $index
+    local.get $len
+    i32.ge_s
+    i32.or
+    if unreachable end
+    local.get $ptr
+    i32.const 16
+    i32.add
+    i32.load
+    local.get $index
+    i32.const 4
+    i32.mul
+    i32.add
+    i32.load
+  )
+
+  (func (export "nominal_set") (param $ptr i32) (param $index i32) (param $value i32) (result i32)
+    (local $len i32) (local $data i32) (local $ref_map i32)
+    (local $bit i32) (local $old i32)
+    local.get $ptr
+    i32.load
+    local.set $len
+    local.get $index
+    i32.const 0
+    i32.lt_s
+    local.get $index
+    local.get $len
+    i32.ge_s
+    i32.or
+    if unreachable end
+    local.get $ptr
+    i32.const 16
+    i32.add
+    i32.load
+    local.set $data
+    local.get $ptr
+    i32.const 24
+    i32.add
+    i32.load
+    local.set $ref_map
+    local.get $ref_map
+    i32.eqz
+    if
+    else
+      i32.const 1
+      local.get $index
+      i32.const 31
+      i32.and
+      i32.shl
+      local.set $bit
+      local.get $ref_map
+      local.get $index
+      i32.const 5
+      i32.shr_u
+      i32.const 4
+      i32.mul
+      i32.add
+      i32.load
+      local.get $bit
+      i32.and
+      i32.eqz
+      if
+      else
+        local.get $data
+        local.get $index
+        i32.const 4
+        i32.mul
+        i32.add
+        i32.load
+        local.set $old
+        local.get $old
+        if local.get $old call $rc_release drop end
+        local.get $value
+        if local.get $value call $rc_retain drop end
+      end
+    end
+    local.get $data
+    local.get $index
+    i32.const 4
+    i32.mul
+    i32.add
+    local.get $value
+    i32.store
+    i32.const 0
+  )
+
+  (func (export "enum_tag") (param $ptr i32) (result i32)
+    local.get $ptr
+    i32.const 20
+    i32.add
+    i32.load
+    i32.const 1447380020
+    i32.ne
+    if unreachable end
+    local.get $ptr
+    i32.const 28
+    i32.add
+    i32.load
+  )
+"#
+    } else {
+        ""
+    };
+
     let replacements = [
+        (";; __EMBED_NOMINAL_HELPERS__", embedding_nominal_helpers),
         (
             ";; __DBG_RC_GLOBALS__",
             if debug_rc_enabled {
@@ -18634,6 +18872,7 @@ fn compile_dynamic_partial_helper_func(h: &DynamicPartialHelper) -> String {
 fn compile_program_to_wat_build_typed_with_opts(
     typed_ast: &TypedExpression,
     enable_optimizer: bool,
+    requested_exports: &[String],
 ) -> Result<WatBuildOutput, String> {
     // Validate devirtualization mode early so invalid env values fail deterministically.
     let _ = devirtualize_mode_from_env()?;
@@ -18691,8 +18930,25 @@ fn compile_program_to_wat_build_typed_with_opts(
             }
             for i in 1..items.len() {
                 if let Expression::Apply(let_items) = &items[i] {
-                    if let Ok(Some(extern_decl)) = crate::externals::parse_extern_decl(&items[i]) {
-                        externs.insert(extern_decl.local_name.clone(), extern_decl);
+                    if let Ok(Some(header)) = crate::externals::parse_extern_header(&items[i]) {
+                        let typ = child_at(i)
+                            .and_then(|node| node.children.get(4))
+                            .and_then(|node| node.typ.clone())
+                            .ok_or_else(|| {
+                                format!(
+                                    "Missing inferred extern signature for '{}'",
+                                    header.local_name
+                                )
+                            })?;
+                        externs.insert(
+                            header.local_name.clone(),
+                            crate::externals::ExternDecl {
+                                module: header.module,
+                                import: header.import,
+                                local_name: header.local_name,
+                                typ,
+                            },
+                        );
                         continue;
                     }
                     if let [Expression::Word(kw), Expression::Word(name), rhs] = &let_items[..] {
@@ -18827,6 +19083,29 @@ fn compile_program_to_wat_build_typed_with_opts(
             used_extern_defs.insert(name, decl);
         }
     }
+    let mut module_imports = used_extern_defs
+        .values()
+        .map(|extern_decl| {
+            let (mut params, result) = function_parts(&extern_decl.typ);
+            if params.len() == 1 && matches!(params[0], Type::Unit) {
+                params.clear();
+            }
+            ModuleImport {
+                module: extern_decl.module.clone(),
+                name: extern_decl.import.clone(),
+                local_name: extern_decl.local_name.clone(),
+                params,
+                result,
+            }
+        })
+        .collect::<Vec<_>>();
+    module_imports.sort_by(|left, right| {
+        (&left.module, &left.name, &left.local_name).cmp(&(
+            &right.module,
+            &right.name,
+            &right.local_name,
+        ))
+    });
     let definitely_materialized_top_level_scalar_names =
         collect_definitely_materialized_top_level_scalar_names(&top_defs);
     let definitely_materialized_main_scalar_names =
@@ -18926,6 +19205,58 @@ fn compile_program_to_wat_build_typed_with_opts(
         }
         wasm_val_type(&ret)?;
         fn_sigs.insert(extern_decl.local_name.clone(), (ps, ret));
+    }
+
+    let mut seen_requested_exports = HashSet::new();
+    let mut module_exports = Vec::with_capacity(requested_exports.len());
+    for name in requested_exports {
+        if !seen_requested_exports.insert(name.as_str()) {
+            return Err(format!("duplicate module export '{name}'"));
+        }
+        if name == "main" {
+            return Err(
+                "module export 'main' is reserved for the standalone program entry point"
+                    .to_string(),
+            );
+        }
+        let def = top_defs
+            .get(name)
+            .ok_or_else(|| format!("module export '{name}' is not a top-level binding"))?;
+        let is_direct_lambda = matches!(
+            &def.expr,
+            Expression::Apply(items)
+                if matches!(items.first(), Some(Expression::Word(word)) if word == "lambda")
+        );
+        if !is_direct_lambda {
+            return Err(format!(
+                "module export '{name}' must be a direct top-level lambda; aliases, values, and partial applications are not callable module exports yet"
+            ));
+        }
+        let declared_type = def
+            .node
+            .typ
+            .as_ref()
+            .ok_or_else(|| format!("Missing inferred type for module export '{name}'"))?;
+        let (declared_params, declared_result) = function_parts(declared_type);
+        if declared_params.is_empty()
+            || !declared_params
+                .iter()
+                .all(is_supported_module_boundary_type)
+            || !is_supported_module_boundary_type(&declared_result)
+        {
+            return Err(format!(
+                "module export '{name}' has unsupported Rust/Wasm boundary type '{declared_type}'; exports must be monomorphic and cannot contain functions"
+            ));
+        }
+        let (params, result) = fn_sigs
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("Missing Wasm signature for module export '{name}'"))?;
+        module_exports.push(ModuleExport {
+            name: name.clone(),
+            params,
+            result,
+        });
     }
     let mut lambda_nodes = Vec::new();
     collect_lambda_nodes(typed_ast, &mut lambda_nodes);
@@ -19759,6 +20090,7 @@ fn compile_program_to_wat_build_typed_with_opts(
         &closure_defs,
         &apply_arities,
         typed_ast_uses_packed_scalar_record_vectors(typed_ast),
+        !requested_exports.is_empty(),
     );
     let (generic_runtime_body, apply_runtime_body) =
         split_generic_runtime_and_apply_runtime(&runtime_body);
@@ -19766,6 +20098,16 @@ fn compile_program_to_wat_build_typed_with_opts(
     for func in &emitted_funcs {
         emitted_funcs_body.push_str(func);
     }
+    let module_export_decls = module_exports
+        .iter()
+        .map(|export| {
+            format!(
+                "  (export \"{}\" (func ${}))\n",
+                export.name,
+                ident(&export.name)
+            )
+        })
+        .collect::<String>();
 
     let mut monolithic_wat = String::new();
     monolithic_wat.push_str(&format!(";; Type: {}\n", abi_type_descriptor(main_ret_ty)));
@@ -19775,6 +20117,7 @@ fn compile_program_to_wat_build_typed_with_opts(
     monolithic_wat.push_str(&runtime_body);
     monolithic_wat.push_str(&emitted_funcs_body);
     monolithic_wat.push_str(&main_func);
+    monolithic_wat.push_str(&module_export_decls);
     monolithic_wat.push_str(")\n");
 
     let mut runtime_wat = String::new();
@@ -19798,6 +20141,7 @@ fn compile_program_to_wat_build_typed_with_opts(
     user_wat.push_str(&emit_runtime_imports(generic_runtime_body, &user_body));
     user_wat.push_str(&cached_globals);
     user_wat.push_str(&user_body);
+    user_wat.push_str(&module_export_decls);
     user_wat.push_str(")\n");
 
     Ok(WatBuildOutput {
@@ -19806,6 +20150,8 @@ fn compile_program_to_wat_build_typed_with_opts(
             runtime_wat,
             user_wat,
         },
+        exports: module_exports,
+        imports: module_imports,
     })
 }
 
@@ -19813,7 +20159,7 @@ pub fn compile_program_to_wat_typed_with_opts(
     typed_ast: &TypedExpression,
     enable_optimizer: bool,
 ) -> Result<String, String> {
-    compile_program_to_wat_build_typed_with_opts(typed_ast, enable_optimizer)
+    compile_program_to_wat_build_typed_with_opts(typed_ast, enable_optimizer, &[])
         .map(|output| output.monolithic_wat)
 }
 
@@ -19821,8 +20167,27 @@ pub fn compile_program_to_split_wat_typed_with_opts(
     typed_ast: &TypedExpression,
     enable_optimizer: bool,
 ) -> Result<SplitWatModules, String> {
-    compile_program_to_wat_build_typed_with_opts(typed_ast, enable_optimizer)
+    compile_program_to_wat_build_typed_with_opts(typed_ast, enable_optimizer, &[])
         .map(|output| output.split)
+}
+
+/// Compile selected direct top-level lambdas as callable Wasm exports.
+///
+/// Names are chosen by the embedding host, not by source syntax. Their
+/// inferred types are returned alongside the module so a host can construct
+/// typed bindings without re-parsing Calque source.
+pub fn compile_program_to_wat_typed_module_with_opts(
+    typed_ast: &TypedExpression,
+    exports: &[String],
+    enable_optimizer: bool,
+) -> Result<CompiledWatModule, String> {
+    compile_program_to_wat_build_typed_with_opts(typed_ast, enable_optimizer, exports).map(
+        |output| CompiledWatModule {
+            wat: output.monolithic_wat,
+            exports: output.exports,
+            imports: output.imports,
+        },
+    )
 }
 
 pub fn compile_program_to_wat_typed(typed_ast: &TypedExpression) -> Result<String, String> {

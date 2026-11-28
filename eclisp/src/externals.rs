@@ -19,6 +19,17 @@ pub struct ExternDecl {
     pub typ: Type,
 }
 
+/// The syntactic portion of an `extern` declaration.
+///
+/// Type resolution belongs to inference: nominal and parameterized types need
+/// the record/enum declarations that are in scope at the declaration site.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternHeader {
+    pub module: String,
+    pub import: String,
+    pub local_name: String,
+}
+
 fn parse_type_expr(expr: &Expression) -> Result<Type, String> {
     match expr {
         Expression::Word(name) => match name.as_str() {
@@ -200,10 +211,27 @@ fn fn3(a: Type, b: Type, c: Type, r: Type) -> Type {
 }
 
 pub fn parse_extern_decl(expr: &Expression) -> Result<Option<ExternDecl>, String> {
+    let Some(header) = parse_extern_header(expr)? else {
+        return Ok(None);
+    };
     let Expression::Apply(items) = expr else {
         return Ok(None);
     };
-    let [Expression::Word(kw), Expression::Word(module), Expression::Word(import), Expression::Word(local_name), typ_expr] =
+    let typ_expr = &items[4];
+    let typ = parse_type_expr(typ_expr)?;
+    Ok(Some(ExternDecl {
+        module: header.module,
+        import: header.import,
+        local_name: header.local_name,
+        typ,
+    }))
+}
+
+pub fn parse_extern_header(expr: &Expression) -> Result<Option<ExternHeader>, String> {
+    let Expression::Apply(items) = expr else {
+        return Ok(None);
+    };
+    let [Expression::Word(kw), Expression::Word(module), Expression::Word(import), Expression::Word(local_name), _typ_expr] =
         &items[..]
     else {
         return Ok(None);
@@ -211,12 +239,10 @@ pub fn parse_extern_decl(expr: &Expression) -> Result<Option<ExternDecl>, String
     if kw != "extern" {
         return Ok(None);
     }
-    let typ = parse_type_expr(typ_expr)?;
-    Ok(Some(ExternDecl {
+    Ok(Some(ExternHeader {
         module: module.clone(),
         import: import.clone(),
         local_name: local_name.clone(),
-        typ,
     }))
 }
 
