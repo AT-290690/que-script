@@ -31,21 +31,14 @@ node_modules
 
 scripts/deprecated/
 miscs/extension/que-lang/*.vsix
-# Most of `examples/` is local scratch material or generated benchmark output.
-# Keep the curated demo programs and the mdBook example pages versioned.
+# Examples are local scratch material, generated benchmark output, or
+# companion files for external demonstrations.
 examples/*
-!examples/demo/
-examples/demo/*
-!examples/demo/03-grid-paths.que
-!examples/demo/04-enum-table-round-trip.que
-!examples/embed-rust/
-!examples/embed-rust/*
-!examples/benchmarks/
-!examples/benchmarks/*.que
 !docs/src/examples/
 !docs/src/examples/grid-paths.md
 !docs/src/examples/enum-table-serialization.md
 miscs/ai
 miscs/ollama-calque/
+miscs/que-sketch/
 miscs/que-viz/
 miscs/website

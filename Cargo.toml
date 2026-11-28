@@ -14,6 +14,11 @@ repo-tools = []
 path = "src/lib.rs"
 crate-type = ["cdylib", "rlib"]
 
+[[example]]
+name = "embed-rust"
+path = "examples/embed-rust/main.rs"
+required-features = ["embed-wasmtime"]
+
 [[bin]]
 name = "que"
 path = "src/bin/que.rs"

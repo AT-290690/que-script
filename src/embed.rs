@@ -9,7 +9,7 @@ use crate::externals;
 use crate::infer;
 use crate::parser::{self, Expression};
 use crate::types;
-use crate::wat::{self, ModuleExport};
+use crate::wat::{self, ModuleExport, ModuleImport};
 use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
@@ -126,6 +126,8 @@ pub struct CompiledModule {
     pub wat: String,
     /// Requested functions and their inferred concrete Calque signatures.
     pub exports: Vec<ModuleExport>,
+    /// Required host imports and their inferred concrete Calque signatures.
+    pub imports: Vec<ModuleImport>,
 }
 
 /// Compile Calque source as a Rust-embeddable Wasm module.
@@ -180,6 +182,7 @@ pub fn compile_module(
         wasm,
         wat: compiled.wat,
         exports: compiled.exports,
+        imports: compiled.imports,
     })
 }
 
