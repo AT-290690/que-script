@@ -8527,6 +8527,26 @@ parse-value"#;
     }
 
     #[test]
+    fn test_wasm_lsp_carries_filter_predicates_through_composed_callbacks() {
+        let source = "; use-strict-warnings!\n(let solve (comp (map car) (exclude empty?)))\n(solve [[1] [] [3]])";
+        let diagnostics_json = crate::wasm_api::lsp_diagnostics(source.to_string());
+        let diagnostics: serde_json::Value =
+            serde_json::from_str(&diagnostics_json).expect("diagnostics should be valid JSON");
+        assert!(
+            diagnostics
+                .as_array()
+                .expect("diagnostics should be an array")
+                .iter()
+                .all(|item| {
+                    item.get("message")
+                        .and_then(|value| value.as_str())
+                        .is_none_or(|message| !message.contains("vector may be empty"))
+                }),
+            "exclude empty? must prove that each mapped element is nonempty: {diagnostics_json}"
+        );
+    }
+
+    #[test]
     fn test_wasm_lsp_shadowed_filter_does_not_claim_nonempty_elements() {
         let source = "; use-strict-warnings!\n(let filter (lambda fn xs xs))\n(let solve (comp (filter empty?) (map (comp car fst car))))\n(solve [[{[1] 2}]])";
         let diagnostics_json = crate::wasm_api::lsp_diagnostics(source.to_string());
@@ -8543,6 +8563,16 @@ parse-value"#;
             })
             .count();
         assert_eq!(nonempty_warnings, 2, "{diagnostics_json}");
+    }
+
+    #[test]
+    fn test_wasm_lsp_shadowed_exclude_loses_its_element_refinement() {
+        let source = "; use-strict-warnings!\n(let exclude (lambda fn xs xs))\n(map car (exclude empty? [[1] []]))";
+        let diagnostics_json = crate::wasm_api::lsp_diagnostics(source.to_string());
+        assert!(
+            diagnostics_json.contains("vector may be empty"),
+            "a user redefinition must not inherit the bundled exclude contract: {diagnostics_json}"
+        );
     }
 
     #[test]

@@ -382,6 +382,11 @@ struct AbstractState {
     /// function values retain their identity, while scalar `let` bindings
     /// retain their evaluated value.
     callable_aliases: HashMap<String, String>,
+    /// Trusted collection operations whose result retains only elements for
+    /// which their predicate is true (`filter`) or false (`exclude`).  These
+    /// contracts are installed after the bundled library is analysed and are
+    /// invalidated by a user binding with the same name.
+    collection_refiners: HashMap<String, bool>,
     /// Names whose storage can change after a binding.  This distinguishes an
     /// immutable symbolic alias from `(let snapshot mutable-name)`, which is
     /// an eagerly evaluated scalar snapshot.
@@ -557,6 +562,12 @@ fn join_states(left: &AbstractState, right: &AbstractState) -> AbstractState {
         boolean_conditions,
         boolean_condition_dependencies,
         callable_aliases,
+        collection_refiners: left
+            .collection_refiners
+            .iter()
+            .filter(|(name, behavior)| right.collection_refiners.get(*name) == Some(*behavior))
+            .map(|(name, behavior)| (name.clone(), *behavior))
+            .collect(),
         mutable_bindings: left
             .mutable_bindings
             .union(&right.mutable_bindings)
@@ -1762,9 +1773,67 @@ fn validate_unary_collection_callback(
     facts: &AbstractState,
     diagnostics: &mut AnalysisSink,
 ) {
-    let _ = input;
     let element = Expression::Word("__static_analysis_element".to_string());
-    validate_unary_callback_application(callback, &element, facts, diagnostics, 0);
+    // A collection produced by `filter` or `exclude` carries a fact about
+    // every element it retains.  Preserve that fact when checking a later
+    // higher-order callback.  This is intentionally about the predicate's
+    // meaning, rather than any particular later operation: it proves both
+    // `(map car (exclude empty? xs))` and, for example, a numeric predicate
+    // used by a later division.
+    let element_facts = retained_element_facts(input, facts, &element);
+    validate_unary_callback_application(callback, &element, &element_facts, diagnostics, 0);
+}
+
+/// Return the facts that hold for one element read from `collection`.
+///
+/// `filter predicate xs` retains values for which `predicate` is true, while
+/// `exclude predicate xs` retains values for which it is false.  Apply that
+/// branch fact to the synthetic collection element used by higher-order
+/// callback checking.  The recursion also handles a chain of filters without
+/// needing to know how the eventual consumer is written (direct `map`, a
+/// composed function, `every?`, and so on).
+fn retained_element_facts(
+    collection: &Expression,
+    facts: &AbstractState,
+    element: &Expression,
+) -> AbstractState {
+    let Expression::Apply(items) = collection else {
+        return facts.clone();
+    };
+    let [Expression::Word(op), predicate, input] = items.as_slice() else {
+        return facts.clone();
+    };
+    let Some(retained_when) = facts.collection_refiners.get(op).copied() else {
+        return facts.clone();
+    };
+
+    let input_facts = retained_element_facts(input, facts, element);
+    match predicate {
+        Expression::Word(name) => state_for_branch(
+            &Expression::Apply(vec![Expression::Word(name.clone()), element.clone()]),
+            &input_facts,
+            retained_when,
+        ),
+        Expression::Apply(lambda)
+            if matches!(lambda.first(), Some(Expression::Word(op)) if op == "lambda")
+                && lambda.len() == 3 =>
+        {
+            let Some(parameter) = word(&lambda[1]) else {
+                return input_facts;
+            };
+            let substitutions = HashMap::from([(parameter, element)]);
+            let expanded = substitute_predicate_body(&lambda[2], &substitutions);
+            state_for_branch(&expanded, &input_facts, retained_when)
+        }
+        // A partial predicate, such as `(< 0)`, becomes a normal predicate
+        // application after its retained element supplies the final argument.
+        Expression::Apply(partial) if !partial.is_empty() => {
+            let mut call = partial.clone();
+            call.push(element.clone());
+            state_for_branch(&Expression::Apply(call), &input_facts, retained_when)
+        }
+        _ => input_facts,
+    }
 }
 
 /// A direct call to a small non-recursive wrapper may carry a safety
@@ -3999,6 +4068,183 @@ fn contains_if(expr: &Expression) -> bool {
         || items.iter().skip(1).any(contains_if)
 }
 
+/// The payload fields of a variant that have the enum's own type.  A direct
+/// call on one of these fields is a structural decrease: finite enum values
+/// cannot contain themselves as a child.
+type RecursiveEnumFields = HashMap<String, HashSet<usize>>;
+
+fn type_is_enum_instance(expr: &Expression, enum_name: &str) -> bool {
+    match expr {
+        Expression::Word(name) => name == enum_name,
+        // Parameterized recursive enums use a type application such as
+        // `(Tree T)`.  The parameters do not affect the structural measure.
+        Expression::Apply(items) => {
+            matches!(items.first(), Some(Expression::Word(name)) if name == enum_name)
+        }
+        _ => false,
+    }
+}
+
+fn collect_recursive_enum_fields(expr: &Expression, fields: &mut RecursiveEnumFields) {
+    let Expression::Apply(items) = expr else {
+        return;
+    };
+    if matches!(items.first(), Some(Expression::Word(keyword)) if keyword == "enum") {
+        if let Some(enum_name) = items.get(1).and_then(word) {
+            for variant in items.iter().skip(2) {
+                let Expression::Apply(payload) = variant else {
+                    continue;
+                };
+                let Some(variant_name) = payload.first().and_then(word) else {
+                    continue;
+                };
+                // A payload variant alternates field names and field types.
+                let recursive = payload[1..]
+                    .chunks_exact(2)
+                    .enumerate()
+                    .filter_map(|(index, pair)| {
+                        type_is_enum_instance(&pair[1], enum_name).then_some(index)
+                    })
+                    .collect::<HashSet<_>>();
+                if !recursive.is_empty() {
+                    fields
+                        .entry(variant_name.to_string())
+                        .or_default()
+                        .extend(recursive);
+                }
+            }
+        }
+    }
+    for child in items.iter().skip(1) {
+        collect_recursive_enum_fields(child, fields);
+    }
+}
+
+fn infer_recursive_enum_fields(expressions: &[&Expression]) -> RecursiveEnumFields {
+    let mut fields = RecursiveEnumFields::new();
+    for expression in expressions {
+        collect_recursive_enum_fields(expression, &mut fields);
+    }
+    fields
+}
+
+/// Returns whether every recursive call below `expr` passes one of the
+/// direct recursive payload bindings for the matched variant at `parameter`.
+/// Nested lambdas/definitions are independent termination obligations.
+fn recursive_calls_use_enum_child(
+    expr: &Expression,
+    function: &str,
+    parameter_index: usize,
+    parameter_count: usize,
+    children: &HashSet<String>,
+    found: &mut bool,
+) -> bool {
+    let Expression::Apply(items) = expr else {
+        return true;
+    };
+    if matches!(items.first(), Some(Expression::Word(op)) if op == "lambda" || op == "letrec") {
+        return true;
+    }
+    if matches!(items.first(), Some(Expression::Word(name)) if name == function)
+        && items.len() == parameter_count + 1
+    {
+        *found = true;
+        return matches!(items.get(parameter_index + 1), Some(Expression::Word(child)) if children.contains(child));
+    }
+    items.iter().skip(1).all(|child| {
+        recursive_calls_use_enum_child(
+            child,
+            function,
+            parameter_index,
+            parameter_count,
+            children,
+            found,
+        )
+    })
+}
+
+#[derive(Clone)]
+struct EnumStructuralRecursionProof {
+    measure: String,
+    reason: String,
+    call: String,
+}
+
+/// Prove termination for the usual ADT recursion shape:
+///
+/// `(match tree Empty ... (Node value left right) (walk left) ...)`
+///
+/// The proof deliberately accepts only direct payload fields declared with
+/// the enclosing enum's type. This is conservative, but works for recursive
+/// enums, including parameterized ones, without guessing about constructors
+/// or arbitrary helper functions.
+fn enum_match_structural_recursion_proof(
+    body: &Expression,
+    function: &str,
+    params: &[String],
+    recursive_fields: &RecursiveEnumFields,
+) -> Option<EnumStructuralRecursionProof> {
+    let Expression::Apply(items) = body else {
+        return None;
+    };
+    if !matches!(items.first(), Some(Expression::Word(op)) if op == "match") || items.len() < 4 {
+        return None;
+    }
+    let subject = items.get(1).and_then(word)?;
+    let parameter_index = params.iter().position(|parameter| parameter == subject)?;
+    let mut has_base_case = false;
+    let mut found_call = false;
+    let mut first_call = None;
+
+    for pair in items[2..].chunks_exact(2) {
+        let pattern = &pair[0];
+        let branch = &pair[1];
+        let (variant, bindings) = match pattern {
+            Expression::Word(variant) => (variant.as_str(), Vec::new()),
+            Expression::Apply(pattern) => (
+                pattern.first().and_then(word)?,
+                pattern
+                    .iter()
+                    .skip(1)
+                    .filter_map(word)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>(),
+            ),
+            _ => return None,
+        };
+        let positions = recursive_fields.get(variant).cloned().unwrap_or_default();
+        if positions.is_empty() {
+            has_base_case = true;
+        }
+        let children = positions
+            .into_iter()
+            .filter_map(|index| bindings.get(index).cloned())
+            .collect::<HashSet<_>>();
+        let before = found_call;
+        if !recursive_calls_use_enum_child(
+            branch,
+            function,
+            parameter_index,
+            params.len(),
+            &children,
+            &mut found_call,
+        ) {
+            return None;
+        }
+        if !before && found_call {
+            first_call = first_recursive_call(branch, function)
+                .map(|call| Expression::Apply(call.to_vec()).to_lisp());
+        }
+    }
+    (has_base_case && found_call).then(|| EnumStructuralRecursionProof {
+        measure: format!("structural size({subject})"),
+        reason: format!(
+            "{subject} has a non-recursive match case and every recursive call receives a direct recursive enum field"
+        ),
+        call: first_call.unwrap_or_else(|| function.to_string()),
+    })
+}
+
 fn recursive_argument_step(
     arg: &Expression,
     parameter: &str,
@@ -5668,6 +5914,9 @@ fn validate_static_bounds_expr(
                 apply_vector_mutation(items, facts);
                 return;
             };
+            if facts.call_summaries_enabled {
+                facts.collection_refiners.remove(function);
+            }
             if !matches!(lambda.first(), Some(Expression::Word(op)) if op == "lambda")
                 || lambda.len() < 2
             {
@@ -5700,6 +5949,7 @@ fn validate_static_bounds_expr(
                 scalar_aliases: facts.scalar_aliases.clone(),
                 boolean_constants: facts.boolean_constants.clone(),
                 callable_aliases: facts.callable_aliases.clone(),
+                collection_refiners: facts.collection_refiners.clone(),
                 mutable_bindings: facts.mutable_bindings.clone(),
                 call_summaries_enabled: facts.call_summaries_enabled,
                 leq_pairs: facts.leq_pairs.clone(),
@@ -5770,6 +6020,7 @@ fn validate_static_bounds_expr(
                 scalar_aliases: facts.scalar_aliases.clone(),
                 boolean_constants: facts.boolean_constants.clone(),
                 callable_aliases: facts.callable_aliases.clone(),
+                collection_refiners: facts.collection_refiners.clone(),
                 mutable_bindings: facts.mutable_bindings.clone(),
                 call_summaries_enabled: facts.call_summaries_enabled,
                 leq_pairs: facts.leq_pairs.clone(),
@@ -5866,6 +6117,26 @@ fn validate_static_bounds_expr(
                 }
                 if let Some(callable_alias) = callable_alias {
                     facts.callable_aliases.insert(name.clone(), callable_alias);
+                }
+                // Refinement contracts belong to the bundled collection
+                // combinators, not to a spelling.  A user declaration may
+                // shadow `filter` or `exclude`, so discard the contract on a
+                // rebind. Immutable aliases retain the contract explicitly.
+                if facts.call_summaries_enabled {
+                    let aliased_refiner = (op == "let")
+                        .then(|| match &items[2] {
+                            Expression::Word(source) => {
+                                facts.collection_refiners.get(source).copied()
+                            }
+                            _ => None,
+                        })
+                        .flatten();
+                    facts.collection_refiners.remove(name);
+                    if let Some(retained_when) = aliased_refiner {
+                        facts
+                            .collection_refiners
+                            .insert(name.clone(), retained_when);
+                    }
                 }
                 if op == "mut" {
                     facts.mutable_bindings.insert(name.clone());
@@ -6072,6 +6343,7 @@ pub fn analyze_user_program_report(
     let nonshrinking_vectors =
         infer_nonshrinking_vectors(&all_expressions, &value_summaries, &predicate_summaries);
     let structural_summaries = infer_structural_summaries(&all_expressions, &predicate_summaries);
+    let recursive_enum_fields = infer_recursive_enum_fields(&all_expressions);
     let start = all_expressions.len().saturating_sub(user_form_count);
     let mut facts = AbstractState {
         guard_summaries,
@@ -6089,6 +6361,12 @@ pub fn analyze_user_program_report(
     for expression in &all_expressions[..start] {
         validate_static_bounds_expr(expression, &mut facts, &mut ignored_library_diagnostics);
     }
+    // These are semantic contracts of the bundled collection library. They
+    // are deliberately installed only after its forms have been processed:
+    // a user `let filter ...` or `let exclude ...` invalidates the matching
+    // contract before any later use is analysed.
+    facts.collection_refiners =
+        HashMap::from([("filter".to_string(), true), ("exclude".to_string(), false)]);
     facts.call_summaries_enabled = true;
     let mut report = StaticAnalysisReport::default();
     for (user_form_index, expression) in all_expressions[start..].iter().enumerate() {
@@ -6105,6 +6383,7 @@ pub fn analyze_user_program_report(
         collect_termination_findings(
             expression,
             &structural_summaries,
+            &recursive_enum_fields,
             &entry_facts,
             &mut termination,
         );
@@ -6294,6 +6573,7 @@ fn first_recursive_call<'a>(expr: &'a Expression, function: &str) -> Option<&'a 
 fn collect_termination_findings(
     expr: &Expression,
     structural_summaries: &HashMap<String, StructuralSummary>,
+    recursive_enum_fields: &RecursiveEnumFields,
     facts: &AbstractState,
     findings: &mut Vec<TerminationFinding>,
 ) {
@@ -6435,18 +6715,42 @@ fn collect_termination_findings(
         let mut scoped = state_for_true_branch(&items[1], &header);
         let mut ignored = AnalysisSink::default();
         for body in items.iter().skip(2) {
-            collect_termination_findings(body, structural_summaries, &scoped, findings);
+            collect_termination_findings(
+                body,
+                structural_summaries,
+                recursive_enum_fields,
+                &scoped,
+                findings,
+            );
             validate_static_bounds_expr(body, &mut scoped, &mut ignored);
         }
         return;
     }
     if op == "if" && items.len() >= 3 {
-        collect_termination_findings(&items[1], structural_summaries, facts, findings);
+        collect_termination_findings(
+            &items[1],
+            structural_summaries,
+            recursive_enum_fields,
+            facts,
+            findings,
+        );
         let then_facts = state_for_true_branch(&items[1], facts);
-        collect_termination_findings(&items[2], structural_summaries, &then_facts, findings);
+        collect_termination_findings(
+            &items[2],
+            structural_summaries,
+            recursive_enum_fields,
+            &then_facts,
+            findings,
+        );
         if let Some(else_branch) = items.get(3) {
             let else_facts = state_for_false_branch(&items[1], facts);
-            collect_termination_findings(else_branch, structural_summaries, &else_facts, findings);
+            collect_termination_findings(
+                else_branch,
+                structural_summaries,
+                recursive_enum_fields,
+                &else_facts,
+                findings,
+            );
         }
         return;
     }
@@ -6460,6 +6764,12 @@ fn collect_termination_findings(
                     .filter_map(|param| word(param).map(str::to_string))
                     .collect::<Vec<_>>();
                 let body = lambda.last().expect("lambda body exists");
+                let enum_proof = enum_match_structural_recursion_proof(
+                    body,
+                    name,
+                    &params,
+                    recursive_enum_fields,
+                );
                 let mut diagnostics = AnalysisSink::default();
                 if params.len() == lambda.len() - 2 {
                     if contains_unchanged_recursive_call(body, name, &params) {
@@ -6472,14 +6782,16 @@ fn collect_termination_findings(
                             ),
                         );
                     }
-                    analyze_recursive_progress(
-                        body,
-                        name,
-                        &params,
-                        structural_summaries,
-                        facts,
-                        &mut diagnostics,
-                    );
+                    if enum_proof.is_none() {
+                        analyze_recursive_progress(
+                            body,
+                            name,
+                            &params,
+                            structural_summaries,
+                            facts,
+                            &mut diagnostics,
+                        );
+                    }
                 }
                 let warnings = diagnostics
                     .diagnostics
@@ -6499,6 +6811,14 @@ fn collect_termination_findings(
                         reason,
                         proof: Vec::new(),
                     }));
+                } else if let Some(proof) = enum_proof {
+                    findings.push(TerminationFinding {
+                        subject: name.clone(),
+                        status: "proven".to_string(),
+                        measure: Some(proof.measure),
+                        reason: proof.reason,
+                        proof: vec![format!("recursive call: {}", proof.call)],
+                    });
                 } else if let Expression::Apply(branch) = body {
                     if matches!(branch.first(), Some(Expression::Word(head)) if head == "if")
                         && branch.len() >= 3
@@ -6676,13 +6996,25 @@ fn collect_termination_findings(
         let mut scoped = facts.clone();
         let mut ignored = AnalysisSink::default();
         for child in items.iter().skip(1) {
-            collect_termination_findings(child, structural_summaries, &scoped, findings);
+            collect_termination_findings(
+                child,
+                structural_summaries,
+                recursive_enum_fields,
+                &scoped,
+                findings,
+            );
             validate_static_bounds_expr(child, &mut scoped, &mut ignored);
         }
         return;
     }
     for child in items.iter().skip(1) {
-        collect_termination_findings(child, structural_summaries, facts, findings);
+        collect_termination_findings(
+            child,
+            structural_summaries,
+            recursive_enum_fields,
+            facts,
+            findings,
+        );
     }
 }
 
@@ -6703,6 +7035,7 @@ pub fn explain_termination(
     let nonshrinking_vectors =
         infer_nonshrinking_vectors(&all_expressions, &value_summaries, &predicate_summaries);
     let structural_summaries = infer_structural_summaries(&all_expressions, &predicate_summaries);
+    let recursive_enum_fields = infer_recursive_enum_fields(&all_expressions);
     let start = all_expressions.len().saturating_sub(user_form_count);
     let mut facts = AbstractState {
         guard_summaries,
@@ -6719,7 +7052,13 @@ pub fn explain_termination(
     }
     let mut findings = Vec::new();
     for expression in &all_expressions[start..] {
-        collect_termination_findings(expression, &structural_summaries, &facts, &mut findings);
+        collect_termination_findings(
+            expression,
+            &structural_summaries,
+            &recursive_enum_fields,
+            &facts,
+            &mut findings,
+        );
         validate_static_bounds_expr(expression, &mut facts, &mut ignored_diagnostics);
     }
     findings
@@ -8120,6 +8459,58 @@ mod tests {
         assert!(growing
             .iter()
             .any(|message| message.contains("does not shrink 'xs'")));
+    }
+
+    #[test]
+    fn termination_proves_recursive_enum_payload_descent() {
+        let source = "
+            (enum Tree Empty (Node value Int left Tree right Tree))
+            (letrec height (lambda (tree)
+              (match tree
+                Empty 0
+                (Node value left right)
+                  (+ 1 (height left) (height right)))))
+        ";
+        let messages = diagnostics(source, 2);
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message.starts_with("termination:")),
+            "{messages:?}"
+        );
+
+        let expression = crate::parser::build(source).expect("source should build");
+        let (_typ, typed) = crate::infer::infer_with_builtins_typed(
+            &expression,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .expect("source should infer");
+        let findings = explain_termination(&typed, 2);
+        assert!(findings.iter().any(|finding| {
+            finding.subject == "height"
+                && finding.status == "proven"
+                && finding.measure.as_deref() == Some("structural size(tree)")
+        }));
+    }
+
+    #[test]
+    fn termination_rejects_recursive_enum_calls_on_the_matched_value() {
+        let messages = diagnostics(
+            "
+                (enum Tree Empty (Node value Int left Tree right Tree))
+                (letrec stuck (lambda (tree)
+                  (match tree
+                    Empty 0
+                    (Node value left right) (stuck tree))))
+            ",
+            2,
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.starts_with("termination:")),
+            "{messages:?}"
+        );
     }
 
     #[test]
