@@ -103,6 +103,11 @@ struct Emitter {
     // Retain facts by the typed binding form as well, and use this scoped
     // identity while lowering a binding.
     binding_managed_expressions: HashMap<String, bool>,
+    /// Element ownership for every typed vector literal, rather than only
+    /// named bindings. A vector can be returned directly from a block or
+    /// branch (`(block ... [record record])`), in which case there is no
+    /// binding name from which to recover its element representation.
+    vector_element_refs_expressions: HashMap<String, bool>,
     binding_types: HashMap<String, Type>,
     local_id: usize,
 }
@@ -148,6 +153,7 @@ pub fn compile_program_to_c_typed_with_output(
     let mut enums = BTreeMap::new();
     let mut binding_managed = HashMap::new();
     let mut binding_managed_expressions = HashMap::new();
+    let mut vector_element_refs_expressions = HashMap::new();
     let mut binding_types = HashMap::new();
     let mut function_returns_managed = HashMap::new();
     let mut function_params_managed = HashMap::new();
@@ -156,6 +162,7 @@ pub fn compile_program_to_c_typed_with_output(
         &optimized,
         &mut binding_managed,
         &mut binding_managed_expressions,
+        &mut vector_element_refs_expressions,
         &mut binding_types,
         &mut function_returns_managed,
         &mut function_params_managed,
@@ -229,6 +236,7 @@ pub fn compile_program_to_c_typed_with_output(
         global_managed,
         binding_managed,
         binding_managed_expressions,
+        vector_element_refs_expressions,
         binding_types,
         local_id: 0,
     };
@@ -384,6 +392,7 @@ fn collect_ownership_hints(
     node: &TypedExpression,
     binding_managed: &mut HashMap<String, bool>,
     binding_managed_expressions: &mut HashMap<String, bool>,
+    vector_element_refs_expressions: &mut HashMap<String, bool>,
     binding_types: &mut HashMap<String, Type>,
     function_returns_managed: &mut HashMap<String, bool>,
     function_params_managed: &mut HashMap<String, Vec<bool>>,
@@ -391,6 +400,11 @@ fn collect_ownership_hints(
     records: &mut BTreeMap<String, RecordDef>,
     enums: &mut BTreeMap<String, EnumDef>,
 ) {
+    if let (Expression::Apply(items), Some(Type::List(item))) = (&node.expr, node.typ.as_ref()) {
+        if matches!(items.first(), Some(Expression::Word(head)) if head == "vector") {
+            vector_element_refs_expressions.insert(node.expr.to_lisp(), is_managed_type(item));
+        }
+    }
     if parse_lambda(&node.expr).ok().flatten().is_some() {
         if let Some(typ) = node.typ.as_ref() {
             lambda_types.insert(node.expr.to_lisp(), typ.clone());
@@ -482,6 +496,7 @@ fn collect_ownership_hints(
             child,
             binding_managed,
             binding_managed_expressions,
+            vector_element_refs_expressions,
             binding_types,
             function_returns_managed,
             function_params_managed,
@@ -1261,6 +1276,60 @@ impl Emitter {
         ))
     }
 
+    /// Generated Que functions borrow their arguments. A freshly created
+    /// vector, record, or boxed enum therefore owns one temporary reference
+    /// which ends when that call returns. Keeping it alive is particularly
+    /// costly for recursive constructors: `(count-tree (make-tree depth))`
+    /// would otherwise retain one complete tree per iteration.
+    ///
+    /// This belongs at the generated-function ABI boundary rather than in a
+    /// named library helper. A generated function which returns a borrowed
+    /// managed argument retains it in `emit_return_value`, so releasing these
+    /// temporaries after the call cannot invalidate its result.
+    fn emit_direct_function_call(
+        &mut self,
+        c_name: &str,
+        args: &[Expression],
+        env: &mut Env,
+    ) -> Result<String, String> {
+        let values = args
+            .iter()
+            .map(|arg| self.emit_value(arg, env))
+            .collect::<Result<Vec<_>, _>>()?;
+        let fresh = args
+            .iter()
+            .map(|arg| self.is_fresh_managed(arg, env))
+            .collect::<Vec<_>>();
+        if !fresh.iter().any(|fresh| *fresh) {
+            return Ok(format!("{c_name}({})", values.join(", ")));
+        }
+
+        let locals = values
+            .into_iter()
+            .map(|value| (self.fresh_local("call_arg"), value))
+            .collect::<Vec<_>>();
+        let result = self.fresh_local("call_result");
+        let mut out = String::from("({ ");
+        for (local, value) in &locals {
+            out.push_str(&format!("int32_t {local} = {value}; "));
+        }
+        out.push_str(&format!(
+            "int32_t {result} = {c_name}({}); ",
+            locals
+                .iter()
+                .map(|(local, _)| local.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        for ((local, _), fresh) in locals.iter().zip(fresh).rev() {
+            if fresh {
+                out.push_str(&format!("q_vec_release({local}); "));
+            }
+        }
+        out.push_str(&format!("{result}; }})"));
+        Ok(out)
+    }
+
     fn callable_tag(&self, name: &str) -> Option<i32> {
         self.function_tags.get(name).copied().or_else(|| {
             CORE_CALLABLES
@@ -1659,6 +1728,16 @@ impl Emitter {
             .unwrap_or_else(|| self.binding_managed.get(name).copied().unwrap_or(false))
     }
 
+    fn vector_element_refs_for(&self, expression: &Expression) -> bool {
+        self.vector_element_refs_expressions
+            .get(&expression.to_lisp())
+            .copied()
+            // If an internal/optimizer-created literal has no typed fact,
+            // choose safe managed storage. That costs retains/releases but
+            // cannot turn a record handle into a dangling scalar element.
+            .unwrap_or(true)
+    }
+
     fn emit_while(
         &mut self,
         expression: &Expression,
@@ -1870,7 +1949,7 @@ impl Emitter {
             {
                 self.emit_record_accessor(name, args, env)
             }
-            "vector" => self.emit_vector(args, env),
+            "vector" => self.emit_vector(&Expression::Apply(items.to_vec()), args, env),
             "__vec_new_zeroed_i32" => self.emit_unary_call("q_vec_new_zeroed", args, env),
             "__vec_new_uninit_i32" => self.emit_unary_call("q_vec_new_uninit", args, env),
             "__vec_new_filled_i32" => self.emit_binary("q_vec_new_filled", args, env),
@@ -1916,11 +1995,7 @@ impl Emitter {
                         function.params.len()
                     ));
                 }
-                let values = args
-                    .iter()
-                    .map(|arg| self.emit_value(arg, env))
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(format!("{c_name}({})", values.join(", ")))
+                self.emit_direct_function_call(&c_name, args, env)
             }
         }
     }
@@ -2090,23 +2165,13 @@ impl Emitter {
 
     fn emit_binding_value(
         &mut self,
-        name: &str,
+        _name: &str,
         rhs: &Expression,
         env: &mut Env,
     ) -> Result<String, String> {
-        if let Expression::Apply(items) = rhs {
-            if matches!(items.first(), Some(Expression::Word(head)) if head == "vector") {
-                let element_refs = self
-                    .binding_types
-                    .get(name)
-                    .and_then(|typ| match typ {
-                        Type::List(item) => Some(is_managed_type(item)),
-                        _ => None,
-                    })
-                    .unwrap_or(false);
-                return self.emit_vector_kind(&items[1..], env, element_refs);
-            }
-        }
+        // `emit_value` consults the type attached to the vector expression
+        // itself. Binding names are not a sound substitute: library scopes
+        // reuse names, and a vector literal may not be bound at all.
         self.emit_value(rhs, env)
     }
 
@@ -2209,6 +2274,10 @@ impl Emitter {
 
     fn is_fresh_managed(&self, expression: &Expression, env: &Env) -> bool {
         match expression {
+            // A payload enum is boxed even for a zero-field variant. Its
+            // source form is a word (`Empty`, `None`, ...), but evaluating it
+            // allocates a new owned product handle.
+            Expression::Word(word) => self.enum_variant(word).is_some_and(|(boxed, _)| boxed),
             Expression::Apply(items) => {
                 let Some(Expression::Word(head)) = items.first() else {
                     return false;
@@ -2527,8 +2596,13 @@ impl Emitter {
         ))
     }
 
-    fn emit_vector(&mut self, args: &[Expression], env: &mut Env) -> Result<String, String> {
-        self.emit_vector_kind(args, env, false)
+    fn emit_vector(
+        &mut self,
+        expression: &Expression,
+        args: &[Expression],
+        env: &mut Env,
+    ) -> Result<String, String> {
+        self.emit_vector_kind(args, env, self.vector_element_refs_for(expression))
     }
 
     fn emit_vector_kind(
@@ -2657,20 +2731,24 @@ impl Emitter {
                 }
             });
         let handle = self.fresh_local("product");
+        let product = self.fresh_local("product_ptr");
         let mut out = format!(
-            "({{ int32_t {handle} = q_vec_new_product({}, UINT64_C({ref_mask})); ",
+            "({{ int32_t {handle} = q_vec_new_product({}, UINT64_C({ref_mask})); q_vec *{product} = q_vec_at({handle}); ",
             args.len()
         );
         for (index, (arg, field_ref)) in args.iter().zip(field_refs).enumerate() {
             let item = self.fresh_local("field");
             let value = self.emit_value(arg, env)?;
-            out.push_str(&format!(
-                "int32_t {item} = {value}; q_vec_set({handle}, {index}, {item}); "
-            ));
-            if *field_ref && self.is_fresh_managed(arg, env) {
-                out.push_str(&format!("q_vec_release({item}); "));
+            out.push_str(&format!("int32_t {item} = {value}; "));
+            // A fresh managed field already owns exactly the reference being
+            // transferred into this new product. Borrowed fields need one
+            // retain. Scalar fields need neither operation.
+            if *field_ref && !self.is_fresh_managed(arg, env) {
+                out.push_str(&format!("q_vec_retain({item}); "));
             }
+            out.push_str(&format!("{product}->data[{index}] = {item}; "));
         }
+        out.push_str(&format!("{product}->len = {}; ", args.len()));
         out.push_str(&format!("{handle}; }})"));
         Ok(out)
     }
@@ -3058,6 +3136,7 @@ mod tests {
             global_managed: HashMap::new(),
             binding_managed: HashMap::new(),
             binding_managed_expressions: HashMap::new(),
+            vector_element_refs_expressions: HashMap::new(),
             binding_types: HashMap::new(),
             local_id: 0,
         };
@@ -3134,6 +3213,7 @@ mod tests {
             global_managed: HashMap::new(),
             binding_managed: HashMap::new(),
             binding_managed_expressions: HashMap::new(),
+            vector_element_refs_expressions: HashMap::new(),
             binding_types: HashMap::new(),
             local_id: 0,
         };
@@ -3215,6 +3295,76 @@ mod tests {
         assert!(c.contains("q_vec_new_product(4, UINT64_C(12))"), "{c}");
         assert!(c.contains("q_local_match_tag_"), "{c}");
         assert!(c.contains("q_fn_0("), "{c}");
+    }
+
+    #[test]
+    fn direct_c_releases_fresh_recursive_enum_arguments_after_borrowed_calls() {
+        // `make-tree` returns a freshly allocated boxed enum and `count-tree`
+        // borrows it. The caller owns the temporary and must release it after
+        // the count returns; otherwise each loop iteration retains a whole
+        // recursive tree. A zero-field boxed `Empty` variant must also count
+        // as fresh so `make-tree` does not retain every node on return.
+        let source = crate::parser::build(
+            r#"(do
+                (enum Tree Empty (Node value Int left Tree right Tree))
+                (letrec make-tree
+                  (lambda depth
+                    (if (= depth 0)
+                      Empty
+                      (Node depth
+                        (make-tree (- depth 1))
+                        (make-tree (- depth 1))))))
+                (letrec count-tree
+                  (lambda tree
+                    (match tree
+                      Empty 1
+                      (Node value left right)
+                        (+ 1 (count-tree left) (count-tree right)))))
+                (count-tree (make-tree 3)))"#,
+        )
+        .unwrap();
+        let (_, typed) = crate::infer::infer_with_builtins_typed(
+            &source,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .unwrap();
+        let c = compile_program_to_c_typed(&typed).unwrap();
+        assert!(c.contains("q_vec_release(q_local_call_arg_"), "{c}");
+        assert!(
+            !c.contains("q_vec_retain(((((q_arg_0) == (0)))"),
+            "boxed Empty must remain a fresh result:\n{c}"
+        );
+    }
+
+    #[test]
+    fn direct_c_retains_managed_vector_literals_returned_from_blocks() {
+        // This must not use the scalar-vector path merely because the literal
+        // is the final value of a block rather than a named binding. Both
+        // elements alias `r`; `r` is released as the function returns, so the
+        // returned vector itself has to retain each record handle.
+        let source = crate::parser::build(
+            r#"(do
+                (record Item n Int)
+                (let make
+                  (lambda v
+                    (block
+                      (let r (Item v))
+                      [r r])))
+                (let originals (make 13))
+                (let later (make 99))
+                [(Item/n (get 0 originals))
+                 (Item/n (get 1 originals))
+                 (Item/n (get 0 later))])"#,
+        )
+        .unwrap();
+        let (_, typed) = crate::infer::infer_with_builtins_typed(
+            &source,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .unwrap();
+        let c = compile_program_to_c_typed(&typed).unwrap();
+        assert!(c.contains("q_vec_new_cap_refs(2)"), "{c}");
+        assert!(c.contains("q_vec_push(q_local_vector"), "{c}");
     }
 
     #[test]

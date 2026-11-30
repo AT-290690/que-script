@@ -49,5 +49,8 @@ run_case "$root_dir/miscs/ai/direct-c/smoke/closure-match.que" "42" "closure-mat
 run_case "$root_dir/miscs/ai/direct-c/smoke/closure-escaped-vector.que" "7" "closure-escaped-vector"
 run_case "$root_dir/miscs/ai/direct-c/smoke/closure-cell-counter.que" "[1 2 3]" "closure-cell-counter"
 run_case "$root_dir/miscs/ai/direct-c/smoke/reduce-map-scalar.que" "3003915" "reduce-map-scalar"
+run_case "$root_dir/miscs/ai/direct-c/smoke/shared-record-return.que" "[13 13 99]" "shared-record-return"
+run_case "$root_dir/miscs/ai/direct-c/smoke/shared-vector-return.que" "[13 13 99]" "shared-vector-return"
+run_case "$root_dir/miscs/ai/direct-c/smoke/shared-enum-return.que" "[13 13 99]" "shared-enum-return"
 
 echo "direct-C bundle smoke test passed"

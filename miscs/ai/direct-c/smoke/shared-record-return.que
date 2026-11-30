@@ -1,0 +1,14 @@
+(record Item n Int)
+
+(let make
+  (lambda v
+    (block
+      (let r (Item v))
+      [r r])))
+
+(let originals (make 13))
+(let later (make 99))
+
+[(Item/n (get 0 originals))
+ (Item/n (get 1 originals))
+ (Item/n (get 0 later))]
