@@ -32,6 +32,23 @@ struct FunctionDef {
     returns_managed: bool,
 }
 
+/// A lambda which needs an environment at runtime. Its generated worker is
+/// still an ordinary C function; the first argument is the compact handle of
+/// a product holding the captured Que values.
+#[derive(Clone)]
+struct ClosureDef {
+    name: String,
+    function: FunctionDef,
+    captures: Vec<CaptureDef>,
+}
+
+#[derive(Clone)]
+struct CaptureDef {
+    name: String,
+    managed: bool,
+    callable_arity: Option<usize>,
+}
+
 #[derive(Clone)]
 struct RecordDef {
     fields: Vec<String>,
@@ -72,11 +89,20 @@ struct Emitter {
     c_functions: HashMap<String, String>,
     function_tags: HashMap<String, i32>,
     callable_bindings: HashMap<String, usize>,
+    lambda_types: HashMap<String, Type>,
+    closures: Vec<ClosureDef>,
+    closure_ids: HashMap<String, usize>,
     records: BTreeMap<String, RecordDef>,
     enums: BTreeMap<String, EnumDef>,
     globals: BTreeMap<String, String>,
     global_managed: HashMap<String, bool>,
     binding_managed: HashMap<String, bool>,
+    // Function bodies in the baked standard library reuse ordinary names
+    // such as `out`.  A name-only ownership table lets a generic vector
+    // helper accidentally mark an unrelated scalar binding as managed.
+    // Retain facts by the typed binding form as well, and use this scoped
+    // identity while lowering a binding.
+    binding_managed_expressions: HashMap<String, bool>,
     binding_types: HashMap<String, Type>,
     local_id: usize,
 }
@@ -121,15 +147,19 @@ pub fn compile_program_to_c_typed_with_output(
     let (mut all_functions, mut records, main_items) = split_program(&optimized.expr)?;
     let mut enums = BTreeMap::new();
     let mut binding_managed = HashMap::new();
+    let mut binding_managed_expressions = HashMap::new();
     let mut binding_types = HashMap::new();
     let mut function_returns_managed = HashMap::new();
     let mut function_params_managed = HashMap::new();
+    let mut lambda_types = HashMap::new();
     collect_ownership_hints(
         &optimized,
         &mut binding_managed,
+        &mut binding_managed_expressions,
         &mut binding_types,
         &mut function_returns_managed,
         &mut function_params_managed,
+        &mut lambda_types,
         &mut records,
         &mut enums,
     );
@@ -141,7 +171,7 @@ pub fn compile_program_to_c_typed_with_output(
             .unwrap_or_else(|| vec![false; function.params.len()]);
         function.param_callable_arity = binding_types
             .get(name)
-            .map(function_parameter_callable_arities)
+            .map(|typ| function_parameter_callable_arities(typ, function.params.len()))
             .unwrap_or_else(|| vec![None; function.params.len()]);
     }
     let needed = reachable_functions(&all_functions, &main_items);
@@ -190,14 +220,19 @@ pub fn compile_program_to_c_typed_with_output(
         c_functions,
         function_tags,
         callable_bindings,
+        lambda_types,
+        closures: Vec::new(),
+        closure_ids: HashMap::new(),
         records,
         enums,
         globals,
         global_managed,
         binding_managed,
+        binding_managed_expressions,
         binding_types,
         local_id: 0,
     };
+    emitter.collect_closures(&main_items)?;
     emitter.emit_program(&main_items, &result_type, print_result)
 }
 
@@ -342,18 +377,25 @@ fn is_managed_type(typ: &Type) -> bool {
 
 /// Recover the ownership facts retained by the typed optimizer.  The direct C
 /// backend keeps the compact i32 value ABI, but must not therefore erase which
-/// i32 values are heap handles.  Names are sufficient for this first-order
-/// backend: it rejects closures and dynamic calls, and all accepted benchmark
-/// bindings have one concrete type after inference.
+/// i32 values are heap handles. Binding names remain useful for top-level
+/// summaries, while each binding expression carries the authoritative local
+/// ownership fact because generic library functions legitimately reuse names.
 fn collect_ownership_hints(
     node: &TypedExpression,
     binding_managed: &mut HashMap<String, bool>,
+    binding_managed_expressions: &mut HashMap<String, bool>,
     binding_types: &mut HashMap<String, Type>,
     function_returns_managed: &mut HashMap<String, bool>,
     function_params_managed: &mut HashMap<String, Vec<bool>>,
+    lambda_types: &mut HashMap<String, Type>,
     records: &mut BTreeMap<String, RecordDef>,
     enums: &mut BTreeMap<String, EnumDef>,
 ) {
+    if parse_lambda(&node.expr).ok().flatten().is_some() {
+        if let Some(typ) = node.typ.as_ref() {
+            lambda_types.insert(node.expr.to_lisp(), typ.clone());
+        }
+    }
     if let Some(Type::Enum(enum_type)) = node.typ.as_ref() {
         let variants = enum_type
             .variants()
@@ -384,12 +426,19 @@ fn collect_ownership_hints(
                 if let Some(value) = typed_apply_child(node, items.len(), 2) {
                     let managed = value.typ.as_ref().is_some_and(is_managed_type);
                     binding_managed.insert(name.clone(), managed);
+                    binding_managed_expressions.insert(node.expr.to_lisp(), managed);
                     if let Some(typ) = value.typ.as_ref() {
                         binding_types.insert(name.clone(), typ.clone());
                     }
-                    if parse_lambda(rhs).ok().flatten().is_some() {
+                    if let Some(function) = parse_lambda(rhs).ok().flatten() {
                         if let Some(function_type) = value.typ.as_ref() {
-                            let (params, result) = function_ownership_signature(function_type);
+                            // A Que function's result can itself be another
+                            // function.  Consume only this lambda's source
+                            // parameters here: consuming every arrow would
+                            // mistake an escaping closure for the final scalar
+                            // result and drop its environment too early.
+                            let (params, result) =
+                                function_ownership_signature(function_type, function.params.len());
                             function_returns_managed.insert(name.clone(), is_managed_type(result));
                             function_params_managed.insert(name.clone(), params);
                         }
@@ -432,9 +481,11 @@ fn collect_ownership_hints(
         collect_ownership_hints(
             child,
             binding_managed,
+            binding_managed_expressions,
             binding_types,
             function_returns_managed,
             function_params_managed,
+            lambda_types,
             records,
             enums,
         );
@@ -455,10 +506,13 @@ fn typed_apply_child(
         .and_then(|index| node.children.get(index))
 }
 
-fn function_ownership_signature(typ: &Type) -> (Vec<bool>, &Type) {
+fn function_ownership_signature(typ: &Type, parameter_count: usize) -> (Vec<bool>, &Type) {
     let mut params = Vec::new();
     let mut current = typ;
-    while let Type::Function(parameter, result) = current {
+    for _ in 0..parameter_count {
+        let Type::Function(parameter, result) = current else {
+            break;
+        };
         params.push(is_managed_type(parameter));
         current = result;
     }
@@ -478,10 +532,13 @@ fn function_arity(typ: &Type) -> Option<usize> {
     (arity > 0).then_some(arity)
 }
 
-fn function_parameter_callable_arities(typ: &Type) -> Vec<Option<usize>> {
+fn function_parameter_callable_arities(typ: &Type, parameter_count: usize) -> Vec<Option<usize>> {
     let mut arities = Vec::new();
     let mut current = typ;
-    while let Type::Function(parameter, result) = current {
+    for _ in 0..parameter_count {
+        let Type::Function(parameter, result) = current else {
+            break;
+        };
         arities.push(function_arity(parameter));
         current = result;
     }
@@ -535,6 +592,213 @@ fn collect_call_heads(
 }
 
 impl Emitter {
+    /// Discover local lambdas before emitting the C prelude. C requires every
+    /// closure worker to be declared before the arity dispatcher that can call
+    /// it. This pass is lexical rather than library-aware: any lambda may
+    /// capture any currently visible Que binding.
+    fn collect_closures(&mut self, main_items: &[Expression]) -> Result<(), String> {
+        let root = Env {
+            locals: self.globals.clone().into_iter().collect(),
+            managed: self.global_managed.clone(),
+            callable: self.callable_bindings.clone(),
+            vector_ptrs: HashMap::new(),
+        };
+        for function in self.functions.clone().into_values() {
+            let mut env = root.clone();
+            for (index, parameter) in function.params.iter().enumerate() {
+                env.locals
+                    .insert(parameter.clone(), format!("q_scan_arg_{index}"));
+                env.managed.insert(
+                    parameter.clone(),
+                    function.param_managed.get(index).copied().unwrap_or(false),
+                );
+                if let Some(Some(arity)) = function.param_callable_arity.get(index) {
+                    env.callable.insert(parameter.clone(), *arity);
+                }
+            }
+            self.collect_closures_in_expression(&function.body, &mut env)?;
+        }
+        let mut main_env = root;
+        for item in main_items {
+            self.collect_closures_in_expression(item, &mut main_env)?;
+        }
+        Ok(())
+    }
+
+    fn collect_closures_in_expression(
+        &mut self,
+        expression: &Expression,
+        env: &mut Env,
+    ) -> Result<(), String> {
+        let Expression::Apply(items) = expression else {
+            return Ok(());
+        };
+        if items.is_empty() {
+            return Ok(());
+        }
+        if matches!(items.first(), Some(Expression::Word(head)) if head == "lambda") {
+            self.register_closure(expression, env)?;
+            let mut function = parse_lambda(expression)?.ok_or_else(|| {
+                "direct C backend: expected lambda while scanning closures".to_string()
+            })?;
+            self.configure_lambda_function(expression, &mut function);
+            let mut body_env = env.clone();
+            for (index, parameter) in function.params.iter().enumerate() {
+                body_env
+                    .locals
+                    .insert(parameter.clone(), format!("q_scan_arg_{index}"));
+                body_env.managed.insert(
+                    parameter.clone(),
+                    function.param_managed.get(index).copied().unwrap_or(false),
+                );
+                if let Some(Some(arity)) = function.param_callable_arity.get(index) {
+                    body_env.callable.insert(parameter.clone(), *arity);
+                }
+            }
+            self.collect_closures_in_expression(&function.body, &mut body_env)?;
+            return Ok(());
+        }
+        if matches!(items.first(), Some(Expression::Word(head)) if head == "do" || head == "block")
+        {
+            let mut nested = env.clone();
+            for item in &items[1..] {
+                self.collect_closures_in_expression(item, &mut nested)?;
+            }
+            return Ok(());
+        }
+        if matches!(items.first(), Some(Expression::Word(head)) if head == "if") {
+            if let Some(test) = items.get(1) {
+                self.collect_closures_in_expression(test, env)?;
+            }
+            if let Some(yes) = items.get(2) {
+                self.collect_closures_in_expression(yes, &mut env.clone())?;
+            }
+            if let Some(no) = items.get(3) {
+                self.collect_closures_in_expression(no, &mut env.clone())?;
+            }
+            return Ok(());
+        }
+        if matches!(items.first(), Some(Expression::Word(head)) if head == "while") {
+            if let Some(condition) = items.get(1) {
+                self.collect_closures_in_expression(condition, env)?;
+            }
+            if let Some(body) = items.get(2) {
+                self.collect_closures_in_expression(body, &mut env.clone())?;
+            }
+            return Ok(());
+        }
+        if matches!(items.first(), Some(Expression::Word(head)) if head == "match") {
+            if let Some(value) = items.get(1) {
+                self.collect_closures_in_expression(value, env)?;
+            }
+            for pair in items[2..].chunks_exact(2) {
+                let mut branch = env.clone();
+                if let Expression::Apply(pattern) = &pair[0] {
+                    if let Some(Expression::Word(variant_name)) = pattern.first() {
+                        if let Some((_, variant)) = self.enum_variant(variant_name) {
+                            for (index, binding) in pattern[1..].iter().enumerate() {
+                                let Expression::Word(binding) = binding else {
+                                    continue;
+                                };
+                                if binding == "_" {
+                                    continue;
+                                }
+                                branch
+                                    .locals
+                                    .insert(binding.clone(), format!("q_scan_match_{index}"));
+                                branch.managed.insert(
+                                    binding.clone(),
+                                    variant.field_refs.get(index).copied().unwrap_or(false),
+                                );
+                                branch.callable.remove(binding);
+                            }
+                        }
+                    }
+                }
+                self.collect_closures_in_expression(&pair[1], &mut branch)?;
+            }
+            return Ok(());
+        }
+        if let Some((name, rhs)) = binding_parts(expression) {
+            self.collect_closures_in_expression(rhs, env)?;
+            env.locals
+                .insert(name.to_string(), format!("q_scan_{}", c_ident(name)));
+            let typ = self.binding_types.get(name);
+            env.managed
+                .insert(name.to_string(), typ.is_some_and(is_managed_type));
+            if let Some(arity) = typ.and_then(function_arity) {
+                env.callable.insert(name.to_string(), arity);
+            } else {
+                env.callable.remove(name);
+            }
+            return Ok(());
+        }
+        for item in items {
+            self.collect_closures_in_expression(item, env)?;
+        }
+        Ok(())
+    }
+
+    fn closure_c_name(index: usize) -> String {
+        format!("q_closure_{index}")
+    }
+
+    fn closure_key(&self, lambda: &Expression, captures: &[CaptureDef]) -> String {
+        let names = captures
+            .iter()
+            .map(|capture| capture.name.as_str())
+            .collect::<Vec<_>>()
+            .join("\u{1f}");
+        format!("{}\u{1e}{names}", lambda.to_lisp())
+    }
+
+    fn closure_captures(&self, function: &FunctionDef, env: &Env) -> Vec<CaptureDef> {
+        let mut names = BTreeSet::new();
+        collect_words(&function.body, &mut names);
+        for parameter in &function.params {
+            names.remove(parameter);
+        }
+        names
+            .into_iter()
+            .filter(|name| env.locals.contains_key(name) && !self.globals.contains_key(name))
+            .map(|name| CaptureDef {
+                callable_arity: env.callable.get(&name).copied(),
+                managed: env.managed.get(&name).copied().unwrap_or(false),
+                name,
+            })
+            .collect()
+    }
+
+    fn configure_lambda_function(&self, lambda: &Expression, function: &mut FunctionDef) {
+        if let Some(typ) = self.lambda_types.get(&lambda.to_lisp()) {
+            let (params, result) = function_ownership_signature(typ, function.params.len());
+            function.param_managed = params;
+            function.param_callable_arity =
+                function_parameter_callable_arities(typ, function.params.len());
+            function.returns_managed = is_managed_type(result);
+        }
+    }
+
+    fn register_closure(&mut self, lambda: &Expression, env: &Env) -> Result<usize, String> {
+        let mut function = parse_lambda(lambda)?.ok_or_else(|| {
+            "direct C backend: expected lambda while registering closure".to_string()
+        })?;
+        self.configure_lambda_function(lambda, &mut function);
+        let captures = self.closure_captures(&function, env);
+        let key = self.closure_key(lambda, &captures);
+        if let Some(index) = self.closure_ids.get(&key) {
+            return Ok(*index);
+        }
+        let index = self.closures.len();
+        self.closure_ids.insert(key, index);
+        self.closures.push(ClosureDef {
+            name: Self::closure_c_name(index),
+            function,
+            captures,
+        });
+        Ok(index)
+    }
+
     fn emit_program(
         &mut self,
         main_items: &[Expression],
@@ -736,7 +1000,14 @@ impl Emitter {
                 self.c_params(&function.params)
             ));
         }
-        if !self.functions.is_empty() {
+        for closure in &self.closures {
+            out.push_str(&format!(
+                "static int32_t {}({});\n",
+                closure.name,
+                self.c_closure_params(&closure.function.params)
+            ));
+        }
+        if !self.functions.is_empty() || !self.closures.is_empty() {
             out.push('\n');
         }
 
@@ -780,6 +1051,11 @@ impl Emitter {
             out.push_str("}\n\n");
         }
 
+        for closure in self.closures.clone() {
+            out.push_str(&self.emit_closure_definition(&closure)?);
+            out.push_str("\n");
+        }
+
         out.push_str("int main(void) {\n");
         let mut main_env = Env {
             locals: self.globals.clone().into_iter().collect(),
@@ -807,6 +1083,67 @@ impl Emitter {
             .join(", ")
     }
 
+    fn c_closure_params(&self, params: &[String]) -> String {
+        let mut out = vec!["int32_t q_env".to_string()];
+        out.extend(
+            params
+                .iter()
+                .enumerate()
+                .map(|(index, _)| format!("int32_t q_arg_{index}")),
+        );
+        out.join(", ")
+    }
+
+    fn emit_closure_definition(&mut self, closure: &ClosureDef) -> Result<String, String> {
+        let mut env = Env {
+            locals: self.globals.clone().into_iter().collect(),
+            managed: self.global_managed.clone(),
+            callable: self.callable_bindings.clone(),
+            vector_ptrs: HashMap::new(),
+        };
+        for (index, capture) in closure.captures.iter().enumerate() {
+            env.locals.insert(
+                capture.name.clone(),
+                format!("q_vec_get(q_env, {})", index + 1),
+            );
+            env.managed.insert(capture.name.clone(), capture.managed);
+            if let Some(arity) = capture.callable_arity {
+                env.callable.insert(capture.name.clone(), arity);
+            }
+        }
+        for (index, parameter) in closure.function.params.iter().enumerate() {
+            let c_parameter = format!("q_arg_{index}");
+            env.locals.insert(parameter.clone(), c_parameter.clone());
+            env.managed.insert(
+                parameter.clone(),
+                closure
+                    .function
+                    .param_managed
+                    .get(index)
+                    .copied()
+                    .unwrap_or(false),
+            );
+            if let Some(Some(arity)) = closure.function.param_callable_arity.get(index) {
+                env.callable.insert(parameter.clone(), *arity);
+            }
+        }
+        let base_env = env.clone();
+        let mut out = format!(
+            "static int32_t {}({}) {{\n",
+            closure.name,
+            self.c_closure_params(&closure.function.params)
+        );
+        out.push_str(&self.emit_returning(
+            &closure.function.body,
+            &mut env,
+            &base_env,
+            closure.function.returns_managed,
+            1,
+        )?);
+        out.push_str("}\n");
+        Ok(out)
+    }
+
     /// Emit one dispatcher per arity.  This is deliberately independent of
     /// library names: any reachable top-level Que function can become a value
     /// and flow through any higher-order function with the same inferred
@@ -822,6 +1159,12 @@ impl Emitter {
                 arities.insert(*arity);
             }
         }
+        for closure in &self.closures {
+            arities.insert(closure.function.params.len());
+            for arity in closure.function.param_callable_arity.iter().flatten() {
+                arities.insert(*arity);
+            }
+        }
         let mut out = String::new();
         for arity in arities {
             let params = (0..arity)
@@ -831,12 +1174,28 @@ impl Emitter {
                 .map(|index| format!("q_arg_{index}"))
                 .collect::<Vec<_>>()
                 .join(", ");
+            let closure_values = if values.is_empty() {
+                "q_callable".to_string()
+            } else {
+                format!("q_callable, {values}")
+            };
             out.push_str(&format!(
                 "static int32_t q_apply_{arity}(int32_t q_callable{}{}) {{\n",
                 if params.is_empty() { "" } else { ", " },
                 params.join(", ")
             ));
-            out.push_str("  if (q_callable >= 0) q_fail(\"Que C runtime error: captured closures are not implemented yet\");\n");
+            out.push_str("  if (q_callable >= 0) {\n");
+            out.push_str("    q_vec *q_closure = q_vec_at(q_callable);\n");
+            out.push_str("    switch (q_closure->data[0]) {\n");
+            for (tag, closure) in self.closures.iter().enumerate() {
+                if closure.function.params.len() == arity {
+                    out.push_str(&format!(
+                        "      case {tag}: return {}({closure_values});\n",
+                        closure.name,
+                    ));
+                }
+            }
+            out.push_str("      default: q_fail(\"Que C runtime error: closure called with wrong arity\");\n    }\n  }\n");
             out.push_str("  switch (-q_callable - 1) {\n");
             for (name, tag) in &self.function_tags {
                 let function = self.functions.get(name).expect("function tag is reachable");
@@ -1253,7 +1612,7 @@ impl Emitter {
                 ));
             }
             let c_name = self.fresh_local(name);
-            let managed = self.binding_managed.get(name).copied().unwrap_or(false);
+            let managed = self.binding_managed_for(expression, name);
             env.locals.insert(name.to_string(), c_name.clone());
             env.managed.insert(name.to_string(), managed);
             if let Some(arity) = self.callable_bindings.get(name) {
@@ -1291,6 +1650,13 @@ impl Emitter {
             pad(indent),
             self.emit_value(expression, env)?
         ))
+    }
+
+    fn binding_managed_for(&self, expression: &Expression, name: &str) -> bool {
+        self.binding_managed_expressions
+            .get(&expression.to_lisp())
+            .copied()
+            .unwrap_or_else(|| self.binding_managed.get(name).copied().unwrap_or(false))
     }
 
     fn emit_while(
@@ -1489,7 +1855,7 @@ impl Emitter {
             "not" => self.emit_unary("!", args, env),
             "and" => self.emit_boolean_fold("&&", args, env, 1),
             "or" => self.emit_boolean_fold("||", args, env, 0),
-            "lambda" => Err("direct C backend: closures are not supported yet".into()),
+            "lambda" => self.emit_lambda(items, env),
             name if self.enum_variant(name).is_some() => {
                 self.emit_enum_constructor(name, args, env)
             }
@@ -1744,6 +2110,50 @@ impl Emitter {
         self.emit_value(rhs, env)
     }
 
+    fn emit_lambda(&mut self, items: &[Expression], env: &mut Env) -> Result<String, String> {
+        let lambda = Expression::Apply(items.to_vec());
+        let mut function = parse_lambda(&lambda)?
+            .ok_or_else(|| "direct C backend: malformed lambda".to_string())?;
+        self.configure_lambda_function(&lambda, &mut function);
+        let captures = self.closure_captures(&function, env);
+        let key = self.closure_key(&lambda, &captures);
+        let tag = self.closure_ids.get(&key).copied().ok_or_else(|| {
+            "direct C backend: closure was not discovered before code generation".to_string()
+        })?;
+        if captures.len() >= 63 {
+            return Err(
+                "direct C backend: closures with more than 63 captures are not supported yet"
+                    .into(),
+            );
+        }
+        let ref_mask = captures
+            .iter()
+            .enumerate()
+            .fold(0_u64, |mask, (index, capture)| {
+                if capture.managed {
+                    mask | (1_u64 << (index + 1))
+                } else {
+                    mask
+                }
+            });
+        let handle = self.fresh_local("closure");
+        let mut out = format!(
+            "({{ int32_t {handle} = q_vec_new_product({}, UINT64_C({ref_mask})); q_vec_set({handle}, 0, {tag}); ",
+            captures.len() + 1,
+        );
+        for (index, capture) in captures.iter().enumerate() {
+            let value = env.locals.get(&capture.name).ok_or_else(|| {
+                format!(
+                    "direct C backend: closure capture '{}' is not in scope",
+                    capture.name
+                )
+            })?;
+            out.push_str(&format!("q_vec_set({handle}, {}, {value}); ", index + 1));
+        }
+        out.push_str(&format!("{handle}; }})"));
+        Ok(out)
+    }
+
     fn emit_assignment(
         &mut self,
         target: &str,
@@ -1804,6 +2214,9 @@ impl Emitter {
                     return false;
                 };
                 if head == "vector" || self.records.contains_key(head) {
+                    return true;
+                }
+                if head == "lambda" {
                     return true;
                 }
                 if let Some((boxed, _)) = self.enum_variant(head) {
@@ -2636,11 +3049,15 @@ mod tests {
             c_functions: HashMap::from([("fib".into(), "q_fn_0".into())]),
             function_tags: HashMap::from([("fib".into(), 0)]),
             callable_bindings: HashMap::new(),
+            lambda_types: HashMap::new(),
+            closures: Vec::new(),
+            closure_ids: HashMap::new(),
             records,
             enums: BTreeMap::new(),
             globals: BTreeMap::new(),
             global_managed: HashMap::new(),
             binding_managed: HashMap::new(),
+            binding_managed_expressions: HashMap::new(),
             binding_types: HashMap::new(),
             local_id: 0,
         };
@@ -2708,11 +3125,15 @@ mod tests {
             c_functions: HashMap::new(),
             function_tags: HashMap::new(),
             callable_bindings: HashMap::new(),
+            lambda_types: HashMap::new(),
+            closures: Vec::new(),
+            closure_ids: HashMap::new(),
             records,
             enums: BTreeMap::new(),
             globals: globals.into_iter().collect(),
             global_managed: HashMap::new(),
             binding_managed: HashMap::new(),
+            binding_managed_expressions: HashMap::new(),
             binding_types: HashMap::new(),
             local_id: 0,
         };
@@ -2860,6 +3281,126 @@ mod tests {
         let c = compile_program_to_c_typed(&typed).unwrap();
         assert!(c.contains("q_apply_1("), "{c}");
         assert!(c.contains("return q_vec_pop(q_arg_0);"), "{c}");
+    }
+
+    #[test]
+    fn direct_c_lowers_local_capturing_closures_through_the_apply_abi() {
+        let source = crate::parser::build(
+            r#"(do
+                (let make-adder
+                  (lambda offset
+                    (lambda value (+ value offset))))
+                (let add-seven (make-adder 7))
+                (add-seven 35))"#,
+        )
+        .unwrap();
+        let (_, typed) = crate::infer::infer_with_builtins_typed(
+            &source,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .unwrap();
+        let c = compile_program_to_c_typed(&typed).unwrap();
+        assert!(c.contains("static int32_t q_closure_0("), "{c}");
+        assert!(c.contains("q_vec_new_product(2, UINT64_C(0))"), "{c}");
+        assert!(c.contains("q_closure_0(q_callable, q_arg_0)"), "{c}");
+        assert!(c.contains("q_vec_get(q_env, 1)"), "{c}");
+    }
+
+    #[test]
+    fn direct_c_retains_managed_values_captured_by_a_closure() {
+        let source = crate::parser::build(
+            r#"(do
+                (let make-reader
+                  (lambda items
+                    (lambda index (get index items))))
+                (let reader (make-reader [10 20 30]))
+                (reader 1))"#,
+        )
+        .unwrap();
+        let (_, typed) = crate::infer::infer_with_builtins_typed(
+            &source,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .unwrap();
+        let c = compile_program_to_c_typed(&typed).unwrap();
+        assert!(c.contains("q_vec_new_product(2, UINT64_C(2))"), "{c}");
+        assert!(c.contains("q_vec_get(q_env, 1)"), "{c}");
+    }
+
+    #[test]
+    fn direct_c_returns_escaping_closures_before_releasing_their_local_captures() {
+        // This is intentionally different from a closure that captures a
+        // function parameter. `saved` belongs to the factory's local block,
+        // so releasing it before creating the returned closure would leave a
+        // dangling vector handle in the closure environment.
+        let source = crate::parser::build(
+            r#"(do
+                (let make
+                  (lambda value
+                    (block
+                      (let saved [value])
+                      (lambda unused (car saved)))))
+                ((make 7) 0))"#,
+        )
+        .unwrap();
+        let (_, typed) = crate::infer::infer_with_builtins_typed(
+            &source,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .unwrap();
+        let c = compile_program_to_c_typed(&typed).unwrap();
+        let return_at = c
+            .find("int32_t q_local_return_")
+            .expect("factory must retain its returned closure");
+        let release_at = c[return_at..]
+            .find("q_vec_release(q_local___block_")
+            .map(|offset| return_at + offset)
+            .expect("factory local must be released after capture");
+        assert!(return_at < release_at, "{c}");
+        assert!(c.contains("q_vec_new_product(2, UINT64_C(2))"), "{c}");
+    }
+
+    #[test]
+    fn direct_c_keeps_reused_generic_local_names_scoped_to_their_binding() {
+        // `out` is deliberately used in both functions. The first is a
+        // scalar accumulator and the second a vector builder. This mirrors
+        // `reduce` and `map` in the baked standard library: a name-only
+        // ownership summary must not make `a_scalar_reduce` retain an Int as
+        // though it were a vector handle.
+        let source = crate::parser::build(
+            r#"(do
+                (let a_scalar_reduce
+                  (lambda initial xs
+                    (do
+                      (mut out initial)
+                      (mut i 0)
+                      (while (< i (length xs))
+                        (do
+                          (alter! out (+ out (get i xs)))
+                          (alter! i (+ i 1))))
+                      out)))
+                (let z_vector_builder
+                  (lambda value
+                    (do
+                      (let out [])
+                      (push! value out)
+                      out)))
+                (a_scalar_reduce 0 [1 2 3]))"#,
+        )
+        .unwrap();
+        let (_, typed) = crate::infer::infer_with_builtins_typed(
+            &source,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .unwrap();
+        let c = compile_program_to_c_typed(&typed).unwrap();
+        let scalar = c
+            .split("static int32_t q_fn_0(int32_t q_arg_0, int32_t q_arg_1) {")
+            .nth(1)
+            .and_then(|rest| rest.split("int main(void) {").next())
+            .expect("a_scalar_reduce must be the first reachable function");
+        assert!(!scalar.contains("q_vec_retain(q_arg_0)"), "{c}");
+        assert!(!scalar.contains("q_vec_release(q_local_out_"), "{c}");
     }
 
     #[test]

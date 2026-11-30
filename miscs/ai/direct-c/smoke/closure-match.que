@@ -1,0 +1,10 @@
+(enum Offset Zero (Offset/value value Int))
+
+(let make-from-option
+  (lambda option
+    (match option
+      Zero (lambda value value)
+      (Offset/value offset) (lambda value (+ value offset)))))
+
+(let add-five (make-from-option (Offset/value 5)))
+(add-five 37)

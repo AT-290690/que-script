@@ -1,0 +1,7 @@
+(let apply-with
+  (lambda offset
+    (do
+      (let add (lambda value (+ value offset)))
+      (add 10))))
+
+(apply-with 32)

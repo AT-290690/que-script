@@ -13,7 +13,6 @@ fi
 bundle_dir="$1"
 root_dir="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
 launcher="$bundle_dir/calque-ai-direct-c.sh"
-fixture="$root_dir/miscs/ai/direct-c/smoke/indirect-map.que"
 work_dir="$(mktemp -d "${TMPDIR:-/tmp}/que-direct-c-bundle-test.XXXXXX")"
 
 cleanup() {
@@ -30,12 +29,25 @@ if [ ! -f "$bundle_dir/que-lib.lisp" ]; then
   exit 1
 fi
 
-unset QUE_LIB_PATH
-sh "$launcher" "$fixture" "$work_dir/build" >/dev/null
-actual="$($work_dir/build/main)"
-if [ "$actual" != "[2 3 4]" ]; then
-  echo "error: bundled standard-library smoke test returned: $actual" >&2
-  exit 1
-fi
+run_case() {
+  fixture="$1"
+  expected="$2"
+  name="$3"
+  output_dir="$work_dir/$name"
+  unset QUE_LIB_PATH
+  sh "$launcher" "$fixture" "$output_dir" >/dev/null
+  actual="$($output_dir/main)"
+  if [ "$actual" != "$expected" ]; then
+    echo "error: bundled $name smoke test returned: $actual" >&2
+    exit 1
+  fi
+}
+
+run_case "$root_dir/miscs/ai/direct-c/smoke/indirect-map.que" "[2 3 4]" "indirect-map"
+run_case "$root_dir/miscs/ai/direct-c/smoke/closure-map.que" "[3 4 5]" "closure-map"
+run_case "$root_dir/miscs/ai/direct-c/smoke/closure-match.que" "42" "closure-match"
+run_case "$root_dir/miscs/ai/direct-c/smoke/closure-escaped-vector.que" "7" "closure-escaped-vector"
+run_case "$root_dir/miscs/ai/direct-c/smoke/closure-cell-counter.que" "[1 2 3]" "closure-cell-counter"
+run_case "$root_dir/miscs/ai/direct-c/smoke/reduce-map-scalar.que" "3003915" "reduce-map-scalar"
 
 echo "direct-C bundle smoke test passed"

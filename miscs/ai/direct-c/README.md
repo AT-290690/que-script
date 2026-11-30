@@ -34,13 +34,17 @@ on Linux and avoids Clang installations missing the LLVMgold LTO plugin. Set
 This is an optimization experiment rather than a replacement for the portable
 Wasm runner. The direct-C backend currently supports an optimized subset of
 Que and compiles with `-O3 -flto -DQ_UNSAFE`; use `calque-ai-runner.zip` to
-validate general language behavior and safety diagnostics first.
+validate general language behavior and safety diagnostics first. The bundle
+smoke test covers escaping closures that capture both a locally allocated
+vector and a shared `&mut` vector cell.
 
 It supports scalar/vector/record programs plus payload-enum construction and
 `match`, including recursive enum algorithms. Top-level Que functions are
 first-class on this path: they can be passed through higher-order library
 functions such as `map`, `filter`, and `fill` via a typed arity dispatcher.
 This is general function-value support, not a separate C implementation of
-each library helper. Capturing local lambdas still remain on the Wasm path.
-Printing a recursive enum value itself is not implemented yet, but matching it
-to a scalar result works.
+each library helper. Capturing local lambdas use heap-backed closure
+environments for the backend's existing scalar/vector/record/enum subset,
+including closures passed to higher-order library functions. Printing a
+recursive enum value itself is not implemented yet, but matching it to a
+scalar result works.
