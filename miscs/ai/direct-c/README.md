@@ -1,0 +1,46 @@
+# Calque AI direct-C bundle
+
+This Linux x86_64 bundle contains the experimental Que direct-C compiler. It
+does not use Node.js, Wasm, Binaryen, or wasm2c. It does require a host C
+compiler (`clang` or `cc`).
+
+It includes the matching `que-lib.lisp` standard library. The launcher loads
+that library automatically, so ordinary helpers such as `map`, `filter`,
+`fill`, and `sort` work immediately after extracting the archive. Set
+`QUE_LIB_PATH` only when deliberately testing a different library file.
+
+Maintainers can verify an extracted bundle on a Linux x86_64 host with:
+
+```sh
+./scripts/test-ai-direct-c-bundle.sh /path/to/calque-ai-direct-c-linux-x86_64
+```
+
+The smoke test clears `QUE_LIB_PATH` and compiles an indirect `map` call, so
+it verifies both the packaged library and general function-value dispatch.
+
+Compile a Que program to a native executable:
+
+```sh
+sh calque-ai-direct-c.sh program.que build/direct
+./build/direct/main
+```
+
+The generated C source is retained as `build/direct/main.c` for inspection.
+
+The launcher defaults to the platform `cc` compiler, which is typically GCC
+on Linux and avoids Clang installations missing the LLVMgold LTO plugin. Set
+`CC` explicitly when another toolchain is wanted, for example `CC=clang`.
+
+This is an optimization experiment rather than a replacement for the portable
+Wasm runner. The direct-C backend currently supports an optimized subset of
+Que and compiles with `-O3 -flto -DQ_UNSAFE`; use `calque-ai-runner.zip` to
+validate general language behavior and safety diagnostics first.
+
+It supports scalar/vector/record programs plus payload-enum construction and
+`match`, including recursive enum algorithms. Top-level Que functions are
+first-class on this path: they can be passed through higher-order library
+functions such as `map`, `filter`, and `fill` via a typed arity dispatcher.
+This is general function-value support, not a separate C implementation of
+each library helper. Capturing local lambdas still remain on the Wasm path.
+Printing a recursive enum value itself is not implemented yet, but matching it
+to a scalar result works.

@@ -741,16 +741,12 @@ fn run_compile_c(mut args: Vec<String>) -> Result<(), String> {
         )
     })?;
 
-    let compiler = env::var("CC")
-        .ok()
-        .or_else(|| {
-            Command::new("clang")
-                .arg("--version")
-                .output()
-                .ok()
-                .map(|_| "clang".into())
-        })
-        .unwrap_or_else(|| "cc".into());
+    // `cc` is the platform's selected C toolchain.  Prefer it to finding a
+    // random `clang` earlier on PATH: some Linux images ship Clang without
+    // its LLVMgold LTO plugin while their default GCC-backed `cc` works.
+    // Callers can still select a specific compiler with `CC=clang` or
+    // `CC=gcc`.
+    let compiler = env::var("CC").unwrap_or_else(|_| "cc".into());
     let mut command = Command::new(&compiler);
     command
         .arg("-std=gnu11")

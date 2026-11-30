@@ -4,12 +4,16 @@
 //! trying to duplicate the Wasm runtime. It accepts first-order `Int`/`Bool`
 //! code and homogeneous i32 vectors: direct functions and recursion, lexical
 //! bindings, conditionals, loops, indexed/growing vectors, and fixed-field
-//! records. Values remain i32 at the generated-code boundary; vectors and
-//! records are opaque i32 handles into the local C runtime. The supported
+//! records, boxed payload enums, and enum pattern matching. Values remain i32
+//! at the generated-code boundary; vectors, records, and boxed enums are
+//! opaque i32 handles into the local C runtime. The supported
 //! managed subset uses typed reference counts: bindings own handles, vector
 //! writes retain reference elements, scopes/replacements release them, and
-//! freed slots are reused. Closures, strings, tables, enums, and Dec remain
-//! explicit unsupported features until their runtime rules are implemented.
+//! freed slots are reused. Non-capturing function values use typed arity
+//! dispatch, so ordinary higher-order library functions compile without a
+//! bespoke backend implementation. Capturing closures, strings, tables, and
+//! Dec remain explicit unsupported features until their runtime rules are
+//! implemented.
 
 use crate::infer::TypedExpression;
 use crate::parser::Expression;
@@ -21,6 +25,10 @@ struct FunctionDef {
     params: Vec<String>,
     body: Expression,
     param_managed: Vec<bool>,
+    /// A function parameter is represented as the same compact i32 value as
+    /// everything else, but needs a dynamic apply trampoline when called.
+    /// `Some(n)` is the number of arguments accepted by that function value.
+    param_callable_arity: Vec<Option<usize>>,
     returns_managed: bool,
 }
 
@@ -30,6 +38,18 @@ struct RecordDef {
     field_refs: Vec<bool>,
 }
 
+#[derive(Clone)]
+struct EnumVariantDef {
+    tag: usize,
+    field_refs: Vec<bool>,
+}
+
+#[derive(Clone)]
+struct EnumDef {
+    boxed: bool,
+    variants: BTreeMap<String, EnumVariantDef>,
+}
+
 #[derive(Default, Clone)]
 struct Env {
     locals: HashMap<String, String>,
@@ -37,6 +57,10 @@ struct Env {
     /// The C ABI is still i32 for every value, so this is compile-time-only
     /// ownership information.
     managed: HashMap<String, bool>,
+    /// Local bindings that hold a first-class function value.  The value is a
+    /// stable closure tag for a top-level function today; captured closures
+    /// will use the same ABI once closure environments are added.
+    callable: HashMap<String, usize>,
     /// Loop-local C pointers for statically known scalar vectors. Their
     /// source bindings still carry i32 handles; this merely avoids resolving
     /// the same stable vector header for every operation inside a hot loop.
@@ -46,13 +70,38 @@ struct Env {
 struct Emitter {
     functions: BTreeMap<String, FunctionDef>,
     c_functions: HashMap<String, String>,
+    function_tags: HashMap<String, i32>,
+    callable_bindings: HashMap<String, usize>,
     records: BTreeMap<String, RecordDef>,
+    enums: BTreeMap<String, EnumDef>,
     globals: BTreeMap<String, String>,
     global_managed: HashMap<String, bool>,
     binding_managed: HashMap<String, bool>,
     binding_types: HashMap<String, Type>,
     local_id: usize,
 }
+
+/// These are Que core operations, not standard-library helpers.  When one is
+/// used as a value, it needs the same function-value ABI as a user-defined
+/// function; direct calls still take their normal fast lowering path.
+const CORE_CALLABLES: &[(&str, usize)] = &[
+    ("car", 1),
+    ("length", 1),
+    ("empty?", 1),
+    ("not", 1),
+    ("pop!", 1),
+    ("get", 2),
+    ("+", 2),
+    ("-", 2),
+    ("*", 2),
+    ("/", 2),
+    ("%", 2),
+    ("=", 2),
+    ("<", 2),
+    ("<=", 2),
+    (">", 2),
+    (">=", 2),
+];
 
 /// Emit a standalone GNU C11 program for the supported direct-C subset of an
 /// optimized typed Que program.
@@ -68,7 +117,9 @@ pub fn compile_program_to_c_typed_with_output(
     print_result: bool,
 ) -> Result<String, String> {
     let optimized = crate::op::optimize_typed_ast(typed);
+    let result_type = optimized.typ.clone().unwrap_or(Type::Unit);
     let (mut all_functions, mut records, main_items) = split_program(&optimized.expr)?;
+    let mut enums = BTreeMap::new();
     let mut binding_managed = HashMap::new();
     let mut binding_types = HashMap::new();
     let mut function_returns_managed = HashMap::new();
@@ -80,6 +131,7 @@ pub fn compile_program_to_c_typed_with_output(
         &mut function_returns_managed,
         &mut function_params_managed,
         &mut records,
+        &mut enums,
     );
     for (name, function) in &mut all_functions {
         function.returns_managed = function_returns_managed.get(name).copied().unwrap_or(false);
@@ -87,6 +139,10 @@ pub fn compile_program_to_c_typed_with_output(
             .get(name)
             .cloned()
             .unwrap_or_else(|| vec![false; function.params.len()]);
+        function.param_callable_arity = binding_types
+            .get(name)
+            .map(function_parameter_callable_arities)
+            .unwrap_or_else(|| vec![None; function.params.len()]);
     }
     let needed = reachable_functions(&all_functions, &main_items);
     let functions = needed
@@ -105,6 +161,15 @@ pub fn compile_program_to_c_typed_with_output(
         .enumerate()
         .map(|(index, name)| (name.clone(), format!("q_fn_{index}")))
         .collect();
+    let function_tags = functions
+        .keys()
+        .enumerate()
+        .map(|(index, name)| (name.clone(), index as i32))
+        .collect::<HashMap<_, _>>();
+    let callable_bindings = binding_types
+        .iter()
+        .filter_map(|(name, typ)| function_arity(typ).map(|arity| (name.clone(), arity)))
+        .collect::<HashMap<_, _>>();
     let globals = main_items
         .iter()
         .filter_map(|item| binding_parts(item).map(|(name, _)| name.to_string()))
@@ -123,14 +188,17 @@ pub fn compile_program_to_c_typed_with_output(
     let mut emitter = Emitter {
         functions,
         c_functions,
+        function_tags,
+        callable_bindings,
         records,
+        enums,
         globals,
         global_managed,
         binding_managed,
         binding_types,
         local_id: 0,
     };
-    emitter.emit_program(&main_items, print_result)
+    emitter.emit_program(&main_items, &result_type, print_result)
 }
 
 fn split_program(
@@ -260,6 +328,7 @@ fn parse_lambda(expr: &Expression) -> Result<Option<FunctionDef>, String> {
         params,
         body,
         param_managed: Vec::new(),
+        param_callable_arity: Vec::new(),
         returns_managed: false,
     }))
 }
@@ -283,7 +352,32 @@ fn collect_ownership_hints(
     function_returns_managed: &mut HashMap<String, bool>,
     function_params_managed: &mut HashMap<String, Vec<bool>>,
     records: &mut BTreeMap<String, RecordDef>,
+    enums: &mut BTreeMap<String, EnumDef>,
 ) {
+    if let Some(Type::Enum(enum_type)) = node.typ.as_ref() {
+        let variants = enum_type
+            .variants()
+            .into_iter()
+            .enumerate()
+            .map(|(tag, variant)| {
+                (
+                    variant.name,
+                    EnumVariantDef {
+                        tag,
+                        field_refs: variant
+                            .fields
+                            .iter()
+                            .map(|field| is_managed_type(&field.typ))
+                            .collect(),
+                    },
+                )
+            })
+            .collect();
+        enums.entry(enum_type.name.clone()).or_insert(EnumDef {
+            boxed: enum_type.boxed,
+            variants,
+        });
+    }
     if let Expression::Apply(items) = &node.expr {
         if let [Expression::Word(keyword), Expression::Word(name), rhs] = &items[..] {
             if matches!(keyword.as_str(), "let" | "letrec" | "mut") {
@@ -342,6 +436,7 @@ fn collect_ownership_hints(
             function_returns_managed,
             function_params_managed,
             records,
+            enums,
         );
     }
 }
@@ -370,6 +465,29 @@ fn function_ownership_signature(typ: &Type) -> (Vec<bool>, &Type) {
     (params, current)
 }
 
+/// The generated C ABI is i32 for all Que values.  A function-valued i32 is
+/// therefore dispatched by its arity, while its fully inferred Que type keeps
+/// the source program type-safe before this backend sees it.
+fn function_arity(typ: &Type) -> Option<usize> {
+    let mut arity = 0;
+    let mut current = typ;
+    while let Type::Function(_, result) = current {
+        arity += 1;
+        current = result;
+    }
+    (arity > 0).then_some(arity)
+}
+
+fn function_parameter_callable_arities(typ: &Type) -> Vec<Option<usize>> {
+    let mut arities = Vec::new();
+    let mut current = typ;
+    while let Type::Function(parameter, result) = current {
+        arities.push(function_arity(parameter));
+        current = result;
+    }
+    arities
+}
+
 fn reachable_functions(
     functions: &BTreeMap<String, FunctionDef>,
     main: &[Expression],
@@ -393,6 +511,16 @@ fn collect_call_heads(
     needed: &mut BTreeSet<String>,
     pending: &mut Vec<String>,
 ) {
+    // A top-level Que function may be used as a first-class value (for
+    // example `(let transform map)`).  Keep it reachable just as we keep a
+    // direct call reachable; the C backend will represent it by a function
+    // tag and dispatch it through a typed apply trampoline.
+    if let Expression::Word(name) = expr {
+        if functions.contains_key(name) && needed.insert(name.clone()) {
+            pending.push(name.clone());
+        }
+        return;
+    }
     let Expression::Apply(items) = expr else {
         return;
     };
@@ -410,6 +538,7 @@ impl Emitter {
     fn emit_program(
         &mut self,
         main_items: &[Expression],
+        result_type: &Type,
         print_result: bool,
     ) -> Result<String, String> {
         let mut out = String::from(
@@ -425,7 +554,7 @@ impl Emitter {
              #endif\n\n\
              static volatile int32_t q_result_sink;\n\n\
              enum { Q_VEC_INLINE = 4, Q_VEC_SLAB_ITEMS = 4096 };\n\
-             typedef struct { int32_t *data; int32_t len; int32_t cap; int32_t free_next; uint32_t refs; uint8_t elem_refs; int32_t inline_data[Q_VEC_INLINE]; } q_vec;\n\
+             typedef struct { int32_t *data; int32_t len; int32_t cap; int32_t free_next; uint32_t refs; uint8_t elem_refs; uint64_t ref_mask; int32_t inline_data[Q_VEC_INLINE]; } q_vec;\n\
              typedef struct { q_vec values[Q_VEC_SLAB_ITEMS]; } q_vec_slab;\n\
              static q_vec_slab **q_vec_slabs;\n\
              static int32_t q_vec_count;\n\
@@ -445,7 +574,7 @@ impl Emitter {
              #endif\n\
                return value;\n\
              }\n\
-             static int32_t q_vec_new_cap_kind(int32_t cap, int32_t elem_refs) {\n\
+             static int32_t q_vec_new_cap_kind(int32_t cap, int32_t elem_refs, uint64_t ref_mask) {\n\
                if (cap < 0) q_fail(\"Que C runtime error: negative vector length\");\n\
                int32_t handle; q_vec *value;\n\
                if (q_vec_free_head) {\n\
@@ -466,15 +595,16 @@ impl Emitter {
                  value = &q_vec_slabs[slab_index]->values[index % Q_VEC_SLAB_ITEMS]; handle = ++q_vec_count;\n\
                }\n\
                value->data = value->inline_data; value->len = 0; value->cap = Q_VEC_INLINE;\n\
-               value->refs = 1; value->elem_refs = (uint8_t)(elem_refs != 0); value->free_next = 0;\n\
+               value->refs = 1; value->elem_refs = (uint8_t)(elem_refs != 0); value->ref_mask = ref_mask; value->free_next = 0;\n\
                if (cap > Q_VEC_INLINE) {\n\
                  value->data = (int32_t *)malloc((size_t)cap * sizeof(int32_t));\n\
                  if (!value->data) q_fail(\"Que C runtime error: out of memory\");\n\
                }\n\
                if (cap > Q_VEC_INLINE) value->cap = cap; return handle;\n\
              }\n\
-             static int32_t q_vec_new_cap(int32_t cap) { return q_vec_new_cap_kind(cap, 0); }\n\
-             static int32_t q_vec_new_cap_refs(int32_t cap) { return q_vec_new_cap_kind(cap, 1); }\n\
+             static int32_t q_vec_new_cap(int32_t cap) { return q_vec_new_cap_kind(cap, 0, 0); }\n\
+             static int32_t q_vec_new_cap_refs(int32_t cap) { return q_vec_new_cap_kind(cap, 1, 0); }\n\
+             static int32_t q_vec_new_product(int32_t cap, uint64_t ref_mask) { return q_vec_new_cap_kind(cap, 0, ref_mask); }\n\
              Q_ALWAYS_INLINE void q_vec_reserve(q_vec *value, int32_t required) {\n\
                if (required <= value->cap) return;\n\
                int32_t next = value->cap ? value->cap : 4;\n\
@@ -507,12 +637,16 @@ impl Emitter {
              #endif\n\
                return value->data[index];\n\
              }\n\
-             static int32_t q_vec_retain(int32_t handle) { if (handle) q_vec_at(handle)->refs++; return handle; }\n\
+             // Negative values are non-capturing function tags.  They have no
+             // heap ownership but deliberately share the value ABI with heap
+             // handles, so retain/release must leave them alone.
+             static int32_t q_vec_retain(int32_t handle) { if (handle > 0) q_vec_at(handle)->refs++; return handle; }\n\
              static int32_t q_vec_release(int32_t handle) {\n\
-               if (!handle) return 0; q_vec *value = q_vec_at(handle); if (--value->refs) return 0;\n\
+               if (handle <= 0) return 0; q_vec *value = q_vec_at(handle); if (--value->refs) return 0;\n\
                if (value->elem_refs) for (int32_t i = 0; i < value->len; i++) q_vec_release(value->data[i]);\n\
+               else for (int32_t i = 0; i < value->len && i < 64; i++) if (value->ref_mask & (UINT64_C(1) << i)) q_vec_release(value->data[i]);\n\
                if (value->data != value->inline_data) free(value->data);\n\
-               value->data = value->inline_data; value->len = 0; value->cap = Q_VEC_INLINE; value->elem_refs = 0;\n\
+               value->data = value->inline_data; value->len = 0; value->cap = Q_VEC_INLINE; value->elem_refs = 0; value->ref_mask = 0;\n\
                value->free_next = q_vec_free_head; q_vec_free_head = handle; return 0;\n\
              }\n\
              Q_ALWAYS_INLINE int32_t q_vec_set(int32_t handle, int32_t index, int32_t item) {\n\
@@ -520,7 +654,7 @@ impl Emitter {
              #ifndef Q_UNSAFE\n\
                if (index < 0 || index > value->len) q_fail(\"Que C runtime error: vector index out of bounds\");\n\
              #endif\n\
-               if (value->elem_refs) { q_vec_retain(item); if (index < value->len) q_vec_release(value->data[index]); }\n\
+               if (value->elem_refs || (index < 64 && (value->ref_mask & (UINT64_C(1) << index)))) { q_vec_retain(item); if (index < value->len) q_vec_release(value->data[index]); }\n\
                if (index == value->len) { q_vec_reserve(value, value->len + 1); value->len++; } value->data[index] = item; return item;\n\
              }\n\
              Q_ALWAYS_INLINE int32_t q_vec_push(int32_t handle, int32_t item) {\n\
@@ -560,8 +694,15 @@ impl Emitter {
              Q_ALWAYS_INLINE int32_t q_vec_push_i32_ptr(q_vec *value, int32_t item) {\n\
                q_vec_reserve(value, value->len + 1); value->data[value->len++] = item; return item;\n\
              }\n\
+             Q_ALWAYS_INLINE int32_t q_vec_pop(int32_t handle) {\n\
+               q_vec *value = q_vec_at(handle);\n\
+               if (value->len == 0) return 0;\n\
+               int32_t item = value->data[--value->len];\n\
+               if (value->elem_refs || (value->len < 64 && (value->ref_mask & (UINT64_C(1) << value->len)))) q_vec_release(item);\n\
+               return 0;\n\
+             }\n\
              Q_ALWAYS_INLINE int32_t q_vec_capacity(int32_t handle, int32_t cap) { q_vec_reserve(q_vec_at(handle), cap); return 0; }\n\
-             Q_ALWAYS_INLINE int32_t q_vec_empty(int32_t handle) { q_vec *value = q_vec_at(handle); if (value->elem_refs) for (int32_t i = 0; i < value->len; i++) q_vec_release(value->data[i]); value->len = 0; return 0; }\n\n\
+             Q_ALWAYS_INLINE int32_t q_vec_empty(int32_t handle) { q_vec *value = q_vec_at(handle); if (value->elem_refs) for (int32_t i = 0; i < value->len; i++) q_vec_release(value->data[i]); else for (int32_t i = 0; i < value->len && i < 64; i++) if (value->ref_mask & (UINT64_C(1) << i)) q_vec_release(value->data[i]); value->len = 0; return 0; }\n\n\
              static int32_t q_add(int32_t a, int32_t b) { return (int32_t)((uint32_t)a + (uint32_t)b); }\n\
              static int32_t q_sub(int32_t a, int32_t b) { return (int32_t)((uint32_t)a - (uint32_t)b); }\n\
              static int32_t q_mul(int32_t a, int32_t b) { return (int32_t)((uint32_t)a * (uint32_t)b); }\n\
@@ -599,11 +740,14 @@ impl Emitter {
             out.push('\n');
         }
 
+        out.push_str(&self.emit_apply_trampolines());
+
         for (name, function) in self.functions.clone() {
             let c_name = self.c_functions[&name].clone();
             let mut env = Env {
                 locals: self.globals.clone().into_iter().collect(),
                 managed: self.global_managed.clone(),
+                callable: self.callable_bindings.clone(),
                 vector_ptrs: HashMap::new(),
             };
             let mut params = Vec::new();
@@ -614,6 +758,9 @@ impl Emitter {
                     parameter.clone(),
                     function.param_managed.get(index).copied().unwrap_or(false),
                 );
+                if let Some(Some(arity)) = function.param_callable_arity.get(index) {
+                    env.callable.insert(parameter.clone(), *arity);
+                }
                 params.push(format!("int32_t {c_parameter}"));
             }
             // Parameters are borrowed from the caller; only bindings created
@@ -637,9 +784,16 @@ impl Emitter {
         let mut main_env = Env {
             locals: self.globals.clone().into_iter().collect(),
             managed: self.global_managed.clone(),
+            callable: self.callable_bindings.clone(),
             vector_ptrs: HashMap::new(),
         };
-        out.push_str(&self.emit_main_items(main_items, &mut main_env, 1, print_result)?);
+        out.push_str(&self.emit_main_items(
+            main_items,
+            result_type,
+            &mut main_env,
+            1,
+            print_result,
+        )?);
         out.push_str("}\n");
         Ok(out)
     }
@@ -651,6 +805,110 @@ impl Emitter {
             .map(|(index, _)| format!("int32_t q_arg_{index}"))
             .collect::<Vec<_>>()
             .join(", ")
+    }
+
+    /// Emit one dispatcher per arity.  This is deliberately independent of
+    /// library names: any reachable top-level Que function can become a value
+    /// and flow through any higher-order function with the same inferred
+    /// arity.  The type checker has already verified the richer argument and
+    /// result types; direct C uses Que's uniform i32 value ABI here.
+    fn emit_apply_trampolines(&self) -> String {
+        let mut arities = BTreeSet::new();
+        for arity in self.callable_bindings.values() {
+            arities.insert(*arity);
+        }
+        for function in self.functions.values() {
+            for arity in function.param_callable_arity.iter().flatten() {
+                arities.insert(*arity);
+            }
+        }
+        let mut out = String::new();
+        for arity in arities {
+            let params = (0..arity)
+                .map(|index| format!("int32_t q_arg_{index}"))
+                .collect::<Vec<_>>();
+            let values = (0..arity)
+                .map(|index| format!("q_arg_{index}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!(
+                "static int32_t q_apply_{arity}(int32_t q_callable{}{}) {{\n",
+                if params.is_empty() { "" } else { ", " },
+                params.join(", ")
+            ));
+            out.push_str("  if (q_callable >= 0) q_fail(\"Que C runtime error: captured closures are not implemented yet\");\n");
+            out.push_str("  switch (-q_callable - 1) {\n");
+            for (name, tag) in &self.function_tags {
+                let function = self.functions.get(name).expect("function tag is reachable");
+                if function.params.len() == arity {
+                    out.push_str(&format!(
+                        "    case {tag}: return {}({values});\n",
+                        self.c_functions[name]
+                    ));
+                }
+            }
+            for (core_index, (name, core_arity)) in CORE_CALLABLES.iter().enumerate() {
+                if *core_arity != arity {
+                    continue;
+                }
+                let tag = self.functions.len() as i32 + core_index as i32;
+                let body = match *name {
+                    "car" => "q_vec_get(q_arg_0, 0)",
+                    "length" => "q_vec_len(q_arg_0)",
+                    "empty?" => "(q_vec_len(q_arg_0) == 0)",
+                    "not" => "(!q_arg_0)",
+                    "pop!" => "q_vec_pop(q_arg_0)",
+                    // Que's public collection API is data-last.
+                    "get" => "q_vec_get(q_arg_1, q_arg_0)",
+                    "+" => "q_add(q_arg_0, q_arg_1)",
+                    "-" => "q_sub(q_arg_0, q_arg_1)",
+                    "*" => "q_mul(q_arg_0, q_arg_1)",
+                    "/" => "q_div(q_arg_0, q_arg_1)",
+                    "%" => "q_mod(q_arg_0, q_arg_1)",
+                    "=" => "(q_arg_0 == q_arg_1)",
+                    "<" => "(q_arg_0 < q_arg_1)",
+                    "<=" => "(q_arg_0 <= q_arg_1)",
+                    ">" => "(q_arg_0 > q_arg_1)",
+                    ">=" => "(q_arg_0 >= q_arg_1)",
+                    _ => unreachable!("all core callable names are handled"),
+                };
+                out.push_str(&format!("    case {tag}: return {body};\n"));
+            }
+            out.push_str("    default: q_fail(\"Que C runtime error: function called with wrong arity\");\n  }\n  return 0;\n}\n\n");
+        }
+        out
+    }
+
+    fn emit_dynamic_apply(
+        &mut self,
+        callee: &Expression,
+        args: &[Expression],
+        env: &mut Env,
+    ) -> Result<String, String> {
+        let callable = self.emit_value(callee, env)?;
+        let values = args
+            .iter()
+            .map(|arg| self.emit_value(arg, env))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(format!(
+            "q_apply_{}({}{})",
+            args.len(),
+            callable,
+            if values.is_empty() {
+                String::new()
+            } else {
+                format!(", {}", values.join(", "))
+            }
+        ))
+    }
+
+    fn callable_tag(&self, name: &str) -> Option<i32> {
+        self.function_tags.get(name).copied().or_else(|| {
+            CORE_CALLABLES
+                .iter()
+                .position(|(candidate, _)| *candidate == name)
+                .map(|index| self.functions.len() as i32 + index as i32)
+        })
     }
 
     fn emit_returning(
@@ -764,6 +1022,7 @@ impl Emitter {
     fn emit_main_items(
         &mut self,
         items: &[Expression],
+        result_type: &Type,
         env: &mut Env,
         indent: usize,
         print_result: bool,
@@ -787,14 +1046,196 @@ impl Emitter {
             self.emit_value(last, env)?
         };
         if print_result {
-            out.push_str(&format!(
-                "{}printf(\"%d\\n\", (int)({value}));\n",
-                pad(indent)
-            ));
+            out.push_str(&self.emit_print_value(result_type, &value, indent)?);
+            out.push_str(&format!("{}putchar('\\n');\n", pad(indent)));
         } else {
             out.push_str(&format!("{}q_result_sink = {value};\n", pad(indent)));
         }
         out.push_str(&format!("{}return 0;\n", pad(indent)));
+        Ok(out)
+    }
+
+    /// Render results according to their inferred Que type rather than
+    /// exposing the backend's uniform i32 ABI. Managed values are represented
+    /// by opaque handles internally, but their top-level output should remain
+    /// useful when the direct-C backend accepts the program.
+    fn emit_print_value(
+        &mut self,
+        typ: &Type,
+        value: &str,
+        indent: usize,
+    ) -> Result<String, String> {
+        match typ {
+            Type::Int => Ok(format!("{}printf(\"%d\", (int)({value}));\n", pad(indent))),
+            Type::Bool => Ok(format!(
+                "{}fputs(({}) ? \"true\" : \"false\", stdout);\n",
+                pad(indent),
+                value
+            )),
+            Type::Char => Ok(format!(
+                "{}printf(\"%c\", (unsigned char)({value}));\n",
+                pad(indent)
+            )),
+            Type::Unit => Ok(format!("{}fputs(\"()\", stdout);\n", pad(indent))),
+            Type::List(element) => self.emit_print_vector(element, value, indent, "[", "]"),
+            Type::Tuple(elements) => self.emit_print_tuple(elements, value, indent, "{ ", " }"),
+            Type::Record(record) => {
+                let vector = self.fresh_local("print_record");
+                let mut out = format!(
+                    "{}q_vec *{vector} = q_vec_at({value});\n{}fputs(\"{}{{ \", stdout);\n",
+                    pad(indent),
+                    pad(indent),
+                    record.name,
+                );
+                for (index, field) in record.fields.iter().enumerate() {
+                    if index > 0 {
+                        out.push_str(&format!("{}fputc(' ', stdout);\n", pad(indent)));
+                    }
+                    out.push_str(&format!(
+                        "{}fputs(\"{} \", stdout);\n",
+                        pad(indent),
+                        field.name
+                    ));
+                    out.push_str(&self.emit_print_value(
+                        &field.typ,
+                        &format!("{vector}->data[{index}]"),
+                        indent,
+                    )?);
+                }
+                out.push_str(&format!("{}fputs(\" }}\", stdout);\n", pad(indent)));
+                Ok(out)
+            }
+            Type::Enum(enum_type) => self.emit_print_enum(enum_type, value, indent),
+            Type::Var(_) | Type::Dec | Type::Function(_, _) => Err(format!(
+                "direct C backend: result printing is not implemented for type '{typ}'"
+            )),
+        }
+    }
+
+    fn emit_print_enum(
+        &mut self,
+        enum_type: &std::sync::Arc<crate::types::EnumType>,
+        value: &str,
+        indent: usize,
+    ) -> Result<String, String> {
+        let variants = enum_type.variants();
+        if variants.iter().any(|variant| {
+            variant
+                .fields
+                .iter()
+                .any(|field| type_mentions_enum(&field.typ, &enum_type.name))
+        }) {
+            return Err(format!(
+                "direct C backend: printing recursive enum '{}' is not implemented yet; match it to a scalar result or compile with --silent",
+                enum_type.name
+            ));
+        }
+        let tag = self.fresh_local("print_tag");
+        let mut out = String::new();
+        if enum_type.boxed {
+            let boxed = self.fresh_local("print_enum");
+            out.push_str(&format!(
+                "{}q_vec *{boxed} = q_vec_at({value});\n{}int32_t {tag} = {boxed}->data[0];\n",
+                pad(indent),
+                pad(indent),
+            ));
+            for (index, variant) in variants.iter().enumerate() {
+                out.push_str(&format!(
+                    "{}{} ({tag} == {index}) {{\n{}  fputs(\"{}{{ {}\", stdout);\n",
+                    pad(indent),
+                    if index == 0 { "if" } else { "else if" },
+                    pad(indent),
+                    enum_type.name,
+                    variant.name,
+                ));
+                for (field_index, field) in variant.fields.iter().enumerate() {
+                    out.push_str(&format!("{}  fputc(' ', stdout);\n", pad(indent)));
+                    out.push_str(&self.emit_print_value(
+                        &field.typ,
+                        &format!("{boxed}->data[{}]", field_index + 1),
+                        indent + 1,
+                    )?);
+                }
+                out.push_str(&format!(
+                    "{}  fputs(\" }}\", stdout);\n{}}}\n",
+                    pad(indent),
+                    pad(indent)
+                ));
+            }
+        } else {
+            out.push_str(&format!("{}int32_t {tag} = {value};\n", pad(indent)));
+            for (index, variant) in variants.iter().enumerate() {
+                out.push_str(&format!(
+                    "{}{} ({tag} == {index}) fputs(\"{}{{ {} }}\", stdout);\n",
+                    pad(indent),
+                    if index == 0 { "if" } else { "else if" },
+                    enum_type.name,
+                    variant.name,
+                ));
+            }
+        }
+        out.push_str(&format!(
+            "{}else q_fail(\"Que C runtime error: invalid enum tag\");\n",
+            pad(indent)
+        ));
+        Ok(out)
+    }
+
+    fn emit_print_vector(
+        &mut self,
+        element: &Type,
+        value: &str,
+        indent: usize,
+        open: &str,
+        close: &str,
+    ) -> Result<String, String> {
+        let vector = self.fresh_local("print_vector");
+        let index = self.fresh_local("print_index");
+        let mut out = format!(
+            "{}q_vec *{vector} = q_vec_at({value});\n{}fputs(\"{open}\", stdout);\n{}for (int32_t {index} = 0; {index} < {vector}->len; {index}++) {{\n{}  if ({index} != 0) fputc(' ', stdout);\n",
+            pad(indent),
+            pad(indent),
+            pad(indent),
+            pad(indent),
+        );
+        out.push_str(&self.emit_print_value(
+            element,
+            &format!("{vector}->data[{index}]"),
+            indent + 1,
+        )?);
+        out.push_str(&format!(
+            "{}}}\n{}fputs(\"{close}\", stdout);\n",
+            pad(indent),
+            pad(indent)
+        ));
+        Ok(out)
+    }
+
+    fn emit_print_tuple(
+        &mut self,
+        elements: &[Type],
+        value: &str,
+        indent: usize,
+        open: &str,
+        close: &str,
+    ) -> Result<String, String> {
+        let vector = self.fresh_local("print_tuple");
+        let mut out = format!(
+            "{}q_vec *{vector} = q_vec_at({value});\n{}fputs(\"{open}\", stdout);\n",
+            pad(indent),
+            pad(indent),
+        );
+        for (index, element) in elements.iter().enumerate() {
+            if index > 0 {
+                out.push_str(&format!("{}fputc(' ', stdout);\n", pad(indent)));
+            }
+            out.push_str(&self.emit_print_value(
+                element,
+                &format!("{vector}->data[{index}]"),
+                indent,
+            )?);
+        }
+        out.push_str(&format!("{}fputs(\"{close}\", stdout);\n", pad(indent)));
         Ok(out)
     }
 
@@ -815,6 +1256,11 @@ impl Emitter {
             let managed = self.binding_managed.get(name).copied().unwrap_or(false);
             env.locals.insert(name.to_string(), c_name.clone());
             env.managed.insert(name.to_string(), managed);
+            if let Some(arity) = self.callable_bindings.get(name) {
+                env.callable.insert(name.to_string(), *arity);
+            } else {
+                env.callable.remove(name);
+            }
             let value = self.emit_binding_value(name, rhs, env)?;
             let acquire = managed && !self.is_fresh_managed(rhs, env);
             let value = if acquire {
@@ -962,17 +1408,31 @@ impl Emitter {
             Expression::Word(word) => match word.as_str() {
                 "true" => Ok("1".into()),
                 "false" | "nil" => Ok("0".into()),
-                _ => env
-                    .locals
-                    .get(word)
-                    .cloned()
-                    .ok_or_else(|| {
-                        if self.c_functions.contains_key(word) {
-                            format!("direct C backend: function '{}' is used as a value; closures are not supported yet", word)
-                        } else {
-                            format!("direct C backend: unsupported free scalar '{}'; use a top-level direct call", word)
+                _ => {
+                    if let Some((boxed, variant)) = self.enum_variant(word) {
+                        if !variant.field_refs.is_empty() {
+                            return Err(format!(
+                                "direct C backend: enum constructor '{}' needs {} arguments",
+                                word,
+                                variant.field_refs.len()
+                            ));
                         }
-                    }),
+                        return if boxed {
+                            self.emit_product(&[Expression::Int(variant.tag as i32)], &[false], env)
+                        } else {
+                            Ok(int_literal(variant.tag as i32))
+                        };
+                    }
+                    if let Some(tag) = self.callable_tag(word) {
+                        // Non-capturing top-level functions are immediate
+                        // negative tags.  Capturing lambdas will use positive
+                        // heap handles behind this same apply ABI.
+                        return Ok(format!("{}", -tag - 1));
+                    }
+                    env.locals.get(word).cloned().ok_or_else(|| {
+                        format!("direct C backend: unsupported free scalar '{}'; use a top-level direct call", word)
+                    })
+                }
             },
             Expression::Apply(items) => self.emit_apply(items, env),
         }
@@ -983,11 +1443,12 @@ impl Emitter {
             return Ok("0".into());
         }
         let Expression::Word(head) = &items[0] else {
-            return Err(
-                "direct C backend: dynamic calls and closures are not supported yet".into(),
-            );
+            return self.emit_dynamic_apply(&items[0], &items[1..], env);
         };
         let args = &items[1..];
+        if !self.c_functions.contains_key(head) && env.callable.contains_key(head) {
+            return self.emit_dynamic_apply(&items[0], args, env);
+        }
         match head.as_str() {
             "as" | "char" => args
                 .first()
@@ -1002,6 +1463,7 @@ impl Emitter {
                 let no = self.emit_value(&args[2], &mut env.clone())?;
                 Ok(format!("(({test}) ? ({yes}) : ({no}))"))
             }
+            "match" => self.emit_match(args, env),
             "do" | "block" => self.emit_inline_block(args, env),
             "while" => {
                 Err("direct C backend: while must appear as a statement in this first slice".into())
@@ -1028,6 +1490,9 @@ impl Emitter {
             "and" => self.emit_boolean_fold("&&", args, env, 1),
             "or" => self.emit_boolean_fold("||", args, env, 0),
             "lambda" => Err("direct C backend: closures are not supported yet".into()),
+            name if self.enum_variant(name).is_some() => {
+                self.emit_enum_constructor(name, args, env)
+            }
             name if self.records.contains_key(name) => {
                 self.emit_record_constructor(name, args, env)
             }
@@ -1064,6 +1529,7 @@ impl Emitter {
             }
             "set!" => self.emit_vector_write("q_vec_set", args, env, true),
             "push!" => self.emit_vector_write("q_vec_push", args, env, false),
+            "pop!" => self.emit_unary_call("q_vec_pop", args, env),
             "capacity!" => self.emit_binary_reversed("q_vec_capacity", args, env),
             "empty!" => self.emit_unary_call("q_vec_empty", args, env),
             "car" => self.emit_vector_car(args, env),
@@ -1112,6 +1578,119 @@ impl Emitter {
                 "int32_t q_block_result = {value}; q_block_result; }})"
             ));
         }
+        Ok(out)
+    }
+
+    fn emit_match(&mut self, args: &[Expression], env: &mut Env) -> Result<String, String> {
+        if args.len() < 3 || args.len() % 2 == 0 {
+            return Err("direct C backend: match expects a value and pattern/body pairs".into());
+        }
+        let value = self.emit_value(&args[0], env)?;
+        let mut enum_info = None;
+        for pattern in args[1..].iter().step_by(2) {
+            let name = match pattern {
+                Expression::Word(name) => name.as_str(),
+                Expression::Apply(parts) => match parts.first() {
+                    Some(Expression::Word(name)) => name.as_str(),
+                    _ => return Err("direct C backend: malformed match pattern".into()),
+                },
+                _ => return Err("direct C backend: malformed match pattern".into()),
+            };
+            if name != "_" {
+                enum_info = self.enum_variant(name).map(|info| (name.to_string(), info));
+                break;
+            }
+        }
+        let Some((_, (boxed, _))) = enum_info else {
+            return Err("direct C backend: match needs at least one enum variant pattern".into());
+        };
+
+        let matched = self.fresh_local("match_value");
+        let result = self.fresh_local("match_result");
+        let boxed_value = boxed.then(|| self.fresh_local("match_enum"));
+        let tag = self.fresh_local("match_tag");
+        let mut out = format!("({{ int32_t {matched} = {value}; int32_t {result} = 0; ");
+        if let Some(boxed_value) = &boxed_value {
+            out.push_str(&format!("q_vec *{boxed_value} = q_vec_at({matched}); "));
+            out.push_str(&format!("int32_t {tag} = {boxed_value}->data[0]; "));
+        } else {
+            out.push_str(&format!("int32_t {tag} = {matched}; "));
+        }
+
+        let mut saw_default = false;
+        for (clause_index, pair) in args[1..].chunks_exact(2).enumerate() {
+            let (variant_name, bindings): (&str, Vec<&str>) = match &pair[0] {
+                Expression::Word(name) => (name, Vec::new()),
+                Expression::Apply(parts) => {
+                    let Some(Expression::Word(name)) = parts.first() else {
+                        return Err("direct C backend: malformed match pattern".into());
+                    };
+                    let mut bindings = Vec::new();
+                    for binding in &parts[1..] {
+                        let Expression::Word(binding) = binding else {
+                            return Err("direct C backend: match bindings must be names".into());
+                        };
+                        bindings.push(binding.as_str());
+                    }
+                    (name, bindings)
+                }
+                _ => return Err("direct C backend: malformed match pattern".into()),
+            };
+            let condition = if variant_name == "_" {
+                saw_default = true;
+                None
+            } else {
+                let Some((variant_boxed, variant)) = self.enum_variant(variant_name) else {
+                    return Err(format!(
+                        "direct C backend: unknown enum variant '{variant_name}'"
+                    ));
+                };
+                if variant_boxed != boxed || bindings.len() != variant.field_refs.len() {
+                    return Err(format!(
+                        "direct C backend: invalid match pattern '{variant_name}'"
+                    ));
+                }
+                let variant_tag = variant.tag;
+                Some((variant, format!("{tag} == {variant_tag}")))
+            };
+            if clause_index == 0 {
+                out.push_str(if condition.is_some() { "if (" } else { "{" });
+            } else if condition.is_some() {
+                out.push_str("else if (");
+            } else {
+                out.push_str("else {");
+            }
+            if let Some((_, condition)) = &condition {
+                out.push_str(condition);
+                out.push_str(") {");
+            }
+            let mut branch_env = env.clone();
+            if let (Some((variant, _)), Some(boxed_value)) = (&condition, &boxed_value) {
+                for (field_index, binding) in bindings.iter().enumerate() {
+                    if *binding == "_" {
+                        continue;
+                    }
+                    let local = self.fresh_local("match_field");
+                    out.push_str(&format!(
+                        " int32_t {local} = {boxed_value}->data[{}];",
+                        field_index + 1
+                    ));
+                    branch_env.locals.insert((*binding).to_string(), local);
+                    branch_env
+                        .managed
+                        .insert((*binding).to_string(), variant.field_refs[field_index]);
+                }
+            }
+            let body = self.emit_value(&pair[1], &mut branch_env)?;
+            out.push_str(&format!(" {result} = {body}; }} "));
+            if saw_default {
+                break;
+            }
+        }
+        if !saw_default {
+            out.push_str("else { q_fail(\"Que C runtime error: invalid enum tag\"); } ");
+        }
+        out.push_str(&format!("{result}; }})"));
         Ok(out)
     }
 
@@ -1226,6 +1805,9 @@ impl Emitter {
                 };
                 if head == "vector" || self.records.contains_key(head) {
                     return true;
+                }
+                if let Some((boxed, _)) = self.enum_variant(head) {
+                    return boxed;
                 }
                 if matches!(
                     head.as_str(),
@@ -1590,8 +2172,94 @@ impl Emitter {
                 args.len()
             ));
         }
-        let refs = record.field_refs.iter().any(|field_ref| *field_ref);
-        self.emit_vector_kind(args, env, refs)
+        let field_refs = record.field_refs.clone();
+        self.emit_product(args, &field_refs, env)
+    }
+
+    fn enum_variant(&self, name: &str) -> Option<(bool, EnumVariantDef)> {
+        self.enums.values().find_map(|definition| {
+            definition
+                .variants
+                .get(name)
+                .cloned()
+                .map(|variant| (definition.boxed, variant))
+        })
+    }
+
+    fn emit_enum_constructor(
+        &mut self,
+        name: &str,
+        args: &[Expression],
+        env: &mut Env,
+    ) -> Result<String, String> {
+        let Some((boxed, variant)) = self.enum_variant(name) else {
+            return Err(format!("direct C backend: unknown enum variant '{name}'"));
+        };
+        if args.len() != variant.field_refs.len() {
+            return Err(format!(
+                "direct C backend: enum constructor '{}' expects {} fields but received {}",
+                name,
+                variant.field_refs.len(),
+                args.len()
+            ));
+        }
+        if !boxed {
+            return Ok(int_literal(variant.tag as i32));
+        }
+        let mut fields = Vec::with_capacity(args.len() + 1);
+        fields.push(Expression::Int(variant.tag as i32));
+        fields.extend(args.iter().cloned());
+        let mut field_refs = Vec::with_capacity(args.len() + 1);
+        field_refs.push(false);
+        field_refs.extend(variant.field_refs);
+        self.emit_product(&fields, &field_refs, env)
+    }
+
+    /// Records and payload enums are heterogeneous products.  A homogeneous
+    /// vector can use one `elem_refs` bit, but a product such as
+    /// `{ Int [Int] Int }` needs ownership metadata per field so releasing
+    /// the product never mistakes an integer for a managed handle.
+    fn emit_product(
+        &mut self,
+        args: &[Expression],
+        field_refs: &[bool],
+        env: &mut Env,
+    ) -> Result<String, String> {
+        if args.len() != field_refs.len() {
+            return Err("direct C backend: product field metadata is inconsistent".into());
+        }
+        if args.len() > 64 {
+            return Err(
+                "direct C backend: products with more than 64 fields are not supported yet".into(),
+            );
+        }
+        let ref_mask = field_refs
+            .iter()
+            .enumerate()
+            .fold(0_u64, |mask, (index, field_ref)| {
+                if *field_ref {
+                    mask | (1_u64 << index)
+                } else {
+                    mask
+                }
+            });
+        let handle = self.fresh_local("product");
+        let mut out = format!(
+            "({{ int32_t {handle} = q_vec_new_product({}, UINT64_C({ref_mask})); ",
+            args.len()
+        );
+        for (index, (arg, field_ref)) in args.iter().zip(field_refs).enumerate() {
+            let item = self.fresh_local("field");
+            let value = self.emit_value(arg, env)?;
+            out.push_str(&format!(
+                "int32_t {item} = {value}; q_vec_set({handle}, {index}, {item}); "
+            ));
+            if *field_ref && self.is_fresh_managed(arg, env) {
+                out.push_str(&format!("q_vec_release({item}); "));
+            }
+        }
+        out.push_str(&format!("{handle}; }})"));
+        Ok(out)
     }
 
     fn emit_record_accessor(
@@ -1703,6 +2371,22 @@ impl Emitter {
         let id = self.local_id;
         self.local_id += 1;
         format!("q_local_{}_{}", c_ident(source), id)
+    }
+}
+
+fn type_mentions_enum(typ: &Type, name: &str) -> bool {
+    match typ {
+        Type::Enum(enum_type) => enum_type.name == name,
+        Type::List(item) => type_mentions_enum(item, name),
+        Type::Tuple(items) => items.iter().any(|item| type_mentions_enum(item, name)),
+        Type::Record(record) => record
+            .fields
+            .iter()
+            .any(|field| type_mentions_enum(&field.typ, name)),
+        Type::Function(input, output) => {
+            type_mentions_enum(input, name) || type_mentions_enum(output, name)
+        }
+        Type::Int | Type::Dec | Type::Bool | Type::Char | Type::Unit | Type::Var(_) => false,
     }
 }
 
@@ -1950,18 +2634,21 @@ mod tests {
                 .filter(|(name, _)| needed.contains(name))
                 .collect(),
             c_functions: HashMap::from([("fib".into(), "q_fn_0".into())]),
+            function_tags: HashMap::from([("fib".into(), 0)]),
+            callable_bindings: HashMap::new(),
             records,
+            enums: BTreeMap::new(),
             globals: BTreeMap::new(),
             global_managed: HashMap::new(),
             binding_managed: HashMap::new(),
             binding_types: HashMap::new(),
             local_id: 0,
         };
-        let c = emitter.emit_program(&main, true).unwrap();
+        let c = emitter.emit_program(&main, &Type::Int, true).unwrap();
         assert!(c.contains("static int32_t q_fn_0"));
         assert!(c.contains("q_fn_0(q_sub"));
 
-        let silent = emitter.emit_program(&main, false).unwrap();
+        let silent = emitter.emit_program(&main, &Type::Int, false).unwrap();
         assert!(silent.contains("static volatile int32_t q_result_sink"));
         assert!(silent.contains("q_result_sink ="));
     }
@@ -2019,18 +2706,160 @@ mod tests {
         let mut emitter = Emitter {
             functions,
             c_functions: HashMap::new(),
+            function_tags: HashMap::new(),
+            callable_bindings: HashMap::new(),
             records,
+            enums: BTreeMap::new(),
             globals: globals.into_iter().collect(),
             global_managed: HashMap::new(),
             binding_managed: HashMap::new(),
             binding_types: HashMap::new(),
             local_id: 0,
         };
-        let c = emitter.emit_program(&main, true).unwrap();
+        let c = emitter.emit_program(&main, &Type::Int, true).unwrap();
         assert!(c.contains("typedef struct { int32_t *data;"));
         assert!(c.contains("q_vec_set("));
         assert!(c.contains("q_global_0"));
         assert!(c.contains("q_vec_get(q_vec_get(q_global_0, 0), 0)"));
+    }
+
+    #[test]
+    fn typed_result_printing_does_not_expose_i32_handles() {
+        let compile = |source: &str| {
+            let expression = crate::parser::build(source).unwrap();
+            let (_, typed) = crate::infer::infer_with_builtins_typed(
+                &expression,
+                crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+            )
+            .unwrap();
+            compile_program_to_c_typed(&typed).unwrap()
+        };
+
+        let boolean = compile("true");
+        assert!(boolean.contains("? \"true\" : \"false\""), "{boolean}");
+
+        let vector = compile("[1 2 3]");
+        assert!(vector.contains("fputs(\"[\", stdout)"), "{vector}");
+        assert!(vector.contains("q_local_print_vector_"), "{vector}");
+
+        let record = compile("(do (record Point x Int y Int) (Point 3 4))");
+        assert!(record.contains("Point{ "), "{record}");
+        assert!(record.contains("fputs(\"x \", stdout)"), "{record}");
+    }
+
+    #[test]
+    fn direct_c_lowers_leading_literal_scalar_fill_before_later_mutation() {
+        let source = crate::parser::build(
+            r#"(do
+                (let marks [])
+                (mut i 0)
+                (while (<= i 4)
+                  (do
+                    (push! 1 marks)
+                    (alter! i (+ i 1))))
+                (set! 2 0 marks)
+                (get 2 marks))"#,
+        )
+        .unwrap();
+        let (_, typed) = crate::infer::infer_with_builtins_typed(
+            &source,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .unwrap();
+        let c = compile_program_to_c_typed(&typed).unwrap();
+        assert!(c.contains("q_vec_new_filled(5, 1)"), "{c}");
+        let main = c.split("int main(void) {").nth(1).unwrap_or_default();
+        assert!(!main.contains("q_vec_push_i32"), "{c}");
+    }
+
+    #[test]
+    fn direct_c_supports_recursive_payload_enum_matching() {
+        let source = crate::parser::build(
+            r#"(do
+                (enum Tree Empty (Node value Int left Tree right Tree))
+                (letrec sum
+                  (lambda (tree)
+                    (match tree
+                      Empty 0
+                      (Node value left right) (+ value (sum left) (sum right)))))
+                (sum (Node 1 (Node 2 Empty Empty) (Node 3 Empty Empty))))"#,
+        )
+        .unwrap();
+        let (_, typed) = crate::infer::infer_with_builtins_typed(
+            &source,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .unwrap();
+        let c = compile_program_to_c_typed(&typed).unwrap();
+        assert!(c.contains("q_vec_new_product(4, UINT64_C(12))"), "{c}");
+        assert!(c.contains("q_local_match_tag_"), "{c}");
+        assert!(c.contains("q_fn_0("), "{c}");
+    }
+
+    #[test]
+    fn direct_c_uses_general_function_value_dispatch() {
+        // These deliberately have neutral user-defined names.  The backend
+        // must not know anything about `map`/`filter`: a function value passed
+        // through `apply-one` reaches `inc` via the same arity dispatcher that
+        // library higher-order functions use.
+        let source = crate::parser::build(
+            r#"(do
+                (let apply-one (lambda fn value (fn value)))
+                (let inc (lambda value (+ value 1)))
+                (let indirect apply-one)
+                (indirect inc 41))"#,
+        )
+        .unwrap();
+        let (_, typed) = crate::infer::infer_with_builtins_typed(
+            &source,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .unwrap();
+        let c = compile_program_to_c_typed(&typed).unwrap();
+        assert!(c.contains("static int32_t q_apply_1("), "{c}");
+        assert!(c.contains("static int32_t q_apply_2("), "{c}");
+        assert!(c.contains("switch (-q_callable - 1)"), "{c}");
+        assert!(c.contains("q_apply_1(q_arg_0, q_arg_1)"), "{c}");
+        assert!(c.contains("q_apply_2(q_global_0"), "{c}");
+    }
+
+    #[test]
+    fn direct_c_has_a_general_mutable_vector_pop_primitive() {
+        let source = crate::parser::build(
+            r#"(do
+                (let xs [3 4])
+                (pop! xs)
+                (car xs))"#,
+        )
+        .unwrap();
+        let (_, typed) = crate::infer::infer_with_builtins_typed(
+            &source,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .unwrap();
+        let c = compile_program_to_c_typed(&typed).unwrap();
+        assert!(c.contains("Q_ALWAYS_INLINE int32_t q_vec_pop"), "{c}");
+        assert!(c.contains("q_vec_pop("), "{c}");
+    }
+
+    #[test]
+    fn direct_c_allows_a_core_mutator_to_flow_as_a_function_value() {
+        let source = crate::parser::build(
+            r#"(do
+                (let drop-last pop!)
+                (let xs [3 4])
+                (drop-last xs)
+                (car xs))"#,
+        )
+        .unwrap();
+        let (_, typed) = crate::infer::infer_with_builtins_typed(
+            &source,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .unwrap();
+        let c = compile_program_to_c_typed(&typed).unwrap();
+        assert!(c.contains("q_apply_1("), "{c}");
+        assert!(c.contains("return q_vec_pop(q_arg_0);"), "{c}");
     }
 
     #[test]

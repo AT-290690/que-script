@@ -37,7 +37,11 @@ examples/*
 !docs/src/examples/
 !docs/src/examples/grid-paths.md
 !docs/src/examples/enum-table-serialization.md
-miscs/ai
+# Keep generated AI bundles and local runner dependencies out of Git, while
+# retaining the small source launcher used to build the direct-C AI bundle.
+miscs/ai/*
+!miscs/ai/direct-c/
+!miscs/ai/direct-c/**
 miscs/ollama-calque/
 miscs/que-sketch/
 miscs/que-viz/
