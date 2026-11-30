@@ -1,0 +1,6 @@
+; Generic, recursive payload enum regression.
+(enum Tree T Empty (Node value T left (Tree T) right (Tree T)))
+
+(match (Node 7 Empty Empty)
+  Empty 0
+  (Node value left right) value)

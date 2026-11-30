@@ -3,6 +3,163 @@ use que::parser::Expression;
 use que::types::Type;
 use std::collections::HashSet;
 
+fn raw_word(expr: &Expression) -> Option<&str> {
+    if let Expression::Word(word) = expr {
+        Some(word)
+    } else {
+        None
+    }
+}
+
+fn collect_annotation_words<'a>(expr: &'a Expression, out: &mut HashSet<&'a str>) {
+    match expr {
+        Expression::Word(word) => {
+            out.insert(word);
+        }
+        Expression::Apply(items) => {
+            for item in items {
+                collect_annotation_words(item, out);
+            }
+        }
+        Expression::Int(_) | Expression::Dec(_) => {}
+    }
+}
+
+fn record_field_names(items: &[Expression]) -> Vec<&str> {
+    let tail = &items[2..];
+    for start in 0..=tail.len() {
+        let rest = &tail[start..];
+        if rest.len() % 2 != 0
+            || !tail[..start].iter().all(|item| {
+                raw_word(item).is_some_and(|word| {
+                    word.chars()
+                        .next()
+                        .is_some_and(|ch| ch.is_ascii_uppercase())
+                })
+            })
+        {
+            continue;
+        }
+        let fields = rest
+            .iter()
+            .step_by(2)
+            .filter_map(raw_word)
+            .collect::<Vec<_>>();
+        if fields.iter().all(|field| {
+            field
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_lowercase() || ch == '_')
+        }) {
+            return fields;
+        }
+    }
+    Vec::new()
+}
+
+fn enum_generic_count(items: &[Expression]) -> usize {
+    let variants = &items[2..];
+    let mut annotation_words = HashSet::new();
+    for variant in variants {
+        if let Expression::Apply(parts) = variant {
+            for type_expr in parts.iter().skip(2).step_by(2) {
+                collect_annotation_words(type_expr, &mut annotation_words);
+            }
+        }
+    }
+    variants
+        .iter()
+        .take_while(|variant| {
+            matches!(variant, Expression::Word(word)
+                if word.chars().next().is_some_and(|ch| ch.is_ascii_uppercase())
+                    && annotation_words.contains(word.as_str()))
+        })
+        .count()
+}
+
+fn compile_adt_prelude(top: &TypedExpression) -> String {
+    let Expression::Apply(items) = &top.expr else {
+        return String::new();
+    };
+    let expressions: &[Expression] = if matches!(items.first(), Some(Expression::Word(word)) if word == "do")
+    {
+        &items[1..]
+    } else {
+        items
+    };
+    let mut out = Vec::new();
+    for expression in expressions {
+        let Expression::Apply(declaration) = expression else {
+            continue;
+        };
+        match declaration.first().and_then(raw_word) {
+            Some("record") => {
+                let Some(name) = declaration.get(1).and_then(raw_word) else {
+                    continue;
+                };
+                let fields = record_field_names(declaration);
+                let params = (0..fields.len())
+                    .map(|index| format!("q_field_{index}"))
+                    .collect::<Vec<_>>();
+                let encoded = params
+                    .iter()
+                    .map(|param| format!("Obj.repr {param}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                out.push(format!(
+                    "let {} {} = Obj.repr [|{}|]",
+                    ident(name),
+                    params.join(" "),
+                    encoded
+                ));
+                for (index, field) in fields.iter().enumerate() {
+                    out.push(format!(
+                        "let {} q_record_value = Obj.obj ((Obj.obj q_record_value : Obj.t array).({}))",
+                        ident(&format!("{}/{}", name, field)),
+                        index
+                    ));
+                }
+            }
+            Some("enum") => {
+                let Some(name) = declaration.get(1).and_then(raw_word) else {
+                    continue;
+                };
+                for variant in declaration[2 + enum_generic_count(declaration)..].iter() {
+                    match variant {
+                        Expression::Word(tag) => {
+                            out.push(format!(
+                            "let {} = Obj.repr {{ q_name = {:?}; q_tag = {:?}; q_fields = [||] }}",
+                            ident(tag), name, tag
+                        ))
+                        }
+                        Expression::Apply(parts) if !parts.is_empty() => {
+                            let Some(tag) = parts.first().and_then(raw_word) else {
+                                continue;
+                            };
+                            let field_count = parts[1..].chunks_exact(2).len();
+                            let params = (0..field_count)
+                                .map(|index| format!("q_field_{index}"))
+                                .collect::<Vec<_>>();
+                            let encoded = params
+                                .iter()
+                                .map(|param| format!("Obj.repr {param}"))
+                                .collect::<Vec<_>>()
+                                .join("; ");
+                            out.push(format!(
+                                "let {} {} = Obj.repr {{ q_name = {:?}; q_tag = {:?}; q_fields = [|{}|] }}",
+                                ident(tag), params.join(" "), name, tag, encoded
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out.join("\n")
+}
+
 fn ident(name: &str) -> String {
     let originally_upper = name
         .chars()
@@ -499,6 +656,54 @@ fn compile_expr_inner(node: &TypedExpression, mut_vars: &HashSet<String>) -> Str
                         }
                         format!("(if {} then {} else {})", c, t, e)
                     }
+                    "match" => {
+                        if items.len() < 4 || (items.len() - 2) % 2 != 0 {
+                            return "(failwith \"invalid match\")".to_string();
+                        }
+                        let value = node
+                            .children
+                            .get(1)
+                            .map(|n| compile_expr_inner(n, mut_vars))
+                            .unwrap_or_else(|| "()".to_string());
+                        let mut branches = Vec::new();
+                        for (pair_index, clause) in items[2..].chunks_exact(2).enumerate() {
+                            let (tag, fields) = match &clause[0] {
+                                Expression::Word(tag) => (tag.as_str(), Vec::new()),
+                                Expression::Apply(parts) if !parts.is_empty() => (
+                                    parts.first().and_then(raw_word).unwrap_or(""),
+                                    parts[1..].iter().filter_map(raw_word).collect::<Vec<_>>(),
+                                ),
+                                _ => ("", Vec::new()),
+                            };
+                            let body_index = 3 + pair_index * 2;
+                            let body = node
+                                .children
+                                .get(body_index)
+                                .map(|n| compile_expr_inner(n, mut_vars))
+                                .unwrap_or_else(|| "()".to_string());
+                            let bindings = fields
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, field)| **field != "_")
+                                .map(|(field_index, field)| {
+                                    format!(
+                                        "let {} = Obj.obj __que_match.q_fields.({}) in ",
+                                        ident(field),
+                                        field_index
+                                    )
+                                })
+                                .collect::<String>();
+                            branches.push(format!(
+                                "if __que_match.q_tag = {:?} then ({}{}) else ",
+                                tag, bindings, body
+                            ));
+                        }
+                        format!(
+                            "(let __que_match : q_enum = Obj.obj {} in {}failwith \"non-exhaustive match\")",
+                            value,
+                            branches.join("")
+                        )
+                    }
                     "while" => {
                         let c = node
                             .children
@@ -549,6 +754,7 @@ fn compile_expr_inner(node: &TypedExpression, mut_vars: &HashSet<String>) -> Str
                             format!("(fun {} -> {})", params.join(" "), body)
                         }
                     }
+                    "enum" | "record" | "sig" | "extern" => "()".to_string(),
                     "let" | "letrec" | "mut" => {
                         if items.len() == 3 {
                             let name = if let Expression::Word(n) = &items[1] {
@@ -570,6 +776,22 @@ fn compile_expr_inner(node: &TypedExpression, mut_vars: &HashSet<String>) -> Str
                         } else {
                             "0".to_string()
                         }
+                    }
+                    "=~" => {
+                        let left = node
+                            .children
+                            .get(1)
+                            .map(|n| compile_expr_inner(n, mut_vars))
+                            .unwrap_or_else(|| "()".to_string());
+                        let right = node
+                            .children
+                            .get(2)
+                            .map(|n| compile_expr_inner(n, mut_vars))
+                            .unwrap_or_else(|| "()".to_string());
+                        format!(
+                            "(let q_left : q_enum = Obj.obj {} in let q_right : q_enum = Obj.obj {} in q_left.q_name = q_right.q_name && q_left.q_tag = q_right.q_tag)",
+                            left, right
+                        )
                     }
                     "as" | "char" => node
                         .children
@@ -673,6 +895,12 @@ pub fn compile_expr(node: &TypedExpression) -> String {
 
 const OCAML_PRELUDE: &str = r#"[@@@warning "-26-27"]
 
+type q_enum = {
+  q_name: string;
+  q_tag: string;
+  q_fields: Obj.t array;
+}
+
 type 'a vec = { mutable data: 'a array }
 
 let vec_of_array (a: 'a array) : 'a vec = { data = a }
@@ -754,6 +982,11 @@ fn show_expr_for_type(ty: &Type, var: &str) -> String {
         // transpiler does not carry their variant-name metadata into OCaml,
         // so render the tag just as the native representation does.
         Type::Enum(_) => format!("(string_of_int {})", var),
+        // Records were added after this experimental transpiler.  They are
+        // represented as ordinary OCaml blocks by its current lowering, so
+        // use the generic structural printer until the record-aware lowering
+        // below is taught nominal field names.
+        Type::Record(_) => format!("(show_any (Obj.repr {}))", var),
         Type::Unit => "\"()\"".to_string(),
         Type::Function(_, _) => "\"<function>\"".to_string(),
         Type::Var(_) => format!("(show_any (Obj.repr {}))", var),
@@ -797,11 +1030,12 @@ fn show_fn_for_type(t: Option<&Type>) -> String {
 }
 
 pub fn compile_program_to_ocaml_typed(typed_ast: &TypedExpression) -> String {
+    let adt_prelude = compile_adt_prelude(typed_ast);
     let body = compile_expr(typed_ast);
     let show_fn = show_fn_for_type(typed_ast.typ.as_ref());
     format!(
-        "{}\n\nlet result = log_last_with {} ({})\n",
-        OCAML_PRELUDE, show_fn, body
+        "{}\n\n{}\n\nlet result = log_last_with {} ({})\n",
+        OCAML_PRELUDE, adt_prelude, show_fn, body
     )
 }
 

@@ -1,6 +1,190 @@
 use que::parser::Expression;
 use std::collections::HashSet;
 
+fn raw_word(expr: &Expression) -> Option<&str> {
+    if let Expression::Word(word) = expr {
+        Some(word)
+    } else {
+        None
+    }
+}
+
+fn collect_annotation_words<'a>(expr: &'a Expression, out: &mut HashSet<&'a str>) {
+    match expr {
+        Expression::Word(word) => {
+            out.insert(word);
+        }
+        Expression::Apply(items) => {
+            for item in items {
+                collect_annotation_words(item, out);
+            }
+        }
+        Expression::Int(_) | Expression::Dec(_) => {}
+    }
+}
+
+fn record_field_names(items: &[Expression]) -> Vec<&str> {
+    let tail = &items[2..];
+    for start in 0..=tail.len() {
+        let rest = &tail[start..];
+        if rest.len() % 2 != 0
+            || !tail[..start].iter().all(|item| {
+                raw_word(item).is_some_and(|word| {
+                    word.chars()
+                        .next()
+                        .is_some_and(|ch| ch.is_ascii_uppercase())
+                })
+            })
+        {
+            continue;
+        }
+        let fields = rest
+            .iter()
+            .step_by(2)
+            .filter_map(raw_word)
+            .collect::<Vec<_>>();
+        if fields.iter().all(|field| {
+            field
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_lowercase() || ch == '_')
+        }) {
+            return fields;
+        }
+    }
+    Vec::new()
+}
+
+fn clojure_curried_constructor(field_count: usize, value: String) -> String {
+    if field_count == 0 {
+        return value;
+    }
+    (0..field_count).rev().fold(value, |body, index| {
+        format!("(fn [q_field_{index}] {body})")
+    })
+}
+
+fn compile_enum_declaration(items: &[Expression]) -> String {
+    let Some(name) = items.get(1).and_then(raw_word) else {
+        return "(throw (ex-info \"enum requires a name\" {}))".to_string();
+    };
+    let variants = &items[2..];
+    let mut annotation_words = HashSet::new();
+    for variant in variants {
+        if let Expression::Apply(parts) = variant {
+            for type_expr in parts.iter().skip(2).step_by(2) {
+                collect_annotation_words(type_expr, &mut annotation_words);
+            }
+        }
+    }
+    let generic_count = variants
+        .iter()
+        .take_while(|variant| {
+            matches!(variant, Expression::Word(word)
+                if word.chars().next().is_some_and(|ch| ch.is_ascii_uppercase())
+                    && annotation_words.contains(word.as_str()))
+        })
+        .count();
+    let mut declarations = Vec::new();
+    for variant in &variants[generic_count..] {
+        match variant {
+            Expression::Word(tag) => {
+                declarations.push(format!(
+                "(def {} {{:__que-kind :enum :__que-name {:?} :__que-tag {:?} :__que-fields []}})",
+                ident(tag), name, tag
+            ))
+            }
+            Expression::Apply(parts) if !parts.is_empty() => {
+                if let Some(tag) = parts.first().and_then(raw_word) {
+                    let field_count = parts[1..].chunks_exact(2).len();
+                    let fields = (0..field_count)
+                        .map(|index| format!("q_field_{index}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    declarations.push(format!(
+                        "(def {} {})",
+                        ident(tag),
+                        clojure_curried_constructor(
+                            field_count,
+                            format!("{{:__que-kind :enum :__que-name {name:?} :__que-tag {tag:?} :__que-fields [{fields}]}}")
+                        )
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    format!("(do {} 0)", declarations.join(" "))
+}
+
+fn compile_record_declaration(items: &[Expression]) -> String {
+    let Some(name) = items.get(1).and_then(raw_word) else {
+        return "(throw (ex-info \"record requires a name\" {}))".to_string();
+    };
+    let fields = record_field_names(items);
+    let constructor_fields = (0..fields.len())
+        .map(|index| format!("q_field_{index}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut declarations = vec![format!(
+        "(def {} {})",
+        ident(name),
+        clojure_curried_constructor(
+            fields.len(),
+            format!(
+                "{{:__que-kind :record :__que-name {name:?} :__que-fields [{constructor_fields}]}}"
+            )
+        )
+    )];
+    for (index, field) in fields.iter().enumerate() {
+        declarations.push(format!(
+            "(def {} (fn [q_record_value] (nth (:__que-fields q_record_value) {})))",
+            ident(&format!("{}/{}", name, field)),
+            index
+        ));
+    }
+    format!("(do {} 0)", declarations.join(" "))
+}
+
+fn compile_match(items: &[Expression], mut_vars: &HashSet<String>) -> String {
+    if items.len() < 4 || (items.len() - 2) % 2 != 0 {
+        return "(throw (ex-info \"invalid match\" {}))".to_string();
+    }
+    let value = compile_expr_inner(&items[1], mut_vars, false);
+    let clauses = items[2..]
+        .chunks_exact(2)
+        .map(|clause| {
+            let (tag, fields) = match &clause[0] {
+                Expression::Word(tag) => (tag.as_str(), Vec::new()),
+                Expression::Apply(parts) if !parts.is_empty() => (
+                    parts.first().and_then(raw_word).unwrap_or(""),
+                    parts[1..].iter().filter_map(raw_word).collect::<Vec<_>>(),
+                ),
+                _ => ("", Vec::new()),
+            };
+            let bindings = fields
+                .iter()
+                .enumerate()
+                .filter(|(_, field)| **field != "_")
+                .map(|(index, field)| {
+                    format!(
+                        "{} (nth (:__que-fields __que_match) {})",
+                        ident(field),
+                        index
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let body = compile_expr_inner(&clause[1], mut_vars, false);
+            format!("(= (:__que-tag __que_match) {tag:?}) (let [{bindings}] {body})")
+        })
+        .collect::<Vec<_>>();
+    format!(
+        "(let [__que_match {value}] (cond {} :else (throw (ex-info \"non-exhaustive match\" {{}}))))",
+        clauses.join(" ")
+    )
+}
+
 fn ident(name: &str) -> String {
     let mut out = String::new();
     for c in name.chars() {
@@ -248,6 +432,10 @@ fn compile_expr_inner(expr: &Expression, mut_vars: &HashSet<String>, in_fn_body:
                             .unwrap_or_else(|| "0".to_string());
                         format!("(let [{} (atom {})] 0)", name, rhs)
                     }
+                    "enum" => compile_enum_declaration(items),
+                    "record" => compile_record_declaration(items),
+                    "sig" | "extern" => "0".to_string(),
+                    "match" => compile_match(items, mut_vars),
 
                     "vector" | "string" | "integers" | "bools" | "decimals" | "strings"
                     | "tuple" => {
@@ -369,6 +557,15 @@ fn compile_expr_inner(expr: &Expression, mut_vars: &HashSet<String>, in_fn_body:
                     ),
                     "=" | "=?" | "=#" | "=." => format!(
                         "(= {} {})",
+                        compile_expr_inner(&items[1], mut_vars, false),
+                        compile_expr_inner(&items[2], mut_vars, false)
+                    ),
+                    "=~" => format!(
+                        "(and (= (:__que-kind {}) :enum) (= (:__que-kind {}) :enum) (= (:__que-name {}) (:__que-name {})) (= (:__que-tag {}) (:__que-tag {})))",
+                        compile_expr_inner(&items[1], mut_vars, false),
+                        compile_expr_inner(&items[2], mut_vars, false),
+                        compile_expr_inner(&items[1], mut_vars, false),
+                        compile_expr_inner(&items[2], mut_vars, false),
                         compile_expr_inner(&items[1], mut_vars, false),
                         compile_expr_inner(&items[2], mut_vars, false)
                     ),
