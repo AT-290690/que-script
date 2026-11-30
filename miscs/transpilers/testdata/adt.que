@@ -1,0 +1,12 @@
+; A small cross-target regression for the experimental source transpilers.
+(record Point x Int y Int)
+(enum Reply T Empty (At point T))
+
+(let point (Point 3 4))
+
+(match (At point)
+  Empty 0
+  (At value)
+    (if (=~ Empty Empty)
+      (+ (Point/x value) (Point/y value))
+      0))

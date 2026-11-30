@@ -1,4 +1,224 @@
 use que::parser::Expression;
+
+// The JavaScript target deliberately represents nominal values with ordinary
+// JavaScript objects.  Keeping the tag/name alongside the fields makes the
+// representation easy to inspect in a browser while still giving `=~` and
+// `=` their Que semantics.
+const JS_RUNTIME: &str = r#"
+const q_enum = (name, tag, fields = []) => ({ __que_kind: "enum", __que_name: name, __que_tag: tag, __que_fields: fields });
+const q_record = (name, fields = []) => ({ __que_kind: "record", __que_name: name, __que_fields: fields });
+const q_tag_equal = (a, b) => a != null && b != null && a.__que_kind === "enum" && b.__que_kind === "enum" && a.__que_name === b.__que_name && a.__que_tag === b.__que_tag;
+const q_equal = (a, b) => {
+  if (a === b) return true;
+  if (a == null || b == null || typeof a !== typeof b) return false;
+  if (Array.isArray(a)) return Array.isArray(b) && a.length === b.length && a.every((x, i) => q_equal(x, b[i]));
+  if (typeof a === "object") {
+    if (a.__que_kind !== b.__que_kind || a.__que_name !== b.__que_name || a.__que_tag !== b.__que_tag) return false;
+    const af = a.__que_fields || [], bf = b.__que_fields || [];
+    return af.length === bf.length && af.every((x, i) => q_equal(x, bf[i]));
+  }
+  return false;
+};
+"#;
+
+fn raw_word(expr: &Expression) -> Option<&str> {
+    if let Expression::Word(word) = expr {
+        Some(word)
+    } else {
+        None
+    }
+}
+
+fn collect_annotation_words<'a>(
+    expr: &'a Expression,
+    out: &mut std::collections::HashSet<&'a str>,
+) {
+    match expr {
+        Expression::Word(word) => {
+            out.insert(word);
+        }
+        Expression::Apply(items) => {
+            for item in items {
+                collect_annotation_words(item, out);
+            }
+        }
+        Expression::Int(_) | Expression::Dec(_) => {}
+    }
+}
+
+fn js_curried_constructor(field_count: usize, value: String) -> String {
+    if field_count == 0 {
+        return value;
+    }
+    (0..field_count)
+        .rev()
+        .fold(value, |body, index| format!("(q_field_{index}) => {body}"))
+}
+
+fn compile_enum_declaration(items: &[Expression]) -> String {
+    let Some(name) = items.get(1).and_then(raw_word) else {
+        return "throw new Error('enum requires a name')".to_string();
+    };
+    let mut declarations = Vec::new();
+    // A generic parameter is a leading bare word which also occurs in a
+    // payload-field annotation.  This mirrors the parser's distinction and,
+    // importantly, does not confuse `Forward` in `(enum Direction Forward
+    // Down Up)` with a type parameter.
+    let variant_declarations = &items[2..];
+    let mut annotation_words = std::collections::HashSet::new();
+    for declaration in variant_declarations {
+        if let Expression::Apply(parts) = declaration {
+            for type_expr in parts.iter().skip(2).step_by(2) {
+                collect_annotation_words(type_expr, &mut annotation_words);
+            }
+        }
+    }
+    let index = 2 + variant_declarations
+        .iter()
+        .take_while(|declaration| {
+            matches!(declaration, Expression::Word(word)
+                    if word.chars().next().is_some_and(|ch| ch.is_ascii_uppercase())
+                        && annotation_words.contains(word.as_str()))
+        })
+        .count();
+    for variant in &items[index..] {
+        match variant {
+            Expression::Word(tag) => declarations.push(format!(
+                "const {} = q_enum({:?}, {:?})",
+                ident(tag, 0),
+                name,
+                tag
+            )),
+            Expression::Apply(parts) if !parts.is_empty() => {
+                if let Some(tag) = parts.first().and_then(raw_word) {
+                    let field_count = parts[1..].chunks_exact(2).len();
+                    let fields = (0..field_count)
+                        .map(|index| format!("q_field_{index}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    declarations.push(format!(
+                        "const {} = {}",
+                        ident(tag, 0),
+                        js_curried_constructor(
+                            field_count,
+                            format!("q_enum({name:?}, {tag:?}, [{fields}])")
+                        )
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    if declarations.is_empty() {
+        "0".to_string()
+    } else {
+        declarations.join("; ")
+    }
+}
+
+fn record_field_names(items: &[Expression]) -> Vec<&str> {
+    // `(record Pair T K first T second K)` has optional type parameters
+    // before its `field Type` pairs.  Field names are conventionally
+    // lower-case, whereas nominal names and type parameters begin upper-case.
+    let tail = &items[2..];
+    for start in 0..=tail.len() {
+        let rest = &tail[start..];
+        if rest.len() % 2 != 0 {
+            continue;
+        }
+        if !tail[..start].iter().all(|item| {
+            raw_word(item).is_some_and(|word| {
+                word.chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_uppercase())
+            })
+        }) {
+            continue;
+        }
+        let fields = rest
+            .iter()
+            .step_by(2)
+            .filter_map(raw_word)
+            .collect::<Vec<_>>();
+        if fields.iter().all(|field| {
+            field
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_lowercase() || ch == '_')
+        }) {
+            return fields;
+        }
+    }
+    Vec::new()
+}
+
+fn compile_record_declaration(items: &[Expression]) -> String {
+    let Some(name) = items.get(1).and_then(raw_word) else {
+        return "throw new Error('record requires a name')".to_string();
+    };
+    let fields = record_field_names(items);
+    let constructor_fields = (0..fields.len())
+        .map(|index| format!("q_field_{index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut declarations = vec![format!(
+        "const {} = {}",
+        ident(name, 0),
+        js_curried_constructor(
+            fields.len(),
+            format!("q_record({name:?}, [{constructor_fields}])")
+        )
+    )];
+    for (index, field) in fields.iter().enumerate() {
+        declarations.push(format!(
+            "const {} = (q_record_value) => q_record_value.__que_fields[{}]",
+            ident(&format!("{}/{}", name, field), 0),
+            index
+        ));
+    }
+    declarations.join("; ")
+}
+
+fn compile_match(items: &[Expression], in_lambda_body: bool) -> String {
+    if items.len() < 4 || (items.len() - 2) % 2 != 0 {
+        return "throw new Error('invalid match')".to_string();
+    }
+    let value = compile_expr_to_js(&items[1]);
+    let mut branches = Vec::new();
+    for clause in items[2..].chunks_exact(2) {
+        let pattern = &clause[0];
+        let body = compile_expr_to_js_inner(&clause[1], in_lambda_body);
+        let (tag, fields) = match pattern {
+            Expression::Word(tag) => (tag.as_str(), Vec::new()),
+            Expression::Apply(parts) if !parts.is_empty() => (
+                parts.first().and_then(raw_word).unwrap_or(""),
+                parts[1..].iter().filter_map(raw_word).collect::<Vec<_>>(),
+            ),
+            _ => ("", Vec::new()),
+        };
+        let bindings = fields
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| **field != "_")
+            .map(|(index, field)| {
+                format!(
+                    "const {} = __que_match.__que_fields[{}];",
+                    ident(field, index),
+                    index
+                )
+            })
+            .collect::<String>();
+        branches.push(format!(
+            "if (__que_match && __que_match.__que_kind === \"enum\" && __que_match.__que_tag === {:?}) {{ {} return {}; }}",
+            tag, bindings, body
+        ));
+    }
+    format!(
+        "(()=>{{ const __que_match = {}; {} throw new Error('non-exhaustive match'); }})()",
+        value,
+        branches.join(" ")
+    )
+}
 fn ident(name: &str, idx: usize) -> String {
     // make a JS-safe identifier from Lisp name:
     // simple rules: replace ":" "*" "?" "!" "-" "." with underscores, remove other unsafe chars
@@ -10,7 +230,8 @@ fn ident(name: &str, idx: usize) -> String {
         "/." => "(a)=>(b)=>a/b".to_string(),
         "*" | "*#" | "*." => "(a)=>(b)=>a*b".to_string(),
         "%" | "%." => "(a)=>(b)=>a%b".to_string(),
-        "=" | "=?" | "=#" | "=." => "(a)=>(b)=>a==b".to_string(),
+        "=" | "=?" | "=#" | "=." => "(a)=>(b)=>q_equal(a,b)".to_string(),
+        "=~" => "(a)=>(b)=>q_tag_equal(a,b)".to_string(),
         "<" | "<#" | "<." => "(a)=>(b)=>a<b".to_string(),
         ">" | ">#" | ">." => "(a)=>(b)=>a>b".to_string(),
         "<=" | "<=#" | "<=." => "(a)=>(b)=>a<=b".to_string(),
@@ -185,6 +406,10 @@ fn compile_expr_to_js_inner(expr: &Expression, in_lambda_body: bool) -> String {
                         let val = compile_expr_to_js(&items[2]);
                         format!("let {} = ({})", name, val)
                     }
+                    "enum" => compile_enum_declaration(items),
+                    "record" => compile_record_declaration(items),
+                    "sig" | "extern" => "0".to_string(),
+                    "match" => compile_match(items, in_lambda_body),
                     // vector literal - variadic: (vector a b c) -> [a, b, c]
                     "vector" | "string" | "integers" | "bools" | "decimals" | "strings"
                     | "tuple" => {
@@ -291,7 +516,12 @@ fn compile_expr_to_js_inner(expr: &Expression, in_lambda_body: bool) -> String {
                         compile_expr_to_js(&items[2])
                     ),
                     "=" | "=?" | "=#" | "=." => format!(
-                        "({} == {})",
+                        "q_equal({}, {})",
+                        compile_expr_to_js(&items[1]),
+                        compile_expr_to_js(&items[2])
+                    ),
+                    "=~" => format!(
+                        "q_tag_equal({}, {})",
                         compile_expr_to_js(&items[1]),
                         compile_expr_to_js(&items[2])
                     ),
@@ -439,6 +669,28 @@ pub fn compile_program_to_js(top: &Expression) -> String {
                         // compile each sub-expression as a statement; last one as returned expression
                         let mut stmts = Vec::new();
                         for (i, e) in items[1..].iter().enumerate() {
+                            if let Expression::Apply(declaration) = e {
+                                if matches!(declaration.first(), Some(Expression::Word(keyword)) if keyword == "enum")
+                                {
+                                    stmts.push(format!(
+                                        "{};",
+                                        compile_enum_declaration(declaration)
+                                    ));
+                                    continue;
+                                }
+                                if matches!(declaration.first(), Some(Expression::Word(keyword)) if keyword == "record")
+                                {
+                                    stmts.push(format!(
+                                        "{};",
+                                        compile_record_declaration(declaration)
+                                    ));
+                                    continue;
+                                }
+                                if matches!(declaration.first(), Some(Expression::Word(keyword)) if keyword == "sig" || keyword == "extern")
+                                {
+                                    continue;
+                                }
+                            }
                             let js = compile_expr_to_js(e);
                             if i == items.len() - 2 {
                                 // last expr -> produce return expr;
@@ -468,7 +720,7 @@ pub fn compile_program_to_js(top: &Expression) -> String {
     let stmts = top_level_to_statements(top);
     let body = stmts.join("\n");
     format!(
-        "console.log((()=>{{\n{}\n{}\n}})())",
-        "let _mconsole_log_m = console.log;", body
+        "{}\nconsole.log((()=>{{\n{}\n{}\n}})())",
+        JS_RUNTIME, "let _mconsole_log_m = console.log;", body
     )
 }
