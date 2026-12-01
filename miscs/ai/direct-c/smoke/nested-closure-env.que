@@ -1,0 +1,11 @@
+(record Item x Int)
+
+(let outer
+  (lambda n
+    (block
+      (let r (Item n))
+      (lambda plus
+        (lambda unused
+          (+ plus (Item/x r)))))))
+
+(((outer 7) 3) 0)

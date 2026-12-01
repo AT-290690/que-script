@@ -6777,6 +6777,40 @@ out"#,
     }
 
     #[test]
+    fn test_wat_dynamic_apply_preserves_nested_unary_closure_semantics() {
+        // `Int -> Int -> Int` does not encode whether the source was a
+        // two-argument lambda or a unary lambda returning another unary
+        // lambda. The runtime apply fast path must inspect the actual closure
+        // and fall back to successive unary applications for this shape.
+        let program = r#"(do
+            (record Item x Int)
+            (let outer
+              (lambda n
+                (do
+                  (let r (Item n))
+                  (lambda plus
+                    (lambda unused (+ plus (Item/x r)))))))
+            (((outer 7) 3) 0))"#;
+
+        assert_std_program_output_matches_with_and_without_optimizer(program);
+        assert_eq!(run_program_output_with_std_and_opts(program, true), "10");
+    }
+
+    #[test]
+    fn test_wat_dynamic_apply_preserves_curried_immediate_function_argument() {
+        // Passing the curried function through another lambda makes lowering
+        // use the dynamic two-argument helper. The function value is still a
+        // unary immediate function tag, so apply2 must perform two successive
+        // unary applications rather than trap.
+        let program = r#"(do
+            ((lambda f ((f 7) 3))
+             (lambda x (lambda y x))))"#;
+
+        assert_std_program_output_matches_with_and_without_optimizer(program);
+        assert_eq!(run_program_output_with_std_and_opts(program, true), "7");
+    }
+
+    #[test]
     fn test_wat_pipeline_with_wrapper_barrier_still_segment_fuses() {
         let program =
             "(do (let mymap (lambda fn xs (map square xs))) (|> (range 1 10) (filter even?) (mymap square) (map square) (reduce + 0)))";

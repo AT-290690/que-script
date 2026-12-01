@@ -1,0 +1,2 @@
+((lambda f ((f 7) 3))
+ (lambda x (lambda y x)))

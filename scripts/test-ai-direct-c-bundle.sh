@@ -52,5 +52,7 @@ run_case "$root_dir/miscs/ai/direct-c/smoke/reduce-map-scalar.que" "3003915" "re
 run_case "$root_dir/miscs/ai/direct-c/smoke/shared-record-return.que" "[13 13 99]" "shared-record-return"
 run_case "$root_dir/miscs/ai/direct-c/smoke/shared-vector-return.que" "[13 13 99]" "shared-vector-return"
 run_case "$root_dir/miscs/ai/direct-c/smoke/shared-enum-return.que" "[13 13 99]" "shared-enum-return"
+run_case "$root_dir/miscs/ai/direct-c/smoke/nested-closure-env.que" "10" "nested-closure-env"
+run_case "$root_dir/miscs/ai/direct-c/smoke/higher-order-curried-closure.que" "7" "higher-order-curried-closure"
 
 echo "direct-C bundle smoke test passed"
