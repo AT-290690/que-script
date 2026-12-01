@@ -1,0 +1,24 @@
+; Direct-C managed-product benchmark.  Each Node is a four-field boxed enum
+; product (tag, value, left, right), so this exercises the same allocation and
+; ownership path used by records, payload enums, and closure environments.
+(enum Tree Empty (Node value Int left Tree right Tree))
+
+(letrec make-tree
+  (lambda (depth)
+    (if (= depth 0)
+      Empty
+      (Node depth
+        (make-tree (- depth 1))
+        (make-tree (- depth 1))))))
+
+(letrec count-tree
+  (lambda (tree)
+    (match tree
+      Empty 1
+      (Node value left right)
+        (+ 1 (count-tree left) (count-tree right)))))
+
+(mut answer 0)
+(loop i (< i 150)
+  (alter! answer (+ answer (count-tree (make-tree 10)))))
+answer

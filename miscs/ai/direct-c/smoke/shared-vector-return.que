@@ -1,0 +1,12 @@
+(let make
+  (lambda n
+    (block
+      (let row [n])
+      [row row])))
+
+(let earlier (make 13))
+(let later (make 99))
+
+[(car (get 0 earlier))
+ (car (get 1 earlier))
+ (car (get 0 later))]

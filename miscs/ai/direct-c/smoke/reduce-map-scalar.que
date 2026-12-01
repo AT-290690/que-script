@@ -1,0 +1,14 @@
+(let xs (range/exclusive 0 1000))
+(let square-mod
+  (lambda x (* (% x 97) (% x 97))))
+
+(mut answer 0)
+(mut i 0)
+
+(while (< i 1)
+  (block
+    (alter! answer
+      (reduce + 0 (map square-mod xs)))
+    (++ i)))
+
+answer

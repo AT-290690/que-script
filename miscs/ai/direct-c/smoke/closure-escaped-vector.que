@@ -1,0 +1,7 @@
+(let make
+  (lambda value
+    (block
+      (let saved [value])
+      (lambda unused (car saved)))))
+
+((make 7) 0)

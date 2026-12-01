@@ -48,6 +48,7 @@ echo "[5/9] Building wasm artifacts"
 
 echo "[6/9] Building AI execution bundles"
 ./scripts/build-ai-native-linux.sh
+./scripts/build-ai-direct-c-linux.sh "${LINUX_TARGET}"
 
 echo "[7/9] Collecting release artifacts"
 rm -rf releases
@@ -60,6 +61,7 @@ cp -R "miscs/neovim" "releases/que-nvim"
 cp -R "miscs/emacs" "releases/que-emacs"
 cp "dist/calque-ai-runner.zip" "releases/"
 cp "dist/calque-ai-native-linux-x86_64.zip" "releases/"
+cp "dist/calque-ai-direct-c-linux-x86_64.zip" "releases/"
 
 echo "[8/9] Building VS Code extension"
 ./scripts/build-extension.sh

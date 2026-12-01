@@ -1,0 +1,6 @@
+(let make-offset
+  (lambda offset
+    (lambda value (+ value offset))))
+
+(let add-two (make-offset 2))
+(map add-two [1 2 3])

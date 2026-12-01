@@ -315,6 +315,7 @@ fn main() {
                     | "--version"
                     | "-V"
                     | "compile"
+                    | "compile-c"
                     | "run-wasi"
                     | "wat"
                     | "explain"
