@@ -715,25 +715,29 @@
           out))))
     (permute arr))))
 
-(let combination (lambda xs (do
-    (let out [])
-    (letrec combinations (lambda temp arr size start
-        (if (= (length temp) size)
-            (set! (length out) (copy temp) out)
-            (do
-              (mut i start)
-              (let len (length arr))
-              (while (< i len) (do
-                    (set! (length temp) (get i arr) temp)
-                    (combinations temp arr size (+ i 1))
-                    (pop! temp)
-                    (alter! i (+ i 1))))))))
-   (mut i 1)
-   (let max-size (+ 1 (length xs)))
-   (while (< i max-size) (do
-      (combinations [] xs i 0)
-      (alter! i (+ i 1))))
-    out)))
+  (let combination
+    (lambda (xs)
+      (do
+        (let out [])
+        (letrec combinations
+          (lambda (temp arr size start out)
+            (if (= (length temp) size)
+                (set! (length out) (copy temp) out)
+                (do
+                  (mut i start)
+                  (while (in-bounds? i arr)
+                    (do
+                      ; Each branch gets its own vector. Keep this helper's
+                      ; only mutation on its data-last `out` receiver.
+                      (let next (cons temp [(get i arr)]))
+                      (combinations next arr size (+ i 1) out)
+                      (++ i)))))))
+        (mut size 0)
+        (while (< size (length xs))
+          (do
+            (combinations [] xs (+ size 1) 0 out)
+            (++ size)))
+        out)))
 
 (let true/option (lambda x { true x }))
 
@@ -1111,21 +1115,51 @@ out)))
 
 (let map/snd (lambda fn { _ b } (fn b)))
 
-(let combination/n (lambda n xs (do
-    (let out [])
-    (letrec combinations (lambda temp arr size start
-        (if (= (length temp) size)
+(let sequences/up-to
+  (lambda (max-len xs)
+    (do
+      (let out [])
+
+      (letrec generate
+        (lambda (temp arr size out)
+          (if (= (length temp) size)
+            (set! (length out) (copy temp) out)
+            (do
+              (mut i 0)
+              (while (in-bounds? i arr)
+                (do
+                  (let next (cons temp [(get i arr)]))
+                  (generate next arr size out)
+                  (++ i)))))))
+
+      (mut size 1)
+      (while (<= size max-len)
+        (do
+          (generate [] xs size out)
+          (++ size)))
+
+      out)))
+
+(let combinations/n
+  (lambda (n xs)
+    (do
+      (let out [])
+
+      (letrec generate
+        (lambda (temp arr size start out)
+          (if (= (length temp) size)
             (set! (length out) (copy temp) out)
             (do
               (mut i start)
-              (let len (length arr))
-              (while (< i len) (do
-                    (set! (length temp) (get i arr) temp)
-                    (combinations temp arr size (+ i 1))
-                    (pop! temp)
-                    (alter! i (+ i 1))))))))
-    (combinations [] xs n 0)
-    out)))
+              (while (in-bounds? i arr)
+                (do
+                  (let next (cons temp [(get i arr)]))
+                  (generate next arr size (+ i 1) out)
+                  (++ i)))))))
+
+      (generate [] xs n 0 out)
+      out)))
+
 
 (let pairwise (lambda (xs)
   (let out [])

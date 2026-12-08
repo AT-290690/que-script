@@ -108,6 +108,10 @@ struct Emitter {
     /// branch (`(block ... [record record])`), in which case there is no
     /// binding name from which to recover its element representation.
     vector_element_refs_expressions: HashMap<String, bool>,
+    /// Per-field ownership for typed tuple literals. Tuples share the same
+    /// heterogeneous product representation as records and boxed enums, but
+    /// unlike vectors their fields need not have one common element type.
+    tuple_field_refs_expressions: HashMap<String, Vec<bool>>,
     binding_types: HashMap<String, Type>,
     local_id: usize,
 }
@@ -154,6 +158,7 @@ pub fn compile_program_to_c_typed_with_output(
     let mut binding_managed = HashMap::new();
     let mut binding_managed_expressions = HashMap::new();
     let mut vector_element_refs_expressions = HashMap::new();
+    let mut tuple_field_refs_expressions = HashMap::new();
     let mut binding_types = HashMap::new();
     let mut function_returns_managed = HashMap::new();
     let mut function_params_managed = HashMap::new();
@@ -163,6 +168,7 @@ pub fn compile_program_to_c_typed_with_output(
         &mut binding_managed,
         &mut binding_managed_expressions,
         &mut vector_element_refs_expressions,
+        &mut tuple_field_refs_expressions,
         &mut binding_types,
         &mut function_returns_managed,
         &mut function_params_managed,
@@ -237,6 +243,7 @@ pub fn compile_program_to_c_typed_with_output(
         binding_managed,
         binding_managed_expressions,
         vector_element_refs_expressions,
+        tuple_field_refs_expressions,
         binding_types,
         local_id: 0,
     };
@@ -393,6 +400,7 @@ fn collect_ownership_hints(
     binding_managed: &mut HashMap<String, bool>,
     binding_managed_expressions: &mut HashMap<String, bool>,
     vector_element_refs_expressions: &mut HashMap<String, bool>,
+    tuple_field_refs_expressions: &mut HashMap<String, Vec<bool>>,
     binding_types: &mut HashMap<String, Type>,
     function_returns_managed: &mut HashMap<String, bool>,
     function_params_managed: &mut HashMap<String, Vec<bool>>,
@@ -403,6 +411,14 @@ fn collect_ownership_hints(
     if let (Expression::Apply(items), Some(Type::List(item))) = (&node.expr, node.typ.as_ref()) {
         if matches!(items.first(), Some(Expression::Word(head)) if head == "vector") {
             vector_element_refs_expressions.insert(node.expr.to_lisp(), is_managed_type(item));
+        }
+    }
+    if let (Expression::Apply(items), Some(Type::Tuple(fields))) = (&node.expr, node.typ.as_ref()) {
+        if matches!(items.first(), Some(Expression::Word(head)) if head == "tuple") {
+            tuple_field_refs_expressions.insert(
+                node.expr.to_lisp(),
+                fields.iter().map(is_managed_type).collect(),
+            );
         }
     }
     if parse_lambda(&node.expr).ok().flatten().is_some() {
@@ -497,6 +513,7 @@ fn collect_ownership_hints(
             binding_managed,
             binding_managed_expressions,
             vector_element_refs_expressions,
+            tuple_field_refs_expressions,
             binding_types,
             function_returns_managed,
             function_params_managed,
@@ -998,7 +1015,8 @@ impl Emitter {
              static int32_t q_shl(int32_t a, int32_t b) { return (int32_t)((uint32_t)a << ((uint32_t)b & 31)); }\n\
              static int32_t q_shr(int32_t a, int32_t b) { return a >> ((uint32_t)b & 31); }\n\
              static int32_t q_and(int32_t a, int32_t b) { return a & b; }\n\
-             static int32_t q_or(int32_t a, int32_t b) { return a | b; }\n\n",
+             static int32_t q_or(int32_t a, int32_t b) { return a | b; }\n\
+             static int32_t q_xor(int32_t a, int32_t b) { return a ^ b; }\n\n",
         );
 
         for c_name in self.globals.values() {
@@ -1854,6 +1872,14 @@ impl Emitter {
                 "true" => Ok("1".into()),
                 "false" | "nil" => Ok("0".into()),
                 _ => {
+                    // Lexical bindings shadow constructors. In particular,
+                    // destructuring a tuple may bind `A` in a scope which
+                    // also contains an enum variant named `A`; treating the
+                    // word as the constructor here silently returned its tag
+                    // instead of the bound field.
+                    if let Some(local) = env.locals.get(word) {
+                        return Ok(local.clone());
+                    }
                     if let Some((boxed, variant)) = self.enum_variant(word) {
                         if !variant.field_refs.is_empty() {
                             return Err(format!(
@@ -1917,20 +1943,23 @@ impl Emitter {
                 self.emit_inline_block(&[Expression::Apply(items.to_vec())], env)
             }
             "alter!" => self.emit_alter(args, env),
-            "+" => self.emit_fold("q_add", args, env, 0),
-            "-" => self.emit_sub(args, env),
-            "*" => self.emit_fold("q_mul", args, env, 1),
-            "/" => self.emit_binary("q_div", args, env),
+            "+" | "+#" => self.emit_fold("q_add", args, env, 0),
+            "-" | "-#" => self.emit_sub(args, env),
+            "*" | "*#" => self.emit_fold("q_mul", args, env, 1),
+            "/" | "/#" => self.emit_binary("q_div", args, env),
             "%" => self.emit_binary("q_mod", args, env),
             "<<" => self.emit_binary("q_shl", args, env),
             ">>" => self.emit_binary("q_shr", args, env),
             "&" => self.emit_binary("q_and", args, env),
             "|" => self.emit_binary("q_or", args, env),
-            "=" => self.emit_compare("==", args, env),
-            "<" => self.emit_compare("<", args, env),
-            "<=" => self.emit_compare("<=", args, env),
-            ">" => self.emit_compare(">", args, env),
-            ">=" => self.emit_compare(">=", args, env),
+            "^" => self.emit_binary("q_xor", args, env),
+            // Int, Bool, and Char are all represented as i32 in the direct-C
+            // ABI. Their equality operators therefore lower identically.
+            "=" | "=?" | "=#" => self.emit_compare("==", args, env),
+            "<" | "<#" => self.emit_compare("<", args, env),
+            "<=" | "<=#" => self.emit_compare("<=", args, env),
+            ">" | ">#" => self.emit_compare(">", args, env),
+            ">=" | ">=#" => self.emit_compare(">=", args, env),
             "not" => self.emit_unary("!", args, env),
             "and" => self.emit_boolean_fold("&&", args, env, 1),
             "or" => self.emit_boolean_fold("||", args, env, 0),
@@ -1950,6 +1979,7 @@ impl Emitter {
                 self.emit_record_accessor(name, args, env)
             }
             "vector" => self.emit_vector(&Expression::Apply(items.to_vec()), args, env),
+            "tuple" => self.emit_tuple(&Expression::Apply(items.to_vec()), args, env),
             "__vec_new_zeroed_i32" => self.emit_unary_call("q_vec_new_zeroed", args, env),
             "__vec_new_uninit_i32" => self.emit_unary_call("q_vec_new_uninit", args, env),
             "__vec_new_filled_i32" => self.emit_binary("q_vec_new_filled", args, env),
@@ -1978,7 +2008,13 @@ impl Emitter {
             "capacity!" => self.emit_binary_reversed("q_vec_capacity", args, env),
             "empty!" => self.emit_unary_call("q_vec_empty", args, env),
             "car" => self.emit_vector_car(args, env),
-            "string" | "tuple" | "cdr" | "fst" | "snd" => Err(format!(
+            // Destructuring `{ first second }` is lowered by the front end to
+            // `fst`/`snd`. Tuples share the product-vector representation
+            // already used by records and boxed enums, so field reads need no
+            // additional runtime representation.
+            "fst" => self.emit_unary_call_with_const("q_vec_get", args, env, 0),
+            "snd" => self.emit_unary_call_with_const("q_vec_get", args, env, 1),
+            "string" | "cdr" => Err(format!(
                 "direct C backend: '{}' needs the managed-value runtime and is not supported yet",
                 head
             )),
@@ -2282,7 +2318,7 @@ impl Emitter {
                 let Some(Expression::Word(head)) = items.first() else {
                     return false;
                 };
-                if head == "vector" || self.records.contains_key(head) {
+                if head == "vector" || head == "tuple" || self.records.contains_key(head) {
                     return true;
                 }
                 if head == "lambda" {
@@ -2603,6 +2639,22 @@ impl Emitter {
         env: &mut Env,
     ) -> Result<String, String> {
         self.emit_vector_kind(args, env, self.vector_element_refs_for(expression))
+    }
+
+    fn emit_tuple(
+        &mut self,
+        expression: &Expression,
+        args: &[Expression],
+        env: &mut Env,
+    ) -> Result<String, String> {
+        let fields = self
+            .tuple_field_refs_expressions
+            .get(&expression.to_lisp())
+            .cloned()
+            .ok_or_else(|| {
+                "direct C backend: tuple ownership metadata is unavailable".to_string()
+            })?;
+        self.emit_product(args, &fields, env)
     }
 
     fn emit_vector_kind(
@@ -3137,6 +3189,7 @@ mod tests {
             binding_managed: HashMap::new(),
             binding_managed_expressions: HashMap::new(),
             vector_element_refs_expressions: HashMap::new(),
+            tuple_field_refs_expressions: HashMap::new(),
             binding_types: HashMap::new(),
             local_id: 0,
         };
@@ -3214,6 +3267,7 @@ mod tests {
             binding_managed: HashMap::new(),
             binding_managed_expressions: HashMap::new(),
             vector_element_refs_expressions: HashMap::new(),
+            tuple_field_refs_expressions: HashMap::new(),
             binding_types: HashMap::new(),
             local_id: 0,
         };
@@ -3246,6 +3300,64 @@ mod tests {
         let record = compile("(do (record Point x Int y Int) (Point 3 4))");
         assert!(record.contains("Point{ "), "{record}");
         assert!(record.contains("fputs(\"x \", stdout)"), "{record}");
+    }
+
+    #[test]
+    fn direct_c_supports_tuple_destructuring_and_tracks_managed_fields() {
+        let compile = |source: &str| {
+            let expression = crate::parser::build(source).unwrap();
+            let (_, typed) = crate::infer::infer_with_builtins_typed(
+                &expression,
+                crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+            )
+            .unwrap();
+            compile_program_to_c_typed(&typed).unwrap()
+        };
+
+        // Pattern parameters lower to `fst`/`snd`. Tuple construction must
+        // therefore be available in Direct C rather than falling through to
+        // the old managed-value-runtime rejection.
+        let scalar = compile(
+            r#"(do
+                (let f (lambda ({A B} stack) (push! A stack)))
+                (let xs [0])
+                (f {9 0} xs)
+                (length xs))"#,
+        );
+        assert!(
+            scalar.contains("q_vec_new_product(2, UINT64_C(0))"),
+            "{scalar}"
+        );
+        assert!(scalar.contains("q_vec_get("), "{scalar}");
+
+        // Unlike homogeneous vectors, a tuple may mix a scalar and a managed
+        // value. Its product mask must retain/release only the latter.
+        let managed = compile("(fst {[7] 0})");
+        assert!(
+            managed.contains("q_vec_new_product(2, UINT64_C(1))"),
+            "{managed}"
+        );
+    }
+
+    #[test]
+    fn direct_c_uses_destructured_binding_before_same_named_enum_constructor() {
+        // `A` is both an enum constructor and a lexical binding introduced by
+        // nested tuple destructuring. The latter must win just as it does in
+        // the Wasm backend.
+        let source = crate::parser::build(
+            r#"(do
+                (enum Button A *A /A A->B oct bksp)
+                (let f (lambda ({rule {A B}}) A))
+                (f { /A 2 0 }))"#,
+        )
+        .unwrap();
+        let (_, typed) = crate::infer::infer_with_builtins_typed(
+            &source,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .unwrap();
+        let c = compile_program_to_c_typed(&typed).unwrap();
+        assert!(c.contains("return q_local_A_"), "{c}");
     }
 
     #[test]
