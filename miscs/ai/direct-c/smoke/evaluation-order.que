@@ -1,0 +1,5 @@
+; Direct C must preserve Que's left-to-right argument evaluation.
+(mut n 0)
+
+(- (block (++ n) n)
+   (block (++ n) n))

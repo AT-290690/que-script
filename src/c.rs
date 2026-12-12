@@ -1455,13 +1455,18 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
         args: &[Expression],
         env: &mut Env,
     ) -> Result<String, String> {
-        let callable = self.emit_value(callee, env)?;
-        let values = args
-            .iter()
-            .map(|arg| self.emit_value(arg, env))
-            .collect::<Result<Vec<_>, _>>()?;
+        // C does not define the order in which call arguments are evaluated.
+        // Que does: evaluate the callee, then each argument from left to
+        // right.  Materialize them before the apply call so closures and
+        // mutable expressions cannot observe the host C compiler's choice.
+        let mut expressions = Vec::with_capacity(args.len() + 1);
+        expressions.push(callee.clone());
+        expressions.extend_from_slice(args);
+        let (prelude, values) = self.emit_ordered_values(&expressions, env, "apply_arg")?;
+        let callable = &values[0];
+        let values = &values[1..];
         Ok(format!(
-            "q_apply_{}({}{})",
+            "({{ {prelude}q_apply_{}({}{}) ; }})",
             args.len(),
             callable,
             if values.is_empty() {
@@ -1488,36 +1493,19 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
         args: &[Expression],
         env: &mut Env,
     ) -> Result<String, String> {
-        let values = args
-            .iter()
-            .map(|arg| self.emit_value(arg, env))
-            .collect::<Result<Vec<_>, _>>()?;
+        let (prelude, values) = self.emit_ordered_values(args, env, "call_arg")?;
         let fresh = args
             .iter()
             .map(|arg| self.is_fresh_managed(arg, env))
             .collect::<Vec<_>>();
-        if !fresh.iter().any(|fresh| *fresh) {
-            return Ok(format!("{c_name}({})", values.join(", ")));
-        }
-
-        let locals = values
-            .into_iter()
-            .map(|value| (self.fresh_local("call_arg"), value))
-            .collect::<Vec<_>>();
+        let locals = values;
         let result = self.fresh_local("call_result");
-        let mut out = String::from("({ ");
-        for (local, value) in &locals {
-            out.push_str(&format!("int32_t {local} = {value}; "));
-        }
+        let mut out = format!("({{ {prelude}");
         out.push_str(&format!(
             "int32_t {result} = {c_name}({}); ",
-            locals
-                .iter()
-                .map(|(local, _)| local.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
+            locals.join(", ")
         ));
-        for ((local, _), fresh) in locals.iter().zip(fresh).rev() {
+        for (local, fresh) in locals.iter().zip(fresh).rev() {
             if fresh {
                 out.push_str(&format!("q_vec_release({local}); "));
             }
@@ -2211,9 +2199,7 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
             // A source-level `(set! (length xs) value xs)` is how the
             // optimizer represents an append in its printable optimized
             // source. Keep it on the append path too.
-            "set!" if is_public_vector_end_store(args) => {
-                self.emit_vector_append(&args[2], &args[1], env)
-            }
+            "set!" if is_public_vector_end_store(args) => self.emit_public_vector_append(args, env),
             "set!" => self.emit_vector_write("q_vec_set", args, env, true),
             "push!" => self.emit_vector_write("q_vec_push", args, env, false),
             "pop!" => self.emit_unary_call("q_vec_pop", args, env),
@@ -2602,11 +2588,34 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
                 "direct C backend: '{function}' expects two operands"
             ));
         }
+        let (prelude, values) = self.emit_ordered_values(args, env, "binary_arg")?;
         Ok(format!(
-            "{function}({}, {})",
-            self.emit_value(&args[0], env)?,
-            self.emit_value(&args[1], env)?
+            "({{ {prelude}{function}({}, {}); }})",
+            values[0], values[1]
         ))
+    }
+
+    /// Emit C declarations which force Que's left-to-right evaluation order.
+    ///
+    /// C deliberately leaves ordinary function-call argument order unspecified.
+    /// Keeping this at the expression boundary makes every caller use the same
+    /// rule, including calls whose runtime ABI reverses public data-last
+    /// arguments.
+    fn emit_ordered_values(
+        &mut self,
+        expressions: &[Expression],
+        env: &mut Env,
+        prefix: &str,
+    ) -> Result<(String, Vec<String>), String> {
+        let mut prelude = String::new();
+        let mut values = Vec::with_capacity(expressions.len());
+        for expression in expressions {
+            let value = self.emit_value(expression, env)?;
+            let local = self.fresh_local(prefix);
+            prelude.push_str(&format!("int32_t {local} = {value}; "));
+            values.push(local);
+        }
+        Ok((prelude, values))
     }
 
     fn emit_ternary(
@@ -2620,11 +2629,10 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
                 "direct C backend: '{function}' expects three operands"
             ));
         }
+        let (prelude, values) = self.emit_ordered_values(args, env, "ternary_arg")?;
         Ok(format!(
-            "{function}({}, {}, {})",
-            self.emit_value(&args[0], env)?,
-            self.emit_value(&args[1], env)?,
-            self.emit_value(&args[2], env)?
+            "({{ {prelude}{function}({}, {}, {}); }})",
+            values[0], values[1], values[2]
         ))
     }
 
@@ -2694,6 +2702,43 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
         ))
     }
 
+    /// Lower the public `(set! (length xs) value xs)` append spelling while
+    /// retaining its source evaluation order: index, value, then receiver.
+    fn emit_public_vector_append(
+        &mut self,
+        args: &[Expression],
+        env: &mut Env,
+    ) -> Result<String, String> {
+        debug_assert_eq!(args.len(), 3);
+        let (prelude, values) = self.emit_ordered_values(args, env, "append_arg")?;
+        let target_expr = &args[2];
+        let pointer = self.scalar_vector_pointer(target_expr, env);
+        let target_type = if pointer.is_some() {
+            "q_vec *"
+        } else {
+            "int32_t"
+        };
+        let function = if pointer.is_some() {
+            "q_vec_push_i32_ptr"
+        } else if self.is_known_scalar_vector(target_expr) {
+            "q_vec_push_i32"
+        } else {
+            "q_vec_push"
+        };
+        let target = pointer.unwrap_or_else(|| values[2].clone());
+        let value = &values[1];
+        let target_local = self.fresh_local("target");
+        let value_local = self.fresh_local("value");
+        let result_local = self.fresh_local("stored");
+        let release = self
+            .is_fresh_managed(&args[1], env)
+            .then(|| format!("q_vec_release({value_local}); "))
+            .unwrap_or_default();
+        Ok(format!(
+            "({{ {prelude}{target_type} {target_local} = {target}; int32_t {value_local} = {value}; int32_t {result_local} = {function}({target_local}, {value_local}); {release}{result_local}; }})"
+        ))
+    }
+
     fn emit_binary_reversed(
         &mut self,
         function: &str,
@@ -2705,10 +2750,13 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
                 "direct C backend: '{function}' expects two operands"
             ));
         }
+        // The runtime happens to be receiver-first for some public,
+        // data-last operations such as `(get index xs)`.  Evaluation still
+        // follows the source spelling, not the C call's reordered ABI.
+        let (prelude, values) = self.emit_ordered_values(args, env, "reversed_arg")?;
         Ok(format!(
-            "{function}({}, {})",
-            self.emit_value(&args[1], env)?,
-            self.emit_value(&args[0], env)?
+            "({{ {prelude}{function}({}, {}); }})",
+            values[1], values[0]
         ))
     }
 
@@ -2755,13 +2803,27 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
             ("q_vec_push", false, true) => "q_vec_push_i32",
             _ => function,
         };
-        let target = pointer.unwrap_or(self.emit_value(target_expr, env)?);
-        let value = self.emit_value(value_expr, env)?;
+        // `set!` and `push!` are public data-last forms.  Materialize the
+        // source arguments before rearranging them for the C runtime ABI.
+        let (prelude, source_values) = self.emit_ordered_values(args, env, "store_arg")?;
+        let target = pointer.unwrap_or_else(|| {
+            if indexed {
+                source_values[2].clone()
+            } else {
+                source_values[1].clone()
+            }
+        });
+        let value = if indexed {
+            source_values[1].clone()
+        } else {
+            source_values[0].clone()
+        };
         let target_local = self.fresh_local("target");
         let value_local = self.fresh_local("value");
         let result_local = self.fresh_local("stored");
         let call = if let Some(index_expr) = index_expr {
-            let index = self.emit_value(index_expr, env)?;
+            let _ = index_expr;
+            let index = source_values[0].clone();
             format!("{function}({target_local}, {index}, {value_local})")
         } else {
             format!("{function}({target_local}, {value_local})")
@@ -2771,7 +2833,7 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
             .then(|| format!("q_vec_release({value_local}); "))
             .unwrap_or_default();
         Ok(format!(
-            "({{ {target_type} {target_local} = {target}; int32_t {value_local} = {value}; int32_t {result_local} = {call}; {release}{result_local}; }})"
+            "({{ {prelude}{target_type} {target_local} = {target}; int32_t {value_local} = {value}; int32_t {result_local} = {call}; {release}{result_local}; }})"
         ))
     }
 
@@ -3118,10 +3180,10 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
                 "direct C backend: '{operator}' expects two operands"
             ));
         }
+        let (prelude, values) = self.emit_ordered_values(args, env, "compare_arg")?;
         Ok(format!(
-            "(({}) {operator} ({}))",
-            self.emit_value(&args[0], env)?,
-            self.emit_value(&args[1], env)?
+            "({{ {prelude}(({}) {operator} ({})); }})",
+            values[0], values[1]
         ))
     }
 
@@ -3132,23 +3194,39 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
         env: &mut Env,
         identity: i32,
     ) -> Result<String, String> {
-        let mut value = int_literal(identity);
-        for arg in args {
-            value = format!("{function}({value}, {})", self.emit_value(arg, env)?);
+        let (prelude, values) = self.emit_ordered_values(args, env, "fold_arg")?;
+        let result = self.fresh_local("fold_result");
+        let mut out = format!(
+            "({{ {prelude}int32_t {result} = {}; ",
+            int_literal(identity)
+        );
+        for value in values {
+            out.push_str(&format!("{result} = {function}({result}, {value}); "));
         }
-        Ok(value)
+        out.push_str(&format!("{result}; }})"));
+        Ok(out)
     }
 
     fn emit_sub(&mut self, args: &[Expression], env: &mut Env) -> Result<String, String> {
         match args {
             [] => Err("direct C backend: '-' expects at least one operand".into()),
-            [only] => Ok(format!("q_sub(0, {})", self.emit_value(only, env)?)),
+            [only] => {
+                let (prelude, values) =
+                    self.emit_ordered_values(std::slice::from_ref(only), env, "sub_arg")?;
+                Ok(format!("({{ {prelude}q_sub(0, {}); }})", values[0]))
+            }
             [first, rest @ ..] => {
-                let mut value = self.emit_value(first, env)?;
-                for arg in rest {
-                    value = format!("q_sub({value}, {})", self.emit_value(arg, env)?);
+                let mut expressions = Vec::with_capacity(args.len());
+                expressions.push(first.clone());
+                expressions.extend_from_slice(rest);
+                let (prelude, values) = self.emit_ordered_values(&expressions, env, "sub_arg")?;
+                let result = self.fresh_local("sub_result");
+                let mut out = format!("({{ {prelude}int32_t {result} = {}; ", values[0]);
+                for value in &values[1..] {
+                    out.push_str(&format!("{result} = q_sub({result}, {value}); "));
                 }
-                Ok(value)
+                out.push_str(&format!("{result}; }})"));
+                Ok(out)
             }
         }
     }
@@ -3691,7 +3769,7 @@ mod tests {
         )
         .unwrap();
         let c = compile_program_to_c_typed(&typed).unwrap();
-        assert!(c.contains("q_vec_new_filled(5, 1)"), "{c}");
+        assert!(c.contains("q_vec_new_filled(q_local_binary_arg_"), "{c}");
         let main = c.split("int main(void) {").nth(1).unwrap_or_default();
         assert!(!main.contains("q_vec_push_i32"), "{c}");
     }
@@ -3813,8 +3891,8 @@ mod tests {
         assert!(c.contains("static int32_t q_apply_1("), "{c}");
         assert!(c.contains("static int32_t q_apply_2("), "{c}");
         assert!(c.contains("switch (-q_callable - 1)"), "{c}");
-        assert!(c.contains("q_apply_1(q_arg_0, q_arg_1)"), "{c}");
-        assert!(c.contains("q_apply_2(q_global_0"), "{c}");
+        assert!(c.contains("q_apply_1(q_local_apply_arg_"), "{c}");
+        assert!(c.contains("q_apply_2(q_local_apply_arg_"), "{c}");
     }
 
     #[test]
