@@ -1,0 +1,2 @@
+; Direct-C Dec values use the same fixed-point scale as the Wasm runtime.
+(+. (*. 1.5 2.0) (Int->Dec 3))

@@ -1,0 +1,5 @@
+; Structural string equality and hashing through the ordinary Set library.
+(let seen (buckets 16))
+(Set/add! "0" seen)
+(Set/add! "0" seen)
+(Set/has? "0" seen)

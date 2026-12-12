@@ -39,7 +39,12 @@ smoke test covers escaping closures that capture both a locally allocated
 vector and a shared `&mut` vector cell.
 
 It supports scalar/vector/record programs plus payload-enum construction and
-`match`, including recursive enum algorithms. Top-level Que functions are
+`match`, including recursive enum algorithms. Strings use Que's ordinary
+`[Char]` representation, so string keys work through the standard `Table` and
+`Set` library; `cdr` and fixed-point `Dec` use the same value model as the
+portable runtime. BigInt is an ordinary record-and-vector library value on
+this path too. StructBigDec construction works, but arithmetic is not yet a
+Direct-C conformance guarantee. Top-level Que functions are
 first-class on this path: they can be passed through higher-order library
 functions such as `map`, `filter`, and `fill` via a typed arity dispatcher.
 This is general function-value support, not a separate C implementation of
@@ -48,3 +53,9 @@ environments for the backend's existing scalar/vector/record/enum subset,
 including closures passed to higher-order library functions. Printing a
 recursive enum value itself is not implemented yet, but matching it to a
 scalar result works.
+
+`print!`, `read!`, `write!`, `stdin!`, `clear!`, `time!`, and `random!` are
+available to a Direct-C executable. They use the native process's filesystem
+and streams directly—there is no WASI-style capability sandbox on this path.
+Use the WASI runner when execution must be sandboxed. Serialization, directory
+operations, and streaming read callbacks remain unsupported in Direct-C.

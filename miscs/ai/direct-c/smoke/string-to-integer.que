@@ -1,0 +1,3 @@
+; Quoted strings are `[Char]` values in Que. This also exercises the
+; standard-library String->Integer implementation through the Direct-C path.
+(String->Integer "123")

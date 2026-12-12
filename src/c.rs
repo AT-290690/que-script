@@ -9,14 +9,15 @@
 //! opaque i32 handles into the local C runtime. The supported
 //! managed subset uses typed reference counts: bindings own handles, vector
 //! writes retain reference elements, scopes/replacements release them, and
-//! freed slots are reused. Non-capturing function values use typed arity
-//! dispatch, so ordinary higher-order library functions compile without a
-//! bespoke backend implementation. Capturing closures, strings, tables, and
-//! Dec remain explicit unsupported features until their runtime rules are
-//! implemented.
+//! freed slots are reused. Function values use typed arity dispatch, so
+//! ordinary higher-order library functions compile without a bespoke backend
+//! implementation. Strings are ordinary scalar `[Char]` vectors and tables
+//! are ordinary library data structures, so neither needs a parallel C-only
+//! representation. Dec uses the same scaled-i32 model as the Wasm runtime.
+//! Host I/O and serialization remain deliberately explicit backend boundaries.
 
 use crate::infer::TypedExpression;
-use crate::parser::Expression;
+use crate::parser::{DecimalLiteral, Expression};
 use crate::types::Type;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -112,6 +113,10 @@ struct Emitter {
     /// heterogeneous product representation as records and boxed enums, but
     /// unlike vectors their fields need not have one common element type.
     tuple_field_refs_expressions: HashMap<String, Vec<bool>>,
+    /// The table primitives are polymorphic.  Their i32 ABI cannot itself
+    /// distinguish an Int key from a managed handle, so retain the typed key
+    /// classification for each optimized primitive occurrence.
+    table_key_refs_expressions: HashMap<String, bool>,
     binding_types: HashMap<String, Type>,
     local_id: usize,
 }
@@ -138,6 +143,39 @@ const CORE_CALLABLES: &[(&str, usize)] = &[
     (">=", 2),
 ];
 
+/// Keep Direct-C's fixed-point representation byte-for-byte compatible with
+/// the Wasm runtime.  Decimal values are scaled signed i32s; only arithmetic
+/// needs a wider intermediate.
+fn decimal_scale_i32() -> i32 {
+    match std::env::var("QUE_DECIMAL_SCALE")
+        .ok()
+        .and_then(|value| value.trim().parse::<i32>().ok())
+    {
+        Some(scale)
+            if scale > 0 && scale <= 1_000_000 && {
+                let mut remaining = scale;
+                while remaining > 1 && remaining % 10 == 0 {
+                    remaining /= 10;
+                }
+                remaining == 1
+            } =>
+        {
+            scale
+        }
+        _ => 1_000,
+    }
+}
+
+fn decimal_literal_i32(value: DecimalLiteral) -> Result<i32, String> {
+    let scale = decimal_scale_i32() as i64;
+    let scaled = value
+        .scaled_i64(scale)
+        .ok_or_else(|| format!("Dec literal `{value}` is too large"))?;
+    i32::try_from(scaled).map_err(|_| {
+        format!("Dec literal `{value}` is outside the range supported at scale {scale}")
+    })
+}
+
 /// Emit a standalone GNU C11 program for the supported direct-C subset of an
 /// optimized typed Que program.
 pub fn compile_program_to_c_typed(typed: &TypedExpression) -> Result<String, String> {
@@ -159,6 +197,7 @@ pub fn compile_program_to_c_typed_with_output(
     let mut binding_managed_expressions = HashMap::new();
     let mut vector_element_refs_expressions = HashMap::new();
     let mut tuple_field_refs_expressions = HashMap::new();
+    let mut table_key_refs_expressions = HashMap::new();
     let mut binding_types = HashMap::new();
     let mut function_returns_managed = HashMap::new();
     let mut function_params_managed = HashMap::new();
@@ -169,6 +208,7 @@ pub fn compile_program_to_c_typed_with_output(
         &mut binding_managed_expressions,
         &mut vector_element_refs_expressions,
         &mut tuple_field_refs_expressions,
+        &mut table_key_refs_expressions,
         &mut binding_types,
         &mut function_returns_managed,
         &mut function_params_managed,
@@ -244,6 +284,7 @@ pub fn compile_program_to_c_typed_with_output(
         binding_managed_expressions,
         vector_element_refs_expressions,
         tuple_field_refs_expressions,
+        table_key_refs_expressions,
         binding_types,
         local_id: 0,
     };
@@ -401,6 +442,7 @@ fn collect_ownership_hints(
     binding_managed_expressions: &mut HashMap<String, bool>,
     vector_element_refs_expressions: &mut HashMap<String, bool>,
     tuple_field_refs_expressions: &mut HashMap<String, Vec<bool>>,
+    table_key_refs_expressions: &mut HashMap<String, bool>,
     binding_types: &mut HashMap<String, Type>,
     function_returns_managed: &mut HashMap<String, bool>,
     function_params_managed: &mut HashMap<String, Vec<bool>>,
@@ -409,7 +451,12 @@ fn collect_ownership_hints(
     enums: &mut BTreeMap<String, EnumDef>,
 ) {
     if let (Expression::Apply(items), Some(Type::List(item))) = (&node.expr, node.typ.as_ref()) {
-        if matches!(items.first(), Some(Expression::Word(head)) if head == "vector") {
+        // The parser represents a quoted string as `(string <char> ...)`.
+        // It has exactly the same owned `[Char]` representation as a vector;
+        // retaining this typed fact here keeps string literals on the scalar
+        // vector path instead of making them an artificial backend-only type.
+        if matches!(items.first(), Some(Expression::Word(head)) if matches!(head.as_str(), "vector" | "string" | "cons"))
+        {
             vector_element_refs_expressions.insert(node.expr.to_lisp(), is_managed_type(item));
         }
     }
@@ -419,6 +466,14 @@ fn collect_ownership_hints(
                 node.expr.to_lisp(),
                 fields.iter().map(is_managed_type).collect(),
             );
+        }
+    }
+    if let Expression::Apply(items) = &node.expr {
+        if matches!(items.first(), Some(Expression::Word(head)) if matches!(head.as_str(), "__table-key-hash" | "__table-key-equal?"))
+        {
+            if let Some(key) = node.children.get(1).and_then(|child| child.typ.as_ref()) {
+                table_key_refs_expressions.insert(node.expr.to_lisp(), is_managed_type(key));
+            }
         }
     }
     if parse_lambda(&node.expr).ok().flatten().is_some() {
@@ -514,6 +569,7 @@ fn collect_ownership_hints(
             binding_managed_expressions,
             vector_element_refs_expressions,
             tuple_field_refs_expressions,
+            table_key_refs_expressions,
             binding_types,
             function_returns_managed,
             function_params_managed,
@@ -842,6 +898,9 @@ impl Emitter {
              #include <stdint.h>\n\
              #include <stdio.h>\n\
              #include <stdlib.h>\n\
+             #include <string.h>\n\
+             #include <time.h>\n\
+             #include <sys/stat.h>\n\
              #include <limits.h>\n\n\
              #if defined(__GNUC__) || defined(__clang__)\n\
              #define Q_ALWAYS_INLINE static inline __attribute__((always_inline))\n\
@@ -999,6 +1058,37 @@ impl Emitter {
              }\n\
              Q_ALWAYS_INLINE int32_t q_vec_capacity(int32_t handle, int32_t cap) { q_vec_reserve(q_vec_at(handle), cap); return 0; }\n\
              Q_ALWAYS_INLINE int32_t q_vec_empty(int32_t handle) { q_vec *value = q_vec_at(handle); if (value->elem_refs) for (int32_t i = 0; i < value->len; i++) q_vec_release(value->data[i]); else for (int32_t i = 0; i < value->len && i < 64; i++) if (value->ref_mask & (UINT64_C(1) << i)) q_vec_release(value->data[i]); value->len = 0; return 0; }\n\n\
+             // cdr is a persistent vector tail.  Wasm represents a tail as a
+             // view; the C runtime deliberately materializes it instead so a
+             // later mutable write cannot alias the original vector.  The
+             // observable result is the same and the copy owns/retains every
+             // managed element it carries.
+             static int32_t q_vec_cdr(int32_t handle, int32_t start) {
+               q_vec *source = q_vec_at(handle);
+               if (start <= 0) return q_vec_retain(handle);
+               if (start >= source->len) return q_vec_new_cap_kind(0, source->elem_refs, 0);
+               int32_t len = source->len - start;
+               uint64_t mask = source->elem_refs ? 0 : (start < 64 ? source->ref_mask >> start : 0);
+               int32_t out_handle = q_vec_new_cap_kind(len, source->elem_refs, mask);
+               q_vec *out = q_vec_at(out_handle);
+               for (int32_t i = 0; i < len; i++) {
+                 int32_t item = source->data[start + i];
+                 out->data[i] = item;
+                 if (source->elem_refs || (start + i < 64 && (source->ref_mask & (UINT64_C(1) << (start + i))))) q_vec_retain(item);
+               }
+               out->len = len;
+               return out_handle;
+             }\n\n\
+             static int32_t q_vec_concat(int32_t left_handle, int32_t right_handle) {
+               q_vec *left = q_vec_at(left_handle), *right = q_vec_at(right_handle);
+               if (left->elem_refs != right->elem_refs) q_fail(\"Que C runtime error: incompatible vector element ownership\");
+               if (left->len > INT32_MAX - right->len) q_fail(\"Que C runtime error: vector length overflow\");
+               int32_t out_handle = q_vec_new_cap_kind(left->len + right->len, left->elem_refs, 0);
+               q_vec *out = q_vec_at(out_handle);
+               for (int32_t i = 0; i < left->len; i++) { int32_t item = left->data[i]; out->data[out->len++] = item; if (left->elem_refs) q_vec_retain(item); }
+               for (int32_t i = 0; i < right->len; i++) { int32_t item = right->data[i]; out->data[out->len++] = item; if (right->elem_refs) q_vec_retain(item); }
+               return out_handle;
+             }\n\n\
              static int32_t q_add(int32_t a, int32_t b) { return (int32_t)((uint32_t)a + (uint32_t)b); }\n\
              static int32_t q_sub(int32_t a, int32_t b) { return (int32_t)((uint32_t)a - (uint32_t)b); }\n\
              static int32_t q_mul(int32_t a, int32_t b) { return (int32_t)((uint32_t)a * (uint32_t)b); }\n\
@@ -1017,6 +1107,94 @@ impl Emitter {
              static int32_t q_and(int32_t a, int32_t b) { return a & b; }\n\
              static int32_t q_or(int32_t a, int32_t b) { return a | b; }\n\
              static int32_t q_xor(int32_t a, int32_t b) { return a ^ b; }\n\n",
+        );
+        let decimal_scale = decimal_scale_i32();
+        out.push_str(&format!(
+            "static const int32_t Q_DECIMAL_SCALE = {decimal_scale};\n\
+             static int32_t q_dec_mul(int32_t a, int32_t b) {{ return (int32_t)(((int64_t)a * (int64_t)b) / Q_DECIMAL_SCALE); }}\n\
+             static int32_t q_dec_div(int32_t a, int32_t b) {{ if (b == 0) q_fail(\"Que C runtime error: decimal division by zero\"); return (int32_t)(((int64_t)a * Q_DECIMAL_SCALE) / b); }}\n\
+             static int32_t q_dec_mod(int32_t a, int32_t b) {{ if (b == 0) q_fail(\"Que C runtime error: decimal remainder by zero\"); return a - (a / b) * b; }}\n\
+             static int32_t q_dec_from_int(int32_t value) {{ return (int32_t)((int64_t)value * Q_DECIMAL_SCALE); }}\n\
+             static int32_t q_dec_to_int(int32_t value) {{ return value / Q_DECIMAL_SCALE; }}\n\
+             static void q_print_dec(int32_t value) {{ int64_t magnitude = value; if (magnitude < 0) {{ fputc('-', stdout); magnitude = -magnitude; }} int64_t whole = magnitude / Q_DECIMAL_SCALE; int32_t fraction = (int32_t)(magnitude % Q_DECIMAL_SCALE); if (fraction == 0) {{ printf(\"%lld\", (long long)whole); return; }} int32_t width = 1; for (int32_t s = Q_DECIMAL_SCALE; s > 10; s /= 10) width++; char digits[16]; snprintf(digits, sizeof(digits), \"%0*d\", width, fraction); int32_t end = width; while (end > 0 && digits[end - 1] == '0') end--; printf(\"%lld.\", (long long)whole); fwrite(digits, 1, (size_t)end, stdout); }}\n\n"
+        ));
+        // Native host primitives intentionally use the process' ordinary
+        // filesystem and standard streams.  This is different from WASI's
+        // capability sandbox, but makes `compile-c` useful as a local AOT
+        // target while retaining the same Que `[Char]` text representation.
+        out.push_str(
+            r#"static char *q_text_utf8(int32_t handle) {
+  q_vec *text = q_vec_at(handle);
+  size_t cap = (size_t)text->len * 4 + 1, at = 0;
+  char *out = (char *)malloc(cap);
+  if (!out) q_fail("Que C runtime error: out of memory");
+  for (int32_t i = 0; i < text->len; i++) {
+    uint32_t c = (uint32_t)text->data[i];
+    if (c <= 0x7f) out[at++] = (char)c;
+    else if (c <= 0x7ff) { out[at++] = (char)(0xc0 | (c >> 6)); out[at++] = (char)(0x80 | (c & 0x3f)); }
+    else if (c <= 0xffff && !(c >= 0xd800 && c <= 0xdfff)) { out[at++] = (char)(0xe0 | (c >> 12)); out[at++] = (char)(0x80 | ((c >> 6) & 0x3f)); out[at++] = (char)(0x80 | (c & 0x3f)); }
+    else if (c <= 0x10ffff) { out[at++] = (char)(0xf0 | (c >> 18)); out[at++] = (char)(0x80 | ((c >> 12) & 0x3f)); out[at++] = (char)(0x80 | ((c >> 6) & 0x3f)); out[at++] = (char)(0x80 | (c & 0x3f)); }
+    else q_fail("Que C runtime error: invalid Unicode character");
+  }
+  out[at] = 0; return out;
+}
+static int32_t q_text_from_utf8(const unsigned char *bytes, size_t len) {
+  if (len > INT32_MAX) q_fail("Que C runtime error: text is too large");
+  int32_t out_handle = q_vec_new_cap((int32_t)len), out_char;
+  q_vec *out = q_vec_at(out_handle);
+  for (size_t i = 0; i < len;) {
+    uint32_t c; unsigned char b = bytes[i++];
+    if (b < 0x80) c = b;
+    else { int extra; uint32_t min;
+      if ((b & 0xe0) == 0xc0) { c = b & 0x1f; extra = 1; min = 0x80; }
+      else if ((b & 0xf0) == 0xe0) { c = b & 0x0f; extra = 2; min = 0x800; }
+      else if ((b & 0xf8) == 0xf0) { c = b & 0x07; extra = 3; min = 0x10000; }
+      else q_fail("Que C runtime error: invalid UTF-8 text");
+      if (i + (size_t)extra > len) q_fail("Que C runtime error: invalid UTF-8 text");
+      for (int j = 0; j < extra; j++) { unsigned char next = bytes[i++]; if ((next & 0xc0) != 0x80) q_fail("Que C runtime error: invalid UTF-8 text"); c = (c << 6) | (next & 0x3f); }
+      if (c < min || c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff)) q_fail("Que C runtime error: invalid UTF-8 text");
+    }
+    out_char = (int32_t)c; q_vec_push_i32(out_handle, out_char);
+  }
+  return out_handle;
+}
+static int32_t q_read_stream(FILE *stream) {
+  size_t cap = 4096, len = 0; unsigned char *bytes = (unsigned char *)malloc(cap);
+  if (!bytes) q_fail("Que C runtime error: out of memory");
+  for (;;) { int byte = fgetc(stream); if (byte == EOF) break; if (len == cap) { cap *= 2; unsigned char *grown = (unsigned char *)realloc(bytes, cap); if (!grown) q_fail("Que C runtime error: out of memory"); bytes = grown; } bytes[len++] = (unsigned char)byte; }
+  if (ferror(stream)) q_fail("Que C runtime error: failed to read text");
+  int32_t out = q_text_from_utf8(bytes, len); free(bytes); return out;
+}
+static int32_t q_read_file(int32_t path) { char *name = q_text_utf8(path); struct stat info; if (stat(name, &info) == 0 && S_ISDIR(info.st_mode)) { size_t len = strlen(name); char *input = (char *)malloc(len + sizeof("/input.txt")); if (!input) q_fail("Que C runtime error: out of memory"); memcpy(input, name, len); memcpy(input + len, "/input.txt", sizeof("/input.txt")); free(name); name = input; } FILE *file = fopen(name, "rb"); free(name); if (!file) q_fail("Que C runtime error: read! failed"); int32_t out = q_read_stream(file); fclose(file); return out; }
+static int32_t q_read_stdin(void) { return q_read_stream(stdin); }
+static int32_t q_write_file(int32_t path, int32_t text) { char *name = q_text_utf8(path); char *contents = q_text_utf8(text); FILE *file = fopen(name, "wb"); free(name); if (!file) q_fail("Que C runtime error: write! failed"); size_t len = strlen(contents); if (fwrite(contents, 1, len, file) != len || fclose(file) != 0) q_fail("Que C runtime error: write! failed"); free(contents); return 0; }
+static int32_t q_print_text(int32_t text) { char *contents = q_text_utf8(text); fputs(contents, stdout); free(contents); return 0; }
+static int32_t q_clear(void) { fputs("\033[2J\033[H", stdout); return 0; }
+static int32_t q_time_now(void) { return (int32_t)time(NULL); }
+             static int32_t q_random_now(void) { return (int32_t)rand(); }
+
+             static uint32_t q_hash_mix(uint32_t hash, uint32_t value) { hash ^= value; return hash * UINT32_C(16777619); }
+             static int32_t q_table_hash_i32(int32_t key, int32_t capacity) { if (capacity <= 0) q_fail("Que C runtime error: invalid table capacity"); return (int32_t)((uint32_t)key % (uint32_t)capacity); }
+             static int32_t q_table_equal_i32(int32_t left, int32_t right) { return left == right; }
+             static int32_t q_table_equal_ref(int32_t left, int32_t right) {
+               if (left == right) return 1;
+               q_vec *a = q_vec_at(left), *b = q_vec_at(right);
+               if (a->len != b->len || a->elem_refs != b->elem_refs || a->ref_mask != b->ref_mask) return 0;
+               for (int32_t i = 0; i < a->len; i++) {
+                 int refs = a->elem_refs || (i < 64 && (a->ref_mask & (UINT64_C(1) << i)));
+                 if (refs ? !q_table_equal_ref(a->data[i], b->data[i]) : a->data[i] != b->data[i]) return 0;
+               }
+               return 1;
+             }
+             static uint32_t q_table_hash_ref_inner(int32_t handle) {
+               q_vec *value = q_vec_at(handle); uint32_t hash = q_hash_mix(UINT32_C(2166136261), (uint32_t)value->len);
+               hash = q_hash_mix(hash, value->elem_refs); hash = q_hash_mix(hash, (uint32_t)value->ref_mask); hash = q_hash_mix(hash, (uint32_t)(value->ref_mask >> 32));
+               for (int32_t i = 0; i < value->len; i++) { int refs = value->elem_refs || (i < 64 && (value->ref_mask & (UINT64_C(1) << i))); hash = q_hash_mix(hash, refs ? q_table_hash_ref_inner(value->data[i]) : (uint32_t)value->data[i]); }
+               return hash;
+             }
+             static int32_t q_table_hash_ref(int32_t key, int32_t capacity) { if (capacity <= 0) q_fail("Que C runtime error: invalid table capacity"); return (int32_t)(q_table_hash_ref_inner(key) % (uint32_t)capacity); }
+
+"#,
         );
 
         for c_name in self.globals.values() {
@@ -1513,6 +1691,7 @@ impl Emitter {
     ) -> Result<String, String> {
         match typ {
             Type::Int => Ok(format!("{}printf(\"%d\", (int)({value}));\n", pad(indent))),
+            Type::Dec => Ok(format!("{}q_print_dec({value});\n", pad(indent))),
             Type::Bool => Ok(format!(
                 "{}fputs(({}) ? \"true\" : \"false\", stdout);\n",
                 pad(indent),
@@ -1523,6 +1702,12 @@ impl Emitter {
                 pad(indent)
             )),
             Type::Unit => Ok(format!("{}fputs(\"()\", stdout);\n", pad(indent))),
+            // Que strings are `[Char]`, and the portable runners write a
+            // top-level character vector as text rather than a debug vector
+            // rendering. Keep Direct-C's command-line result contract alike.
+            Type::List(element) if matches!(element.as_ref(), Type::Char) => {
+                Ok(format!("{}q_print_text({value});\n", pad(indent)))
+            }
             Type::List(element) => self.emit_print_vector(element, value, indent, "[", "]"),
             Type::Tuple(elements) => self.emit_print_tuple(elements, value, indent, "{ ", " }"),
             Type::Record(record) => {
@@ -1552,7 +1737,7 @@ impl Emitter {
                 Ok(out)
             }
             Type::Enum(enum_type) => self.emit_print_enum(enum_type, value, indent),
-            Type::Var(_) | Type::Dec | Type::Function(_, _) => Err(format!(
+            Type::Var(_) | Type::Function(_, _) => Err(format!(
                 "direct C backend: result printing is not implemented for type '{typ}'"
             )),
         }
@@ -1756,6 +1941,16 @@ impl Emitter {
             .unwrap_or(true)
     }
 
+    fn table_key_refs_for(&self, expression: &Expression) -> bool {
+        self.table_key_refs_expressions
+            .get(&expression.to_lisp())
+            .copied()
+            // Typed collection keys should always have a fact.  If an
+            // optimizer-created occurrence lacks one, retain the safer
+            // managed interpretation instead of treating a handle as Int.
+            .unwrap_or(true)
+    }
+
     fn emit_while(
         &mut self,
         expression: &Expression,
@@ -1864,10 +2059,7 @@ impl Emitter {
     fn emit_value(&mut self, expression: &Expression, env: &mut Env) -> Result<String, String> {
         match expression {
             Expression::Int(value) => Ok(int_literal(*value)),
-            Expression::Dec(value) => Err(format!(
-                "direct C backend: Dec literal '{}' is not supported in the first scalar slice",
-                value
-            )),
+            Expression::Dec(value) => Ok(int_literal(decimal_literal_i32(*value)?)),
             Expression::Word(word) => match word.as_str() {
                 "true" => Ok("1".into()),
                 "false" | "nil" => Ok("0".into()),
@@ -1925,6 +2117,15 @@ impl Emitter {
                 .first()
                 .map(|value| self.emit_value(value, env))
                 .unwrap_or_else(|| Ok("0".into())),
+            "Int->Dec" => self.emit_unary_call("q_dec_from_int", args, env),
+            "Dec->Int" => self.emit_unary_call("q_dec_to_int", args, env),
+            "print!" => self.emit_unary_call("q_print_text", args, env),
+            "read!" => self.emit_unary_call("q_read_file", args, env),
+            "write!" => self.emit_binary("q_write_file", args, env),
+            "stdin!" => self.emit_zero_arg_call("q_read_stdin", args),
+            "clear!" => self.emit_zero_arg_call("q_clear", args),
+            "time!" => self.emit_zero_arg_call("q_time_now", args),
+            "random!" => self.emit_zero_arg_call("q_random_now", args),
             "if" => {
                 if args.len() != 3 {
                     return Err("direct C backend: if expects three operands".into());
@@ -1948,6 +2149,11 @@ impl Emitter {
             "*" | "*#" => self.emit_fold("q_mul", args, env, 1),
             "/" | "/#" => self.emit_binary("q_div", args, env),
             "%" => self.emit_binary("q_mod", args, env),
+            "+." => self.emit_fold("q_add", args, env, 0),
+            "-." => self.emit_sub(args, env),
+            "*." => self.emit_fold("q_dec_mul", args, env, 1),
+            "/." => self.emit_binary("q_dec_div", args, env),
+            "%." => self.emit_binary("q_dec_mod", args, env),
             "<<" => self.emit_binary("q_shl", args, env),
             ">>" => self.emit_binary("q_shr", args, env),
             "&" => self.emit_binary("q_and", args, env),
@@ -1956,10 +2162,15 @@ impl Emitter {
             // Int, Bool, and Char are all represented as i32 in the direct-C
             // ABI. Their equality operators therefore lower identically.
             "=" | "=?" | "=#" => self.emit_compare("==", args, env),
+            "=." => self.emit_compare("==", args, env),
             "<" | "<#" => self.emit_compare("<", args, env),
             "<=" | "<=#" => self.emit_compare("<=", args, env),
             ">" | ">#" => self.emit_compare(">", args, env),
             ">=" | ">=#" => self.emit_compare(">=", args, env),
+            "<." => self.emit_compare("<", args, env),
+            "<=." => self.emit_compare("<=", args, env),
+            ">." => self.emit_compare(">", args, env),
+            ">=." => self.emit_compare(">=", args, env),
             "not" => self.emit_unary("!", args, env),
             "and" => self.emit_boolean_fold("&&", args, env, 1),
             "or" => self.emit_boolean_fold("||", args, env, 0),
@@ -1978,7 +2189,8 @@ impl Emitter {
             {
                 self.emit_record_accessor(name, args, env)
             }
-            "vector" => self.emit_vector(&Expression::Apply(items.to_vec()), args, env),
+            "vector" | "string" => self.emit_vector(&Expression::Apply(items.to_vec()), args, env),
+            "cons" => self.emit_vector_concat(&Expression::Apply(items.to_vec()), args, env),
             "tuple" => self.emit_tuple(&Expression::Apply(items.to_vec()), args, env),
             "__vec_new_zeroed_i32" => self.emit_unary_call("q_vec_new_zeroed", args, env),
             "__vec_new_uninit_i32" => self.emit_unary_call("q_vec_new_uninit", args, env),
@@ -2008,16 +2220,31 @@ impl Emitter {
             "capacity!" => self.emit_binary_reversed("q_vec_capacity", args, env),
             "empty!" => self.emit_unary_call("q_vec_empty", args, env),
             "car" => self.emit_vector_car(args, env),
+            "__table-key-hash" => {
+                let function = if self.table_key_refs_for(&Expression::Apply(items.to_vec())) {
+                    "q_table_hash_ref"
+                } else {
+                    "q_table_hash_i32"
+                };
+                self.emit_binary(function, args, env)
+            }
+            "__table-key-equal?" => {
+                let function = if self.table_key_refs_for(&Expression::Apply(items.to_vec())) {
+                    "q_table_equal_ref"
+                } else {
+                    "q_table_equal_i32"
+                };
+                self.emit_binary(function, args, env)
+            }
             // Destructuring `{ first second }` is lowered by the front end to
             // `fst`/`snd`. Tuples share the product-vector representation
             // already used by records and boxed enums, so field reads need no
             // additional runtime representation.
             "fst" => self.emit_unary_call_with_const("q_vec_get", args, env, 0),
             "snd" => self.emit_unary_call_with_const("q_vec_get", args, env, 1),
-            "string" | "cdr" => Err(format!(
-                "direct C backend: '{}' needs the managed-value runtime and is not supported yet",
-                head
-            )),
+            // `cdr` is public/data-last: `(cdr start xs)`.  The C primitive
+            // receives the vector first like the rest of the runtime.
+            "cdr" => self.emit_binary_reversed("q_vec_cdr", args, env),
             name => {
                 let c_name = self.c_functions.get(name).cloned().ok_or_else(|| {
                     format!("direct C backend: unsupported operation or call '{}'; only direct scalar functions are supported", name)
@@ -2614,6 +2841,15 @@ impl Emitter {
         Ok(format!("{function}({})", self.emit_value(&args[0], env)?))
     }
 
+    fn emit_zero_arg_call(&self, function: &str, args: &[Expression]) -> Result<String, String> {
+        if !args.is_empty() {
+            return Err(format!(
+                "direct C backend: '{function}' expects no operands"
+            ));
+        }
+        Ok(format!("{function}()"))
+    }
+
     fn emit_unary_call_with_const(
         &mut self,
         function: &str,
@@ -2694,6 +2930,37 @@ impl Emitter {
         }
         out.push_str(&format!("{handle}; }})"));
         Ok(out)
+    }
+
+    fn emit_vector_concat(
+        &mut self,
+        expression: &Expression,
+        args: &[Expression],
+        env: &mut Env,
+    ) -> Result<String, String> {
+        if args.len() != 2 {
+            return Err("direct C backend: 'cons' expects two vectors".into());
+        }
+        // This lookup also checks that the optimized typed form establishes a
+        // homogeneous list result.  q_vec_concat uses that same element kind
+        // to retain any managed elements it carries.
+        let _element_refs = self.vector_element_refs_for(expression);
+        let left = self.emit_value(&args[0], env)?;
+        let right = self.emit_value(&args[1], env)?;
+        let left_local = self.fresh_local("cons_left");
+        let right_local = self.fresh_local("cons_right");
+        let out_local = self.fresh_local("cons");
+        let release_left = self
+            .is_fresh_managed(&args[0], env)
+            .then(|| format!("q_vec_release({left_local}); "))
+            .unwrap_or_default();
+        let release_right = self
+            .is_fresh_managed(&args[1], env)
+            .then(|| format!("q_vec_release({right_local}); "))
+            .unwrap_or_default();
+        Ok(format!(
+            "({{ int32_t {left_local} = {left}; int32_t {right_local} = {right}; int32_t {out_local} = q_vec_concat({left_local}, {right_local}); {release_left}{release_right}{out_local}; }})"
+        ))
     }
 
     fn emit_record_constructor(
@@ -3190,6 +3457,7 @@ mod tests {
             binding_managed_expressions: HashMap::new(),
             vector_element_refs_expressions: HashMap::new(),
             tuple_field_refs_expressions: HashMap::new(),
+            table_key_refs_expressions: HashMap::new(),
             binding_types: HashMap::new(),
             local_id: 0,
         };
@@ -3268,6 +3536,7 @@ mod tests {
             binding_managed_expressions: HashMap::new(),
             vector_element_refs_expressions: HashMap::new(),
             tuple_field_refs_expressions: HashMap::new(),
+            table_key_refs_expressions: HashMap::new(),
             binding_types: HashMap::new(),
             local_id: 0,
         };
@@ -3300,6 +3569,48 @@ mod tests {
         let record = compile("(do (record Point x Int y Int) (Point 3 4))");
         assert!(record.contains("Point{ "), "{record}");
         assert!(record.contains("fputs(\"x \", stdout)"), "{record}");
+    }
+
+    #[test]
+    fn direct_c_lowers_quoted_strings_as_scalar_char_vectors() {
+        let source = crate::parser::build("\"123\"").unwrap();
+        let (_, typed) = crate::infer::infer_with_builtins_typed(
+            &source,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .unwrap();
+        let c = compile_program_to_c_typed(&typed).unwrap();
+        // A source string must not take a separate unsupported path: it is
+        // the normal scalar `[Char]` representation used by library helpers
+        // such as String->Integer.
+        assert!(c.contains("q_vec_new_cap(3)"), "{c}");
+        assert!(c.contains("q_vec_push_i32"), "{c}");
+    }
+
+    #[test]
+    fn direct_c_lowers_cdr_to_an_owning_vector_tail() {
+        let source = crate::parser::build("(cdr 1 [1 2 3])").unwrap();
+        let (_, typed) = crate::infer::infer_with_builtins_typed(
+            &source,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .unwrap();
+        let c = compile_program_to_c_typed(&typed).unwrap();
+        assert!(c.contains("static int32_t q_vec_cdr("), "{c}");
+        assert!(c.contains("q_vec_cdr("), "{c}");
+    }
+
+    #[test]
+    fn direct_c_lowers_cons_as_typed_vector_concatenation() {
+        let source = crate::parser::build("(cons [1] [2 3])").unwrap();
+        let (_, typed) = crate::infer::infer_with_builtins_typed(
+            &source,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .unwrap();
+        let c = compile_program_to_c_typed(&typed).unwrap();
+        assert!(c.contains("static int32_t q_vec_concat("), "{c}");
+        assert!(c.contains("q_vec_concat("), "{c}");
     }
 
     #[test]

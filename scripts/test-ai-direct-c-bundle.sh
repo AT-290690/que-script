@@ -54,5 +54,13 @@ run_case "$root_dir/miscs/ai/direct-c/smoke/shared-vector-return.que" "[13 13 99
 run_case "$root_dir/miscs/ai/direct-c/smoke/shared-enum-return.que" "[13 13 99]" "shared-enum-return"
 run_case "$root_dir/miscs/ai/direct-c/smoke/nested-closure-env.que" "10" "nested-closure-env"
 run_case "$root_dir/miscs/ai/direct-c/smoke/higher-order-curried-closure.que" "7" "higher-order-curried-closure"
+run_case "$root_dir/miscs/ai/direct-c/smoke/string-to-integer.que" "123" "string-to-integer"
+run_case "$root_dir/miscs/ai/direct-c/smoke/cdr-tail.que" "9" "cdr-tail"
+run_case "$root_dir/miscs/ai/direct-c/smoke/string-set.que" "true" "string-set"
+run_case "$root_dir/miscs/ai/direct-c/smoke/decimal.que" "6" "decimal"
+run_case "$root_dir/miscs/ai/direct-c/smoke/structural-table-key.que" "7" "structural-table-key"
+run_case "$root_dir/miscs/ai/direct-c/smoke/host-print.que" "direct-c host output: 42" "host-print"
+run_case "$root_dir/miscs/ai/direct-c/smoke/host-read.que" "123" "host-read"
+run_case "$root_dir/miscs/ai/direct-c/smoke/bigint.que" "1000000000000" "bigint"
 
 echo "direct-C bundle smoke test passed"
