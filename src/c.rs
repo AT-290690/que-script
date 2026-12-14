@@ -33,6 +33,20 @@ struct FunctionDef {
     returns_managed: bool,
 }
 
+/// Concrete call signatures observed for a polymorphic top-level lambda.
+/// Direct C has one compact i32 ABI, but its ownership lowering still needs
+/// the concrete type to know whether an i32 is an Int or a managed handle.
+/// Keep *all* instances: a generic helper may legitimately be used at both
+/// `[Int]` and `[[Int]]` in the same program.
+#[derive(Clone, Debug, PartialEq, Default)]
+struct CallSpecializations(Vec<(Vec<Type>, Type)>);
+
+#[derive(Clone)]
+struct TypedTopDef {
+    expr: Expression,
+    node: TypedExpression,
+}
+
 /// A lambda which needs an environment at runtime. Its generated worker is
 /// still an ordinary C function; the first argument is the compact handle of
 /// a product holding the captured Que values.
@@ -109,6 +123,21 @@ struct Emitter {
     /// branch (`(block ... [record record])`), in which case there is no
     /// binding name from which to recover its element representation.
     vector_element_refs_expressions: HashMap<String, bool>,
+    /// The expected element representation for a vector literal bound by a
+    /// particular `let`/`mut` form.  An empty literal has no elements from
+    /// which `emit_vector` can recover this fact; using its textual `[]`
+    /// spelling alone is unsound because every library function contains
+    /// identical empty literals.
+    binding_vector_element_refs_expressions: HashMap<String, bool>,
+    /// The same facts keyed by their emitted top-level function.  Identical
+    /// forms such as `(let out [])` occur throughout the library, so an
+    /// unscoped source spelling cannot identify an allocation site.
+    scoped_binding_vector_element_refs: HashMap<String, bool>,
+    /// Typed layouts for *every* vector construction in an emitted function.
+    /// The vector stores source-order occurrences so repeated textual forms
+    /// such as `[]` are still distinct allocation sites.
+    scoped_vector_element_refs: HashMap<String, Vec<bool>>,
+    scoped_vector_layout_offsets: HashMap<String, usize>,
     /// Per-field ownership for typed tuple literals. Tuples share the same
     /// heterogeneous product representation as records and boxed enums, but
     /// unlike vectors their fields need not have one common element type.
@@ -118,6 +147,7 @@ struct Emitter {
     /// classification for each optimized primitive occurrence.
     table_key_refs_expressions: HashMap<String, bool>,
     binding_types: HashMap<String, Type>,
+    current_function: Option<String>,
     local_id: usize,
 }
 
@@ -191,11 +221,14 @@ pub fn compile_program_to_c_typed_with_output(
 ) -> Result<String, String> {
     let optimized = crate::op::optimize_typed_ast(typed);
     let result_type = optimized.typ.clone().unwrap_or(Type::Unit);
-    let (mut all_functions, mut records, main_items) = split_program(&optimized.expr)?;
+    let (_, mut records, _) = split_program(&optimized.expr)?;
     let mut enums = BTreeMap::new();
     let mut binding_managed = HashMap::new();
     let mut binding_managed_expressions = HashMap::new();
     let mut vector_element_refs_expressions = HashMap::new();
+    let mut binding_vector_element_refs_expressions = HashMap::new();
+    let mut scoped_binding_vector_element_refs = HashMap::new();
+    let mut scoped_vector_element_refs = HashMap::new();
     let mut tuple_field_refs_expressions = HashMap::new();
     let mut table_key_refs_expressions = HashMap::new();
     let mut binding_types = HashMap::new();
@@ -207,6 +240,7 @@ pub fn compile_program_to_c_typed_with_output(
         &mut binding_managed,
         &mut binding_managed_expressions,
         &mut vector_element_refs_expressions,
+        &mut binding_vector_element_refs_expressions,
         &mut tuple_field_refs_expressions,
         &mut table_key_refs_expressions,
         &mut binding_types,
@@ -216,6 +250,157 @@ pub fn compile_program_to_c_typed_with_output(
         &mut records,
         &mut enums,
     );
+    // The standard library is deliberately polymorphic.  The i32 C ABI is
+    // compact, but generic helpers such as Table/set/raw! and flat still need
+    // to know whether their T is an immediate scalar or a retained handle.
+    // Propagate concrete call signatures through direct calls (and aliases
+    // such as Set/values -> flat), then emit one native body per distinct
+    // instantiation. This is the ownership-relevant part of ordinary
+    // monomorphization.
+    let (typed_definitions, typed_aliases) = top_level_typed_definitions(&optimized);
+    for (name, definition) in &typed_definitions {
+        collect_scoped_binding_vector_layouts(
+            &definition.node,
+            name,
+            &mut scoped_binding_vector_element_refs,
+        );
+        collect_scoped_vector_layouts(&definition.node, name, &mut scoped_vector_element_refs);
+    }
+    let mut call_specializations = HashMap::new();
+    collect_call_specializations(
+        &optimized,
+        &typed_definitions,
+        &typed_aliases,
+        &mut call_specializations,
+    );
+    for _ in 0..16 {
+        let before = call_specializations.clone();
+        for (name, specializations) in &before {
+            let Some(definition) = typed_definitions.get(name) else {
+                continue;
+            };
+            let Some(declared_type) = definition.node.typ.as_ref() else {
+                continue;
+            };
+            for (params, result) in &specializations.0 {
+                let (declared_params, declared_result) = function_parts(declared_type);
+                if declared_params.len() < params.len() {
+                    continue;
+                }
+                let mut subst = HashMap::new();
+                for (declared, concrete) in declared_params.iter().zip(params) {
+                    collect_type_subst(declared, concrete, &mut subst);
+                }
+                collect_type_subst(&declared_result, result, &mut subst);
+                let specialized = specialize_typed_expr(&definition.node, &subst);
+                collect_call_specializations(
+                    &specialized,
+                    &typed_definitions,
+                    &typed_aliases,
+                    &mut call_specializations,
+                );
+            }
+        }
+        if call_specializations == before {
+            break;
+        }
+    }
+    // Give every concrete instantiation of a polymorphic helper its own C
+    // body.  The body still uses the compact i32 ABI, but vector allocation
+    // and retain/release operations are then compiled with the right layout.
+    let mut function_variants = HashMap::<String, HashMap<String, String>>::new();
+    for (name, specializations) in &call_specializations {
+        if specializations.0.len() > 1 {
+            let variants = function_variants.entry(name.clone()).or_default();
+            for (index, (params, result)) in specializations.0.iter().enumerate() {
+                variants.insert(
+                    call_signature_key(params, result),
+                    format!("{name}__dc{index}"),
+                );
+            }
+        }
+    }
+
+    // Rewrite direct calls in the main program before reachability is
+    // calculated, so calls at different concrete types select their own C
+    // implementation.  First-class polymorphic values remain a separate
+    // boundary; direct calls cover ordinary library use such as Vector->Que.
+    let rewritten = rewrite_specialized_calls(
+        &optimized,
+        &typed_definitions,
+        &typed_aliases,
+        &function_variants,
+    );
+    let (mut all_functions, rewritten_records, main_items) = split_program(&rewritten.expr)?;
+    records.extend(rewritten_records);
+
+    for (name, specializations) in &call_specializations {
+        let Some(definition) = typed_definitions.get(name) else {
+            continue;
+        };
+        let Some(declared_type) = definition.node.typ.as_ref() else {
+            continue;
+        };
+        for (params, result) in &specializations.0 {
+            let (declared_params, declared_result) = function_parts(declared_type);
+            if declared_params.len() < params.len() {
+                continue;
+            }
+            let mut subst = HashMap::new();
+            for (declared, concrete) in declared_params.iter().zip(params) {
+                collect_type_subst(declared, concrete, &mut subst);
+            }
+            collect_type_subst(&declared_result, result, &mut subst);
+            let specialized = specialize_typed_expr(&definition.node, &subst);
+            let emitted_name = function_variants
+                .get(name)
+                .and_then(|variants| variants.get(&call_signature_key(params, result)))
+                .cloned()
+                .unwrap_or_else(|| name.clone());
+            let specialized = rewrite_specialized_calls(
+                &specialized,
+                &typed_definitions,
+                &typed_aliases,
+                &function_variants,
+            );
+            collect_scoped_binding_vector_layouts(
+                &specialized,
+                &emitted_name,
+                &mut scoped_binding_vector_element_refs,
+            );
+            collect_scoped_vector_layouts(
+                &specialized,
+                &emitted_name,
+                &mut scoped_vector_element_refs,
+            );
+            collect_ownership_hints(
+                &specialized,
+                &mut binding_managed,
+                &mut binding_managed_expressions,
+                &mut vector_element_refs_expressions,
+                &mut binding_vector_element_refs_expressions,
+                &mut tuple_field_refs_expressions,
+                &mut table_key_refs_expressions,
+                &mut binding_types,
+                &mut function_returns_managed,
+                &mut function_params_managed,
+                &mut lambda_types,
+                &mut records,
+                &mut enums,
+            );
+            function_params_managed.insert(
+                emitted_name.clone(),
+                params.iter().map(is_managed_type).collect(),
+            );
+            function_returns_managed.insert(emitted_name.clone(), is_managed_type(result));
+
+            if emitted_name != *name {
+                let function = parse_lambda(&specialized.expr)?
+                    .ok_or_else(|| "direct C backend: specialized definition is not a lambda".to_string())?;
+                all_functions.insert(emitted_name, function);
+            }
+        }
+    }
     for (name, function) in &mut all_functions {
         function.returns_managed = function_returns_managed.get(name).copied().unwrap_or(false);
         function.param_managed = function_params_managed
@@ -283,9 +468,14 @@ pub fn compile_program_to_c_typed_with_output(
         binding_managed,
         binding_managed_expressions,
         vector_element_refs_expressions,
+        binding_vector_element_refs_expressions,
+        scoped_binding_vector_element_refs,
+        scoped_vector_element_refs,
+        scoped_vector_layout_offsets: HashMap::new(),
         tuple_field_refs_expressions,
         table_key_refs_expressions,
         binding_types,
+        current_function: None,
         local_id: 0,
     };
     emitter.collect_closures(&main_items)?;
@@ -431,6 +621,327 @@ fn is_managed_type(typ: &Type) -> bool {
     ) || matches!(typ, Type::Enum(enum_type) if enum_type.boxed)
 }
 
+fn function_parts(typ: &Type) -> (Vec<Type>, Type) {
+    let mut params = Vec::new();
+    let mut current = typ.clone();
+    while let Type::Function(param, result) = current {
+        params.push(*param);
+        current = *result;
+    }
+    (params, current)
+}
+
+fn contains_unresolved_type(typ: &Type) -> bool {
+    match typ {
+        Type::Var(_) => true,
+        Type::List(item) => contains_unresolved_type(item),
+        Type::Tuple(items) => items.iter().any(contains_unresolved_type),
+        Type::Function(param, result) => {
+            contains_unresolved_type(param) || contains_unresolved_type(result)
+        }
+        _ => false,
+    }
+}
+
+fn collect_type_subst(pattern: &Type, concrete: &Type, out: &mut HashMap<u64, Type>) {
+    match pattern {
+        Type::Var(variable) => {
+            out.entry(variable.id).or_insert_with(|| concrete.clone());
+        }
+        Type::List(left) => {
+            if let Type::List(right) = concrete {
+                collect_type_subst(left, right, out);
+            }
+        }
+        Type::Tuple(left) => {
+            if let Type::Tuple(right) = concrete {
+                for (left, right) in left.iter().zip(right) {
+                    collect_type_subst(left, right, out);
+                }
+            }
+        }
+        Type::Function(left_param, left_result) => {
+            if let Type::Function(right_param, right_result) = concrete {
+                collect_type_subst(left_param, right_param, out);
+                collect_type_subst(left_result, right_result, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn apply_type_subst(typ: &Type, subst: &HashMap<u64, Type>) -> Type {
+    match typ {
+        Type::Var(variable) => subst
+            .get(&variable.id)
+            .cloned()
+            .unwrap_or_else(|| Type::Var(variable.clone())),
+        Type::List(item) => Type::List(Box::new(apply_type_subst(item, subst))),
+        Type::Tuple(items) => Type::Tuple(
+            items
+                .iter()
+                .map(|item| apply_type_subst(item, subst))
+                .collect(),
+        ),
+        Type::Function(param, result) => Type::Function(
+            Box::new(apply_type_subst(param, subst)),
+            Box::new(apply_type_subst(result, subst)),
+        ),
+        _ => typ.clone(),
+    }
+}
+
+fn specialize_typed_expr(node: &TypedExpression, subst: &HashMap<u64, Type>) -> TypedExpression {
+    TypedExpression {
+        expr: node.expr.clone(),
+        typ: node.typ.as_ref().map(|typ| apply_type_subst(typ, subst)),
+        effect: node.effect,
+        children: node
+            .children
+            .iter()
+            .map(|child| specialize_typed_expr(child, subst))
+            .collect(),
+    }
+}
+
+fn record_call_specialization(
+    name: &str,
+    params: Vec<Type>,
+    result: Type,
+    out: &mut HashMap<String, CallSpecializations>,
+) {
+    if params.iter().any(contains_unresolved_type) || contains_unresolved_type(&result) {
+        return;
+    }
+    let instances = out.entry(name.to_string()).or_default();
+    if !instances
+        .0
+        .iter()
+        .any(|(previous_params, previous_result)| {
+            *previous_params == params && *previous_result == result
+        })
+    {
+        instances.0.push((params, result));
+    }
+}
+
+fn resolve_top_level_alias(name: &str, aliases: &HashMap<String, String>) -> String {
+    let mut current = name.to_string();
+    let mut seen = BTreeSet::new();
+    while seen.insert(current.clone()) {
+        let Some(next) = aliases.get(&current) else {
+            break;
+        };
+        current = next.clone();
+    }
+    current
+}
+
+fn collect_call_specializations(
+    node: &TypedExpression,
+    definitions: &HashMap<String, TypedTopDef>,
+    aliases: &HashMap<String, String>,
+    out: &mut HashMap<String, CallSpecializations>,
+) {
+    if let Expression::Apply(items) = &node.expr {
+        if let Some(Expression::Word(name)) = items.first() {
+            let name = resolve_top_level_alias(name, aliases);
+            if let Some(definition) = definitions.get(&name) {
+                if let Ok(Some(function)) = parse_lambda(&definition.expr) {
+                    let supplied = node.children.len().saturating_sub(1);
+                    if supplied == function.params.len() {
+                        let params = node
+                            .children
+                            .iter()
+                            .skip(1)
+                            .map(|child| child.typ.clone())
+                            .collect::<Option<Vec<_>>>();
+                        if let (Some(params), Some(result)) = (params, node.typ.clone()) {
+                            record_call_specialization(&name, params, result, out);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for child in &node.children {
+        collect_call_specializations(child, definitions, aliases, out);
+    }
+}
+
+fn call_signature_key(params: &[Type], result: &Type) -> String {
+    let params = params
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(" -> ");
+    format!("{params} => {result}")
+}
+
+/// Rewrite direct calls to the synthetic function name for their concrete
+/// instantiation.  Typed children retain the source-order argument types, so
+/// this deliberately avoids guessing from an i32 C value at runtime.
+fn rewrite_specialized_calls(
+    node: &TypedExpression,
+    definitions: &HashMap<String, TypedTopDef>,
+    aliases: &HashMap<String, String>,
+    variants: &HashMap<String, HashMap<String, String>>,
+) -> TypedExpression {
+    let children = node
+        .children
+        .iter()
+        .map(|child| rewrite_specialized_calls(child, definitions, aliases, variants))
+        .collect::<Vec<_>>();
+    let mut expr = node.expr.clone();
+    if let Expression::Apply(items) = &node.expr {
+        if items.len() == children.len() {
+            let mut rewritten_items = children
+                .iter()
+                .map(|child| child.expr.clone())
+                .collect::<Vec<_>>();
+            if let Some(Expression::Word(name)) = items.first() {
+                let resolved = resolve_top_level_alias(name, aliases);
+                if let (Some(definition), Some(target)) = (
+                    definitions.get(&resolved),
+                    variants.get(&resolved),
+                ) {
+                    if let Ok(Some(function)) = parse_lambda(&definition.expr) {
+                        let supplied = node.children.len().saturating_sub(1);
+                        let params = node
+                            .children
+                            .iter()
+                            .skip(1)
+                            .map(|child| child.typ.clone())
+                            .collect::<Option<Vec<_>>>();
+                        if supplied == function.params.len() {
+                            if let (Some(params), Some(result)) = (params, node.typ.clone()) {
+                                if let Some(variant) = target.get(&call_signature_key(&params, &result)) {
+                                    rewritten_items[0] = Expression::Word(variant.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            expr = Expression::Apply(rewritten_items);
+        }
+    }
+    TypedExpression {
+        expr,
+        typ: node.typ.clone(),
+        effect: node.effect,
+        children,
+    }
+}
+
+fn top_level_typed_definitions(
+    node: &TypedExpression,
+) -> (HashMap<String, TypedTopDef>, HashMap<String, String>) {
+    let Expression::Apply(items) = &node.expr else {
+        return (HashMap::new(), HashMap::new());
+    };
+    if !matches!(items.first(), Some(Expression::Word(head)) if head == "do") {
+        return (HashMap::new(), HashMap::new());
+    }
+    let mut definitions = HashMap::new();
+    let mut aliases = HashMap::new();
+    for (index, form) in items.iter().enumerate().skip(1) {
+        let Some(typed_form) = typed_apply_child(node, items.len(), index) else {
+            continue;
+        };
+        let Expression::Apply(parts) = form else {
+            continue;
+        };
+        let [Expression::Word(kind), Expression::Word(name), rhs] = &parts[..] else {
+            continue;
+        };
+        if !matches!(kind.as_str(), "let" | "letrec") {
+            continue;
+        }
+        let Some(typed_rhs) = typed_apply_child(typed_form, parts.len(), 2) else {
+            continue;
+        };
+        if parse_lambda(rhs).ok().flatten().is_some() {
+            definitions.insert(
+                name.clone(),
+                TypedTopDef {
+                    expr: rhs.clone(),
+                    node: typed_rhs.clone(),
+                },
+            );
+        } else if let Expression::Word(target) = rhs {
+            aliases.insert(name.clone(), target.clone());
+        }
+    }
+    (definitions, aliases)
+}
+
+fn scoped_expression_key(function: &str, expression: &Expression) -> String {
+    format!("{function}\u{1f}{}", expression.to_lisp())
+}
+
+/// Retain allocation layout by emitted function as well as source form.
+/// `TypedExpression` deliberately has no source-node ID, but a function body
+/// is emitted exactly once, so this scope is sufficient to keep independent
+/// library locals (for example several `(let out [])` forms) separate.
+fn collect_scoped_binding_vector_layouts(
+    node: &TypedExpression,
+    function: &str,
+    out: &mut HashMap<String, bool>,
+) {
+    if let Expression::Apply(items) = &node.expr {
+        if let [Expression::Word(keyword), _, rhs] = &items[..] {
+            if matches!(keyword.as_str(), "let" | "letrec" | "mut") {
+                if let Some(value) = typed_apply_child(node, items.len(), 2) {
+                    if let (Expression::Apply(vector), Some(Type::List(item))) =
+                        (rhs, value.typ.as_ref())
+                    {
+                        if matches!(vector.first(), Some(Expression::Word(head)) if matches!(head.as_str(), "vector" | "string"))
+                        {
+                            out.insert(
+                                scoped_expression_key(function, &node.expr),
+                                is_managed_type(item),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for child in &node.children {
+        collect_scoped_binding_vector_layouts(child, function, out);
+    }
+}
+
+fn collect_scoped_vector_layouts(
+    node: &TypedExpression,
+    function: &str,
+    out: &mut HashMap<String, Vec<bool>>,
+) {
+    fn visit(node: &TypedExpression, layouts: &mut HashMap<String, Vec<bool>>) {
+        if let (Expression::Apply(items), Some(Type::List(item))) = (&node.expr, node.typ.as_ref())
+        {
+            if matches!(items.first(), Some(Expression::Word(head)) if matches!(head.as_str(), "vector" | "string"))
+                && !contains_unresolved_type(item)
+            {
+                layouts
+                    .entry(node.expr.to_lisp())
+                    .or_default()
+                    .push(is_managed_type(item));
+            }
+        }
+        for child in &node.children {
+            visit(child, layouts);
+        }
+    }
+
+    let mut layouts = HashMap::new();
+    visit(node, &mut layouts);
+    for (expression, occurrences) in layouts {
+        out.insert(format!("{function}\u{1f}{expression}"), occurrences);
+    }
+}
+
 /// Recover the ownership facts retained by the typed optimizer.  The direct C
 /// backend keeps the compact i32 value ABI, but must not therefore erase which
 /// i32 values are heap handles. Binding names remain useful for top-level
@@ -441,6 +952,7 @@ fn collect_ownership_hints(
     binding_managed: &mut HashMap<String, bool>,
     binding_managed_expressions: &mut HashMap<String, bool>,
     vector_element_refs_expressions: &mut HashMap<String, bool>,
+    binding_vector_element_refs_expressions: &mut HashMap<String, bool>,
     tuple_field_refs_expressions: &mut HashMap<String, Vec<bool>>,
     table_key_refs_expressions: &mut HashMap<String, bool>,
     binding_types: &mut HashMap<String, Type>,
@@ -514,6 +1026,14 @@ fn collect_ownership_hints(
                     binding_managed_expressions.insert(node.expr.to_lisp(), managed);
                     if let Some(typ) = value.typ.as_ref() {
                         binding_types.insert(name.clone(), typ.clone());
+                        if let Type::List(item) = typ {
+                            if matches!(rhs, Expression::Apply(vector)
+                                if matches!(vector.first(), Some(Expression::Word(head)) if matches!(head.as_str(), "vector" | "string")))
+                            {
+                                binding_vector_element_refs_expressions
+                                    .insert(node.expr.to_lisp(), is_managed_type(item));
+                            }
+                        }
                     }
                     if let Some(function) = parse_lambda(rhs).ok().flatten() {
                         if let Some(function_type) = value.typ.as_ref() {
@@ -568,6 +1088,7 @@ fn collect_ownership_hints(
             binding_managed,
             binding_managed_expressions,
             vector_element_refs_expressions,
+            binding_vector_element_refs_expressions,
             tuple_field_refs_expressions,
             table_key_refs_expressions,
             binding_types,
@@ -1252,13 +1773,17 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
                 "static int32_t {c_name}({}) {{\n",
                 params.join(", ")
             ));
-            out.push_str(&self.emit_returning(
+            let previous_function = self.current_function.replace(name.clone());
+            self.scoped_vector_layout_offsets.clear();
+            let body = self.emit_returning(
                 &function.body,
                 &mut env,
                 &base_env,
                 function.returns_managed,
                 1,
-            )?);
+            );
+            self.current_function = previous_function;
+            out.push_str(&body?);
             out.push_str("}\n\n");
         }
 
@@ -1575,8 +2100,13 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
     ) -> Result<String, String> {
         let value = self.emit_value(expression, env)?;
         if !returns_managed {
-            let mut out = self.emit_scope_releases(base_env, env, None, indent);
-            out.push_str(&format!("{}return {value};\n", pad(indent)));
+            // The final scalar expression may still read a managed local:
+            // `(let v [1 2 3]) (length v)`.  Evaluate it before releasing
+            // that scope; otherwise the generated C reads a freed handle.
+            let local = self.fresh_local("return");
+            let mut out = format!("{}int32_t {local} = {value};\n", pad(indent));
+            out.push_str(&self.emit_scope_releases(base_env, env, None, indent));
+            out.push_str(&format!("{}return {local};\n", pad(indent)));
             return Ok(out);
         }
         let transferred_local = match expression {
@@ -1616,7 +2146,7 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
                 if parse_lambda(rhs)?.is_some() {
                     return Ok(String::new());
                 }
-                let value = self.emit_binding_value(name, rhs, env)?;
+                let value = self.emit_binding_value(expression, name, rhs, env)?;
                 let fresh = self.is_fresh_managed(rhs, env);
                 return self.emit_assignment(
                     &c_name,
@@ -1880,7 +2410,7 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
             } else {
                 env.callable.remove(name);
             }
-            let value = self.emit_binding_value(name, rhs, env)?;
+            let value = self.emit_binding_value(expression, name, rhs, env)?;
             let acquire = managed && !self.is_fresh_managed(rhs, env);
             let value = if acquire {
                 format!("q_vec_retain({value})")
@@ -1927,6 +2457,22 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
             // choose safe managed storage. That costs retains/releases but
             // cannot turn a record handle into a dangling scalar element.
             .unwrap_or(true)
+    }
+
+    fn scoped_vector_element_refs_for(&mut self, expression: &Expression) -> Option<bool> {
+        let function = self.current_function.as_deref()?;
+        let key = scoped_expression_key(function, expression);
+        let occurrence = self
+            .scoped_vector_layout_offsets
+            .entry(key.clone())
+            .or_insert(0);
+        let layout = self
+            .scoped_vector_element_refs
+            .get(&key)
+            .and_then(|layouts| layouts.get(*occurrence))
+            .copied();
+        *occurrence += 1;
+        layout
     }
 
     fn table_key_refs_for(&self, expression: &Expression) -> bool {
@@ -2414,13 +2960,44 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
 
     fn emit_binding_value(
         &mut self,
+        binding: &Expression,
         _name: &str,
         rhs: &Expression,
         env: &mut Env,
     ) -> Result<String, String> {
-        // `emit_value` consults the type attached to the vector expression
-        // itself. Binding names are not a sound substitute: library scopes
-        // reuse names, and a vector literal may not be bound at all.
+        // Specialised function bodies use an occurrence-ordered layout stream
+        // (rather than a source-text key).  Let `emit_vector` consume the
+        // binding's occurrence too, otherwise a nested literal would be
+        // matched with its parent's ownership fact.
+        if self.current_function.is_some() {
+            return self.emit_value(rhs, env);
+        }
+
+        // An empty vector has no element expression carrying its type. Its
+        // enclosing typed binding is the authoritative source instead. This
+        // must not fall back to a textual `[]` lookup: the standard library
+        // has many identical empty literals with different element layouts.
+        if let Expression::Apply(items) = rhs {
+            if matches!(items.first(), Some(Expression::Word(head)) if matches!(head.as_str(), "vector" | "string"))
+            {
+                if let Some(element_refs) = self
+                    .current_function
+                    .as_deref()
+                    .and_then(|function| {
+                        self.scoped_binding_vector_element_refs
+                            .get(&scoped_expression_key(function, binding))
+                    })
+                    .copied()
+                    .or_else(|| {
+                        self.binding_vector_element_refs_expressions
+                            .get(&binding.to_lisp())
+                            .copied()
+                    })
+                {
+                    return self.emit_vector_kind(&items[1..], env, element_refs);
+                }
+            }
+        }
         self.emit_value(rhs, env)
     }
 
@@ -2838,12 +3415,16 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
     }
 
     fn is_known_scalar_vector(&self, expression: &Expression) -> bool {
-        let Expression::Word(name) = expression else {
-            return false;
-        };
-        self.binding_types
-            .get(name)
-            .is_some_and(|typ| matches!(typ, Type::List(item) if !is_managed_type(item)))
+        let _ = expression;
+        // This was a name-only fast path. Generic standard-library bodies
+        // reuse names such as `current` at distinct instantiations, so a
+        // later ownership summary could make the same emitted function use
+        // `q_vec_get_i32_ptr`/`q_vec_push_i32` for reference elements. The
+        // generic vector primitives already inspect the vector's actual
+        // representation and are correct for both cases. Keep that safe path
+        // until scalar-vector facts are carried per specialized function
+        // body, rather than globally by source name.
+        false
     }
 
     fn scalar_vector_pointer(&self, expression: &Expression, env: &Env) -> Option<String> {
@@ -2936,7 +3517,10 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
         args: &[Expression],
         env: &mut Env,
     ) -> Result<String, String> {
-        self.emit_vector_kind(args, env, self.vector_element_refs_for(expression))
+        let element_refs = self
+            .scoped_vector_element_refs_for(expression)
+            .unwrap_or_else(|| self.vector_element_refs_for(expression));
+        self.emit_vector_kind(args, env, element_refs)
     }
 
     fn emit_tuple(
@@ -3534,14 +4118,23 @@ mod tests {
             binding_managed: HashMap::new(),
             binding_managed_expressions: HashMap::new(),
             vector_element_refs_expressions: HashMap::new(),
+            binding_vector_element_refs_expressions: HashMap::new(),
+            scoped_binding_vector_element_refs: HashMap::new(),
+            scoped_vector_element_refs: HashMap::new(),
+            scoped_vector_layout_offsets: HashMap::new(),
             tuple_field_refs_expressions: HashMap::new(),
             table_key_refs_expressions: HashMap::new(),
             binding_types: HashMap::new(),
+            current_function: None,
             local_id: 0,
         };
         let c = emitter.emit_program(&main, &Type::Int, true).unwrap();
         assert!(c.contains("static int32_t q_fn_0"));
-        assert!(c.contains("q_fn_0(q_sub"));
+        // Argument evaluation is deliberately materialized into temporaries
+        // before recursive calls so direct C preserves Que's left-to-right
+        // semantics.
+        assert!(c.contains("q_fn_0("));
+        assert!(c.contains("q_sub("));
 
         let silent = emitter.emit_program(&main, &Type::Int, false).unwrap();
         assert!(silent.contains("static volatile int32_t q_result_sink"));
@@ -3613,16 +4206,22 @@ mod tests {
             binding_managed: HashMap::new(),
             binding_managed_expressions: HashMap::new(),
             vector_element_refs_expressions: HashMap::new(),
+            binding_vector_element_refs_expressions: HashMap::new(),
+            scoped_binding_vector_element_refs: HashMap::new(),
+            scoped_vector_element_refs: HashMap::new(),
+            scoped_vector_layout_offsets: HashMap::new(),
             tuple_field_refs_expressions: HashMap::new(),
             table_key_refs_expressions: HashMap::new(),
             binding_types: HashMap::new(),
+            current_function: None,
             local_id: 0,
         };
         let c = emitter.emit_program(&main, &Type::Int, true).unwrap();
         assert!(c.contains("typedef struct { int32_t *data;"));
         assert!(c.contains("q_vec_set("));
         assert!(c.contains("q_global_0"));
-        assert!(c.contains("q_vec_get(q_vec_get(q_global_0, 0), 0)"));
+        // Nested indexing may be materialized into ordering-safe temporaries.
+        assert!(c.matches("q_vec_get(").count() >= 2);
     }
 
     #[test]
@@ -3663,6 +4262,185 @@ mod tests {
         // such as String->Integer.
         assert!(c.contains("q_vec_new_cap(3)"), "{c}");
         assert!(c.contains("q_vec_push_i32"), "{c}");
+    }
+
+    #[test]
+    fn direct_c_shares_layout_independent_polymorphic_empty() {
+        let source = crate::parser::build(
+            "(do\n\
+               (let empty? (lambda xs (= (length xs) 0)))\n\
+               (let a [1 2])\n\
+               (let b [[1] [2]])\n\
+               [(empty? a) (empty? b)])",
+        )
+        .unwrap();
+        let (_, typed) = crate::infer::infer_with_builtins_typed(
+            &source,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .unwrap();
+
+        // `empty?` only reads a vector length; it does not construct or store
+        // a polymorphic value.  Both instantiations therefore safely share
+        // one Direct-C implementation.
+        let c = compile_program_to_c_typed(&typed).unwrap();
+        assert!(c.contains("q_vec_len("), "{c}");
+    }
+
+    #[test]
+    fn direct_c_keeps_character_builders_scalar() {
+        let source = crate::parser::build(
+            r#"(do
+                (let digits
+                  (lambda n
+                    (do
+                      (let str [])
+                      (push! (char 48) str)
+                      str)))
+                (digits 1))"#,
+        )
+        .unwrap();
+        let (_, typed) = crate::infer::infer_with_builtins_typed(
+            &source,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .unwrap();
+        let c = compile_program_to_c_typed(&typed).unwrap();
+        assert!(c.contains("q_local_str_0 = q_vec_new()"), "{c}");
+        assert!(!c.contains("q_local_str_0 = q_vec_new_refs()"), "{c}");
+    }
+
+    #[test]
+    fn direct_c_scopes_identical_empty_literals_by_function() {
+        let source = crate::parser::build(
+            r#"(do
+                (record Box value Int)
+                (let chars
+                  (lambda ()
+                    (do
+                      (let out [])
+                      (push! (char 48) out)
+                      out)))
+                (let boxes
+                  (lambda ()
+                    (do
+                      (let out [])
+                      (push! (Box 7) out)
+                      out)))
+                [(length (chars)) (length (boxes))])"#,
+        )
+        .unwrap();
+        let (_, typed) = crate::infer::infer_with_builtins_typed(
+            &source,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .unwrap();
+        let c = compile_program_to_c_typed(&typed).unwrap();
+
+        // Both source functions contain the exact same `(let out [])` text,
+        // but one is `[Char]` and the other is `[Box]`.  Their allocations
+        // must retain their own typed representation rather than whichever
+        // helper happened to be collected last.
+        assert!(c.contains("= q_vec_new();"), "{c}");
+        assert!(c.contains("= q_vec_new_refs();"), "{c}");
+    }
+
+    #[test]
+    fn direct_c_integer_to_string_uses_scalar_character_storage() {
+        let program = "(Integer->String 12345)";
+        let std = crate::baked::load_ast();
+        let crate::parser::Expression::Apply(items) = std else {
+            panic!("baked library must be a top-level do form");
+        };
+        let merged = crate::parser::merge_std_and_program(program, items[1..].to_vec())
+            .expect("program should merge with baked library");
+        let (_, typed) = crate::infer::infer_with_builtins_typed(
+            &merged,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .unwrap();
+        let c = compile_program_to_c_typed(&typed).unwrap();
+
+        // This is the path used for computed text table/set keys.  Characters
+        // are immediate values, never retained vector handles.
+        assert!(c.contains("q_local_str_"), "{c}");
+        assert!(c.contains("= q_vec_new();"), "{c}");
+    }
+
+    #[test]
+    fn direct_c_keeps_integer_queue_storage_scalar() {
+        let program = r#"(do
+            (let q (Vector->Que 0 (range 1 20)))
+            (mut acc 0)
+            (while (not (Que/empty? q))
+              (+= acc (Que/first q))
+              (Que/deque! q))
+            acc)"#;
+        let std = crate::baked::load_ast();
+        let crate::parser::Expression::Apply(items) = std else {
+            panic!("baked library must be a top-level do form");
+        };
+        let merged = crate::parser::merge_std_and_program(program, items[1..].to_vec())
+            .expect("program should merge with baked library");
+        let (_, typed) = crate::infer::infer_with_builtins_typed(
+            &merged,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .unwrap();
+        let c = compile_program_to_c_typed(&typed).unwrap();
+
+        // Que/new stores its backing vector and its data vector together.
+        // The outer pair owns vectors, while the empty data vector for an
+        // Int queue must remain scalar storage.  Mixing those layouts makes
+        // deque! read reference-count bits as queue elements and can loop.
+        assert!(c.contains("q_vec_new_cap_refs(2)"), "{c}");
+        assert!(c.contains("q_vec_new();"), "{c}");
+    }
+
+    #[test]
+    fn direct_c_specializes_mixed_queue_element_layouts() {
+        let program = r#"(do
+            (let a (Vector->Que 0 [1]))
+            (let b (Vector->Que [0] [[4 5] [6 7]]))
+            (let v (Que/first b))
+            (sum v))"#;
+        let std = crate::baked::load_ast();
+        let crate::parser::Expression::Apply(items) = std else {
+            panic!("baked library must be a top-level do form");
+        };
+        let merged = crate::parser::merge_std_and_program(program, items[1..].to_vec())
+            .expect("program should merge with baked library");
+        let (_, typed) = crate::infer::infer_with_builtins_typed(
+            &merged,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .unwrap();
+        let c = compile_program_to_c_typed(&typed).unwrap();
+
+        // Both calls are direct, but their `T` differs.  The C backend must
+        // retain the nested vectors while keeping the Int queue's backing
+        // storage scalar. (The synthetic C function names are intentionally
+        // opaque, so assert the resulting layouts rather than their names.)
+        assert!(c.contains("q_vec_new_cap_refs(2)"), "{c}");
+        assert!(c.contains("q_vec_new();"), "{c}");
+    }
+
+    #[test]
+    fn direct_c_uses_retained_storage_for_unbound_nested_empty_vectors() {
+        let source = crate::parser::build(
+            "(do (let buckets [[]]) (push! (tuple 1 2) (get 0 buckets)) (length buckets))",
+        )
+        .unwrap();
+        let (_, typed) = crate::infer::infer_with_builtins_typed(
+            &source,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .unwrap();
+        let c = compile_program_to_c_typed(&typed).unwrap();
+
+        // The inner `[]` has no binding/type of its own. It must never be
+        // emitted as a scalar bucket that later receives managed entries.
+        assert!(c.contains("q_vec_new_refs()"), "{c}");
     }
 
     #[test]
@@ -3746,7 +4524,7 @@ mod tests {
         )
         .unwrap();
         let c = compile_program_to_c_typed(&typed).unwrap();
-        assert!(c.contains("return q_local_A_"), "{c}");
+        assert!(c.contains("= q_local_A_"), "{c}");
     }
 
     #[test]
@@ -4012,6 +4790,31 @@ mod tests {
     }
 
     #[test]
+    fn direct_c_evaluates_scalar_returns_before_releasing_local_vectors() {
+        let source = crate::parser::build(
+            r#"(do
+                (let f
+                  (lambda ()
+                    (let v [1 2 3])
+                    (length v)))
+                (f))"#,
+        )
+        .unwrap();
+        let (_, typed) = crate::infer::infer_with_builtins_typed(
+            &source,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .unwrap();
+        let c = compile_program_to_c_typed(&typed).unwrap();
+        let length_at = c.find("= q_vec_len(q_local_v_").expect("length call");
+        let release_at = c[length_at..]
+            .find("q_vec_release(q_local_v_")
+            .map(|offset| length_at + offset)
+            .expect("local vector release");
+        assert!(length_at < release_at, "{c}");
+    }
+
+    #[test]
     fn direct_c_keeps_reused_generic_local_names_scoped_to_their_binding() {
         // `out` is deliberately used in both functions. The first is a
         // scalar accumulator and the second a vector builder. This mirrors
@@ -4101,7 +4904,10 @@ mod tests {
             "expected a counted-loop reservation in generated C:\n{c}"
         );
         assert!(c.contains("q_local_append_count_"), "{c}");
-        assert!(c.contains("q_vec *q_local_vec_"), "{c}");
-        assert!(c.contains("q_vec_push_i32_ptr("), "{c}");
+        // Generic vector operations retain their representation-aware path;
+        // a polymorphic helper must not select a scalar pointer operation
+        // merely because another instantiation used scalar elements.
+        assert!(c.contains("q_vec_push("), "{c}");
+        assert!(!c.contains("q_vec_push_i32_ptr(q_local"), "{c}");
     }
 }

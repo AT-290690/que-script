@@ -4,6 +4,24 @@ This Linux x86_64 bundle contains the experimental Que direct-C compiler. It
 does not use Node.js, Wasm, Binaryen, or wasm2c. It does require a host C
 compiler (`clang` or `cc`).
 
+## Using this with ChatGPT or another coding AI
+
+Upload the ZIP unchanged and ask the AI to extract it and read this file
+before use. This is a Linux x86_64 performance bundle, not the portable
+default. Ask the AI to validate a program with `calque-ai-runner.zip` first
+when safety diagnostics or full portable-language behavior matter.
+
+Build a completed Calque program with:
+
+```sh
+sh calque-ai-direct-c.sh program.que build/program
+./build/program/main
+```
+
+The generated `build/program/main.c` is retained for inspection. Direct C uses
+the host's compiler and has no capability sandbox, so it must not be used to
+run untrusted programs.
+
 It includes the matching `que-lib.lisp` standard library. The launcher loads
 that library automatically, so ordinary helpers such as `map`, `filter`,
 `fill`, and `sort` work immediately after extracting the archive. Set
