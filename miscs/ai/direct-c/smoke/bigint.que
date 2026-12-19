@@ -1,0 +1,5 @@
+; BigInt is built from ordinary records and vectors; this checks that the
+; Direct-C backend exercises the existing library rather than a native stub.
+(SignedBigInt->String
+  (SignedBigInt/add (SignedBigInt/new "999999999999")
+                    (SignedBigInt/new "1")))

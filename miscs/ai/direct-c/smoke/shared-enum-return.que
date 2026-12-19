@@ -1,0 +1,14 @@
+(enum Result (Val n Int) Missing)
+
+(let make
+  (lambda v
+    (block
+      (let node (Val v))
+      [node node])))
+
+(let originals (make 13))
+(let later (make 99))
+
+[(match (get 0 originals) (Val n) n Missing 0)
+ (match (get 1 originals) (Val n) n Missing 0)
+ (match (get 0 later) (Val n) n Missing 0)]

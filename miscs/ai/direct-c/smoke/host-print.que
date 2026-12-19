@@ -1,0 +1,3 @@
+(do
+  (print! "direct-c host output: ")
+  42)

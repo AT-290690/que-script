@@ -48,7 +48,7 @@ mkdir -p "$bundle_dir/assets" "$bundle_dir/vendor/binaryen" \
   "$bundle_dir/bin" "$bundle_dir/native-c" "$bundle_dir/wasm2c/include" "$bundle_dir/wasm2c/runtime"
 cp "$ai_dir/runner/calque-ai.mjs" "$bundle_dir/calque-ai.mjs"
 cp "$ai_dir/native/calque-ai-native.sh" "$bundle_dir/calque-ai-native.sh"
-cp "$ai_dir/runner/README.md" "$bundle_dir/README.md"
+cp "$ai_dir/native/README.md" "$bundle_dir/README.md"
 cp "$root_dir/dist/que_bg.wasm" "$bundle_dir/assets/que_bg.wasm"
 cp "$ai_dir/node_modules/binaryen/index.js" "$bundle_dir/vendor/binaryen/index.js"
 cp "$wasm2c_bin" "$bundle_dir/bin/wasm2c"

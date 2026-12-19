@@ -1,0 +1,3 @@
+(let transform map)
+(let inc (lambda x (+ x 1)))
+(transform inc [1 2 3])

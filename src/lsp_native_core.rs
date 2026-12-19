@@ -283,6 +283,10 @@ pub fn load_std_definitions() -> Vec<Expression> {
     let ast = crate::baked::load_ast();
     let mut defs = crate::baked::ast_to_definitions(ast, "active library").unwrap_or_default();
     let _ = crate::externals::extend_with_builtin_host_externs(&mut defs);
+    // The browser playground has one deliberately sandboxed side effect:
+    // `print!` writes to its result panel. Keep its diagnostics aligned with
+    // that runner without teaching the browser LSP about the broader host API.
+    let _ = crate::externals::extend_with_browser_output_extern(&mut defs);
     defs
 }
 

@@ -1,0 +1,6 @@
+(let make-reader
+  (lambda items
+    (lambda index (get index items))))
+
+(let reader (make-reader [10 20 30]))
+(reader 1)

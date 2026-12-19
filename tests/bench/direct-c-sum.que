@@ -1,0 +1,9 @@
+; Direct-C scalar backend smoke benchmark: 499999500000 wraps to 1783293664.
+(let sum-1m
+  (lambda ()
+    (mut total 0)
+    (loop i (< i 1000000)
+      (alter! total (+ total i)))
+    total))
+
+(sum-1m)

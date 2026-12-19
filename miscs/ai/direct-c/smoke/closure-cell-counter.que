@@ -1,0 +1,11 @@
+(let make-counter
+  (lambda start
+    (block
+      (let cell [start])
+      (lambda unused
+        (block
+          (&alter! cell (+ (&get cell) 1))
+          (&get cell))))))
+
+(let counter (make-counter 0))
+[(counter 0) (counter 0) (counter 0)]

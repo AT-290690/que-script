@@ -1,0 +1,6 @@
+(let make-adder
+  (lambda offset
+    (lambda value (+ value offset))))
+
+(let add-seven (make-adder 7))
+(add-seven 35)

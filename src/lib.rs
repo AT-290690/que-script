@@ -1,5 +1,7 @@
 pub mod baked;
 #[cfg(feature = "compiler")]
+pub mod c;
+#[cfg(feature = "compiler")]
 pub mod compiler_cli;
 #[cfg(feature = "compiler")]
 pub mod embed;

@@ -3085,8 +3085,11 @@ fn emit_vector_runtime(
     let vec_bounds_check_enabled = parse_env_bool_like("QUE_BOUNDS_CHECK", true);
 
     let mut apply_arities = apply_arities.clone();
-    // apply3 fallback chains through apply1, so ensure apply1 runtime exists.
-    if apply_arities.contains(&3) {
+    // Dynamic apply fallbacks chain through apply1 when the runtime closure's
+    // source arity differs from the flattened arrow type. This distinction is
+    // observable for `(lambda x (lambda y ...))`, whose type is identical to
+    // `(lambda x y ...)` but whose first application returns another closure.
+    if apply_arities.contains(&2) || apply_arities.contains(&3) {
         apply_arities.insert(1);
     }
     let mut out = String::new();
@@ -6773,7 +6776,13 @@ fn emit_vector_runtime(
                 ));
                 out.push_str("      else\n");
             }
-            out.push_str("        unreachable\n");
+            // A function type cannot distinguish a binary source lambda from
+            // a unary lambda which returns another unary lambda. If none of
+            // the genuinely binary closure workers matched, preserve curried
+            // semantics by applying each argument in sequence.
+            out.push_str(
+                "        local.get $f\n        local.get $a\n        call $apply1_i32\n        local.get $b\n        call $apply1_i32\n",
+            );
             for _ in 0..apply2_closures.len() {
                 out.push_str("      end\n");
             }
@@ -7046,7 +7055,16 @@ fn emit_vector_runtime(
                                                             i32.load
                                                             call $vec_concat_i32
                                                           else
-                                                            unreachable
+                                                            ;; The inferred function type may have been flattened
+                                                            ;; from a unary function returning another unary
+                                                            ;; function. Preserve that curried source semantics for
+                                                            ;; immediate function tags too, just as the closure-pointer
+                                                            ;; path above does.
+                                                            local.get $f
+                                                            local.get $a
+                                                            call $apply1_i32
+                                                            local.get $b
+                                                            call $apply1_i32
                                                           end
                                                         end
                                                       end

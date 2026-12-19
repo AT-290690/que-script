@@ -1032,7 +1032,16 @@ pub fn wat(program: String) -> *const u8 {
     let result = STD.with(|std| {
         let std_ast = std.borrow();
         if let parser::Expression::Apply(items) = &*std_ast {
-            match parser::merge_std_and_program(&program, items[1..].to_vec()) {
+            let mut definitions = items[1..].to_vec();
+            if let Err(error) =
+                crate::externals::extend_with_browser_output_extern(&mut definitions)
+            {
+                return format!(
+                    "3\\n{}",
+                    format_basic_debug_error_report("browser-host", &program, &error, None)
+                );
+            }
+            match parser::merge_std_and_program(&program, definitions) {
                 Ok(wrapped_ast) => {
                     let analysis_source = strip_comment_bodies_preserve_newlines(&program);
                     let user_form_count = parse_user_exprs_for_symbol_collection(&analysis_source)
@@ -1270,7 +1279,15 @@ pub fn ai_explain(program: String) -> *const u8 {
             .to_string();
         };
 
-        let wrapped_ast = match parser::merge_std_and_program(&program, items[1..].to_vec()) {
+        let mut definitions = items[1..].to_vec();
+        if let Err(error) = crate::externals::extend_with_browser_output_extern(&mut definitions) {
+            return serde_json::json!({
+                "ok": false,
+                "error": format_basic_debug_error_report("browser-host", &program, &error, None)
+            })
+            .to_string();
+        }
+        let wrapped_ast = match parser::merge_std_and_program(&program, definitions) {
             Ok(ast) => ast,
             Err(error) => return serde_json::json!({
                 "ok": false,

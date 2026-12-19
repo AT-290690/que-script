@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +100,7 @@ Usage:
   que <program.que> [program arguments...] [--checked|--opt|--debug] [--runtime <runtime>]
   que run-wasi <program.que> [program arguments...] [--checked|--opt|--debug] [--runtime <runtime>]
   que compile <program.que> [--checked|--opt|--debug] [--out <program.wasm>]
+  que compile-c <program.que> --out <program> [--native] [--silent]
   que wat <program.que>
   que wat --eval <source>
   que --eval <source> [program arguments...] [--checked|--opt|--debug]
@@ -114,6 +115,7 @@ Commands:
   <program.que>       Compile then run a Calque program through the selected WASI runtime.
   run-wasi            Explicit spelling of the default run command.
   compile             Emit a .wasm file without running it.
+  compile-c           Experimental direct-C backend, compiled with Clang/GCC.
   wat                 Print readable WebAssembly text.
   --eval              Compile and run a source expression without creating a source file.
   --emit              Print or write a compiler artifact; use `que <file> --emit types` for types.
@@ -175,6 +177,10 @@ pub fn run_with_args(mut args: Vec<String>) -> Result<(), String> {
         "compile" => {
             args.remove(0);
             return run_compile(args, Some(EmitKind::Wasm));
+        }
+        "compile-c" => {
+            args.remove(0);
+            return run_compile_c(args);
         }
         "run-wasi" => {
             args.remove(0);
@@ -694,6 +700,79 @@ fn write_output(path: Option<&str>, bytes: &[u8]) -> Result<(), String> {
             .write_all(bytes)
             .map_err(|error| error.to_string())
     }
+}
+
+fn run_compile_c(mut args: Vec<String>) -> Result<(), String> {
+    let mode = take_compile_mode(&mut args)?;
+    if matches!(mode, Some(CompileMode::Checked | CompileMode::Debug)) {
+        return Err(
+            "compile-c currently targets the optimized direct-C subset; use --opt or omit the mode"
+                .into(),
+        );
+    }
+    let native = take_flag(&mut args, "--native");
+    let silent = take_flag(&mut args, "--silent");
+    let out = take_value(&mut args, "--out")?
+        .ok_or_else(|| "compile-c requires --out <native-executable>".to_string())?;
+    if args.len() != 1 {
+        return Err(
+            "usage: que compile-c <program.que> --out <native-executable> [--native] [--silent]"
+                .into(),
+        );
+    }
+    enable_opt();
+    let path = &args[0];
+    let source = read_program(path)?;
+    let merged =
+        merged_project_program(path, &source).map_err(|error| source_error(path, error))?;
+    let typed = infer_program(&source, &merged).map_err(|error| source_error(path, error))?;
+    crate::wat::validate_rc_cycles_typed(&typed).map_err(|error| source_error(path, error))?;
+    let c = crate::c::compile_program_to_c_typed_with_output(&typed, !silent)
+        .map_err(|error| source_error(path, error))?;
+
+    let executable = Path::new(&out);
+    // Keep the full executable name. `sum.silent` and `sum` are separate
+    // benchmark outputs and must not overwrite one another's generated C.
+    let c_path = PathBuf::from(format!("{}.c", executable.display()));
+    fs::write(&c_path, c).map_err(|error| {
+        format!(
+            "failed to write generated C '{}': {error}",
+            c_path.display()
+        )
+    })?;
+
+    // `cc` is the platform's selected C toolchain.  Prefer it to finding a
+    // random `clang` earlier on PATH: some Linux images ship Clang without
+    // its LLVMgold LTO plugin while their default GCC-backed `cc` works.
+    // Callers can still select a specific compiler with `CC=clang` or
+    // `CC=gcc`.
+    let compiler = env::var("CC").unwrap_or_else(|_| "cc".into());
+    let mut command = Command::new(&compiler);
+    command
+        .arg("-std=gnu11")
+        .arg("-O3")
+        .arg("-flto")
+        .arg("-DNDEBUG")
+        // `compile-c` currently accepts only the optimized profile, matching
+        // Que's benchmark `--opt` contract: successful bounds proofs are not
+        // required and invalid indexed access is undefined at this boundary.
+        .arg("-DQ_UNSAFE");
+    if native {
+        command.arg("-march=native");
+    }
+    command.arg(&c_path).arg("-o").arg(executable);
+    let output = command
+        .output()
+        .map_err(|error| format!("failed to invoke C compiler '{compiler}': {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "direct C compilation failed:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    println!("{}", executable.display());
+    Ok(())
 }
 
 fn run_compile(mut args: Vec<String>, default: Option<EmitKind>) -> Result<(), String> {

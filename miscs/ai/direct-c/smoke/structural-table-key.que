@@ -1,0 +1,5 @@
+; Independently allocated vector keys must meet through typed structural
+; hashing/equality, not C handle identity.
+(let table (buckets 4))
+(Table/set! [1 2] 7 table)
+(Table/get-unsafe [1 2] table)

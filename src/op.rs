@@ -4750,6 +4750,9 @@ fn fold_do(node: TypedExpression, items: &[Expression]) -> TypedExpression {
     if let Some(lowered) = lower_scalar_builder_do(&rebuilt_after_inline) {
         return lowered;
     }
+    if let Some(lowered) = lower_scalar_fill_prefix_do(&rebuilt_after_inline) {
+        return lowered;
+    }
 
     // Always collapse single-item do, even if no cleanup happened.
     if rewritten_items.len() == 2 {
@@ -5884,6 +5887,114 @@ fn lower_scalar_builder_do(node: &TypedExpression) -> Option<TypedExpression> {
     })
 }
 
+/// Collapse the leading allocation/fill loop in a larger `do` block when it
+/// has the same simple scalar shape as `lower_scalar_builder_do`.  Unlike the
+/// builder form, the vector remains live for later statements (for example a
+/// sieve fills its marks before mutating individual entries), so retain the
+/// bindings and replace only the loop with a filled-vector allocation.
+///
+/// This deliberately recognizes a semantic loop shape rather than a workload
+/// name.  The bound is required to be a non-negative literal after constant
+/// propagation: that makes the replacement's allocation length and final
+/// counter value exactly match the source loop without changing overflow or
+/// zero-iteration behavior for dynamic bounds.
+fn lower_scalar_fill_prefix_do(node: &TypedExpression) -> Option<TypedExpression> {
+    let Expression::Apply(items) = &node.expr else {
+        return None;
+    };
+    if items.len() < 5 || !matches!(items.first(), Some(Expression::Word(w)) if w == "do") {
+        return None;
+    }
+    let (board_name, board_rhs) = let_binding_parts(items.get(1)?)?;
+    if !is_empty_vector_expr(board_rhs) {
+        return None;
+    }
+    let (idx_name, idx_rhs) = let_binding_parts(items.get(2)?)?;
+    if !matches!(idx_rhs, Expression::Int(0)) {
+        return None;
+    }
+
+    let board_let = node.children.get(1)?;
+    let board_type = board_let.children.get(2)?.typ.as_ref()?;
+    let Type::List(element) = board_type else {
+        return None;
+    };
+    if !matches!(
+        element.as_ref(),
+        Type::Int | Type::Bool | Type::Char | Type::Dec
+    ) {
+        return None;
+    }
+
+    let while_node = node.children.get(3)?;
+    let (len_node, value_node) =
+        extract_counted_scalar_builder_parts(while_node, board_name, idx_name)?;
+    if value_node.effect != EffectFlags::PURE
+        || expression_mentions_name(&value_node.expr, idx_name)
+    {
+        return None;
+    }
+
+    let alloc_node = TypedExpression {
+        expr: Expression::Apply(vec![
+            Expression::Word("__vec_new_filled_i32".to_string()),
+            len_node.expr.clone(),
+            value_node.expr.clone(),
+        ]),
+        typ: Some(board_type.clone()),
+        effect: EffectFlags::PURE,
+        children: vec![
+            pure_word("__vec_new_filled_i32"),
+            len_node.clone(),
+            value_node,
+        ],
+    };
+    let new_board_let = TypedExpression {
+        expr: Expression::Apply(vec![
+            Expression::Word("let".to_string()),
+            Expression::Word(board_name.to_string()),
+            alloc_node.expr.clone(),
+        ]),
+        typ: board_let.typ.clone(),
+        effect: alloc_node.effect,
+        children: vec![pure_word("let"), pure_word(board_name), alloc_node],
+    };
+    let idx_mut = node.children.get(2)?;
+    let new_idx_mut = TypedExpression {
+        expr: Expression::Apply(vec![
+            Expression::Word("mut".to_string()),
+            Expression::Word(idx_name.to_string()),
+            len_node.expr.clone(),
+        ]),
+        typ: idx_mut.typ.clone(),
+        effect: EffectFlags::MUTATE,
+        children: vec![pure_word("mut"), pure_word(idx_name), len_node],
+    };
+
+    let mut new_items = Vec::with_capacity(items.len() - 1);
+    let mut new_children = Vec::with_capacity(node.children.len() - 1);
+    new_items.push(Expression::Word("do".to_string()));
+    new_children.push(pure_word("do"));
+    new_items.push(new_board_let.expr.clone());
+    new_children.push(new_board_let);
+    new_items.push(new_idx_mut.expr.clone());
+    new_children.push(new_idx_mut);
+    for (item, child) in items.iter().skip(4).zip(node.children.iter().skip(4)) {
+        new_items.push(item.clone());
+        new_children.push(child.clone());
+    }
+    let effect = new_children
+        .iter()
+        .skip(1)
+        .fold(EffectFlags::PURE, |effect, child| effect | child.effect);
+    Some(TypedExpression {
+        expr: Expression::Apply(new_items),
+        typ: node.typ.clone(),
+        effect,
+        children: new_children,
+    })
+}
+
 fn pure_word(word: &str) -> TypedExpression {
     TypedExpression {
         expr: Expression::Word(word.to_string()),
@@ -6030,7 +6141,7 @@ fn extract_counted_zero_fill_len_expr<'a>(
     let Expression::Apply(cond_items) = &cond_node.expr else {
         return None;
     };
-    if !matches!(cond_items.first(), Some(Expression::Word(w)) if w == "<")
+    if !matches!(cond_items.first(), Some(Expression::Word(w)) if w == "<" || w == "<=")
         || cond_node.children.len() != 3
     {
         return None;
@@ -6038,7 +6149,26 @@ fn extract_counted_zero_fill_len_expr<'a>(
     if !matches!(cond_items.get(1), Some(Expression::Word(w)) if w == idx_name) {
         return None;
     }
-    Some(cond_node.children.get(2)?.clone())
+    let bound = cond_node.children.get(2)?.clone();
+    if matches!(cond_items.first(), Some(Expression::Word(w)) if w == "<") {
+        return Some(bound);
+    }
+
+    // For `i <= constant`, the source executes exactly `constant + 1`
+    // iterations because this lowering only admits a zero initial counter.
+    // Keep dynamic and maximum bounds in their original loop form so we do
+    // not alter their zero-iteration or wrapping behavior.
+    let value = int_literal(&bound.expr)?;
+    let len = value.checked_add(1)?;
+    if value < 0 {
+        return None;
+    }
+    Some(TypedExpression {
+        expr: Expression::Int(len),
+        typ: Some(Type::Int),
+        effect: EffectFlags::PURE,
+        children: Vec::new(),
+    })
 }
 
 fn make_folded_literal(node: &TypedExpression, expr: Expression, typ: Type) -> TypedExpression {

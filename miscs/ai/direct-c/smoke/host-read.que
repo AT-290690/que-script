@@ -1,0 +1,3 @@
+; The bundle smoke runner executes this from the repository root.
+(String->Integer
+  (car (split "\n" (read! "miscs/ai/direct-c/smoke/host-read-data.txt"))))

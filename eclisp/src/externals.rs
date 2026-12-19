@@ -436,3 +436,36 @@ pub fn extend_with_builtin_host_externs(defs: &mut Vec<Expression>) -> Result<()
     *defs = prefix;
     Ok(())
 }
+
+/// Adds the one host capability deliberately exposed by the browser runner.
+///
+/// This is intentionally available even in the lightweight browser-LSP
+/// build, which omits the general host-I/O feature. The browser provides a
+/// private output sink for this one import; it does not gain filesystem,
+/// clock, random, or other host capabilities.
+pub fn extend_with_browser_output_extern(defs: &mut Vec<Expression>) -> Result<(), String> {
+    if defs.iter().any(|definition| {
+        matches!(
+            parse_extern_header(definition),
+            Ok(Some(header)) if header.local_name == "print!"
+        )
+    }) {
+        return Ok(());
+    }
+    let declaration = Expression::Apply(vec![
+        Expression::Word("extern".to_string()),
+        Expression::Word("host".to_string()),
+        Expression::Word("print".to_string()),
+        Expression::Word("print!".to_string()),
+        Expression::Apply(vec![
+            Expression::Apply(vec![
+                Expression::Word("vector".to_string()),
+                Expression::Word("Char".to_string()),
+            ]),
+            Expression::Word("->".to_string()),
+            Expression::Apply(Vec::new()),
+        ]),
+    ]);
+    defs.insert(0, declaration);
+    Ok(())
+}

@@ -1,0 +1,5 @@
+; cdr must retain managed elements in its returned tail rather than borrowing
+; storage that can be released with the source vector.
+(let xs [[7] [9]])
+(let tail (cdr xs))
+(car (car tail))
