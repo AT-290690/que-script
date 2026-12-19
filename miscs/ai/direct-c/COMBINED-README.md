@@ -51,3 +51,6 @@ The generated C source stays at `build/program/main.c`. Direct C is an
 experimental, unsandboxed optimization path and uses the host compiler. Do
 not use it for untrusted code; use the portable runner first for correctness
 checks and safety diagnostics.
+
+## Book
+Lear more about by reading the [Calque Book](https://at-290690.github.io/rust-lisp/)
