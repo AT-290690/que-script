@@ -2905,6 +2905,23 @@ fn predicate_truth(
         {
             Some(true)
         }
+        // A true `in-bounds?` branch is stored as a canonical `(vector,
+        // index)` access fact.  Contracts ask for the predicate again at a
+        // function boundary, so turn that stored fact back into its public
+        // Boolean meaning. Without this, the access itself is proven safe
+        // but an equivalent `(requires (in-bounds? i xs))` is needlessly
+        // reported as unproven.
+        [Expression::Word(op), index, vector] if op == "in-bounds?" => {
+            // Besides a path fact from a preceding guard, an `in-bounds?`
+            // contract must understand the same literal/range relationships
+            // as `get` itself. This keeps `(requires (in-bounds? i xs))`
+            // equivalent to its expanded comparison form at a call site.
+            match access_index_status(vector, index, facts, false) {
+                ProofStatus::ProvenSafe => Some(true),
+                ProofStatus::DefinitelyInvalid => Some(false),
+                ProofStatus::Unknown => None,
+            }
+        }
         [Expression::Word(op), vector] if op == "empty?" => vector_length_info(vector, facts)
             .and_then(|info| info.exact)
             .map(|length| length == 0),
@@ -3159,6 +3176,17 @@ fn apply_vector_mutation(items: &[Expression], facts: &mut AbstractState) {
                 .retain(|_, source| source != &xs && !source.starts_with(&nested_prefix));
         }
         _ => {}
+    }
+
+    // The primitive cases above update their facts precisely. Their seeded
+    // structural summaries exist for aliases *inside another helper*; applying
+    // those summaries again here would throw away the precise direct result
+    // (notably `set!` replacement and append facts).
+    if matches!(
+        op.as_str(),
+        "push!" | "set!" | "pop!" | "pop-val!" | "empty!"
+    ) {
+        return;
     }
 
     let Some(summary) = facts.structural_summaries.get(&op).cloned() else {
@@ -7883,7 +7911,7 @@ fn structural_parameter_effect(
     }
     match items.as_slice() {
         [Expression::Word(op), Expression::Word(name)]
-            if name == parameter && matches!(op.as_str(), "pop!" | "pop-val!") =>
+            if name == parameter && matches!(op.as_str(), "pop!" | "pop-val!" | "empty!") =>
         {
             return SizeStep::Shrink;
         }
@@ -8025,7 +8053,36 @@ fn infer_structural_summaries(
     expressions: &[&Expression],
     predicate_summaries: &HashMap<String, PredicateSummary>,
 ) -> HashMap<String, StructuralSummary> {
-    let mut summaries: HashMap<String, StructuralSummary> = HashMap::new();
+    // Seed primitive mutators so aliases can carry their structural effect
+    // into user wrappers.  Direct calls are handled by `apply_vector_mutation`
+    // already, but `(let clear empty!)` followed by `(clear xs)` inside a
+    // helper must not make that helper look pure to callers.
+    let mut summaries: HashMap<String, StructuralSummary> = HashMap::from([
+        (
+            "pop!".to_string(),
+            StructuralSummary {
+                params: vec!["xs".to_string()],
+                parameter_effects: vec![SizeStep::Shrink],
+                result_relations: vec![SizeStep::Unknown],
+            },
+        ),
+        (
+            "pop-val!".to_string(),
+            StructuralSummary {
+                params: vec!["xs".to_string()],
+                parameter_effects: vec![SizeStep::Shrink],
+                result_relations: vec![SizeStep::Unknown],
+            },
+        ),
+        (
+            "empty!".to_string(),
+            StructuralSummary {
+                params: vec!["xs".to_string()],
+                parameter_effects: vec![SizeStep::Shrink],
+                result_relations: vec![SizeStep::Unknown],
+            },
+        ),
+    ]);
     for _ in 0..expressions.len().max(1) {
         let mut changed = false;
         for expression in expressions {
@@ -9806,6 +9863,107 @@ mod tests {
                   (/ numerator denominator))))
         "#;
         assert_eq!(analyze(source, 3), Ok(()));
+    }
+
+    #[test]
+    fn bounds_requires_contract_composes_through_a_guarded_call_chain() {
+        let source = r#"
+            (do
+              (let in-bounds?
+                (lambda (i xs)
+                  (and (>= i 0) (< i (length xs)))))
+              (sig at
+                (Int -> [Int] -> Int)
+                (requires (in-bounds? i xs)))
+              (let at (lambda (i xs) (get i xs)))
+              (sig is-positive-at?
+                (Int -> [Int] -> Bool)
+                (requires (in-bounds? i xs)))
+              (let is-positive-at?
+                (lambda (i xs) (> (at i xs) 0)))
+              (sig inspect (Int -> [Int] -> Bool))
+              (let inspect
+                (lambda (i xs)
+                  (if (in-bounds? i xs)
+                      (is-positive-at? i xs)
+                      false)))
+              (inspect 2 [10 -20 30 40]))
+        "#;
+        assert_eq!(analyze(source, 8), Ok(()));
+
+        let expression = crate::parser::build(source).expect("source should build");
+        let (_typ, typed) = crate::infer::infer_with_builtins_typed(
+            &expression,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .expect("source should infer");
+        let report = analyze_user_program_report(&typed, 8);
+        assert!(report.diagnostics.is_empty(), "{report:#?}");
+    }
+
+    #[test]
+    fn bounds_predicate_proves_literal_contract_arguments() {
+        let facts = AbstractState::default();
+        let safe =
+            crate::parser::build("(in-bounds? 1 [10 20 30])").expect("predicate should build");
+        let invalid =
+            crate::parser::build("(in-bounds? 5 [10 20 30])").expect("predicate should build");
+        assert_eq!(
+            predicate_truth(single_built_expression(&safe), &facts, 0),
+            Some(true)
+        );
+        assert_eq!(
+            predicate_truth(single_built_expression(&invalid), &facts, 0),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn helper_that_empties_a_vector_invalidates_caller_bounds_facts() {
+        let source = r#"
+            (let shrink (lambda (xs) (empty! xs)))
+            (let xs [10 20 30])
+            (shrink xs)
+            (get 1 xs)
+        "#;
+        let error = analyze(source, 4).expect_err("a mutating helper must kill old bounds facts");
+        assert!(error.contains("index not proven safe"), "{error}");
+    }
+
+    #[test]
+    fn aliased_mutator_inside_helper_invalidates_caller_bounds_facts() {
+        let source = r#"
+            (let clear empty!)
+            (let shrink (lambda (xs) (clear xs)))
+            (let xs [10 20 30])
+            (shrink xs)
+            (get 1 xs)
+        "#;
+        let error = analyze(source, 5).expect_err("an aliased mutator must kill old bounds facts");
+        assert!(error.contains("index not proven safe"), "{error}");
+    }
+
+    #[test]
+    fn mutating_helper_invalidates_a_later_bounds_contract() {
+        let source = r#"
+            (let in-bounds?
+              (lambda (i xs) (and (>= i 0) (< i (length xs)))))
+            (sig at
+              (Int -> [Int] -> Int)
+              (requires (in-bounds? i xs)))
+            (let at (lambda (i xs) (get i xs)))
+            (let shrink (lambda (xs) (empty! xs)))
+            (let xs [10 20 30])
+            (shrink xs)
+            (at 1 xs)
+        "#;
+        let findings = diagnostics(source, 7);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.contains("precondition not proven for `at`")),
+            "expected the mutating call to invalidate the later contract proof: {findings:#?}"
+        );
     }
 
     #[test]
