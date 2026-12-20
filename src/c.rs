@@ -395,8 +395,9 @@ pub fn compile_program_to_c_typed_with_output(
             function_returns_managed.insert(emitted_name.clone(), is_managed_type(result));
 
             if emitted_name != *name {
-                let function = parse_lambda(&specialized.expr)?
-                    .ok_or_else(|| "direct C backend: specialized definition is not a lambda".to_string())?;
+                let function = parse_lambda(&specialized.expr)?.ok_or_else(|| {
+                    "direct C backend: specialized definition is not a lambda".to_string()
+                })?;
                 all_functions.insert(emitted_name, function);
             }
         }
@@ -801,10 +802,9 @@ fn rewrite_specialized_calls(
                 .collect::<Vec<_>>();
             if let Some(Expression::Word(name)) = items.first() {
                 let resolved = resolve_top_level_alias(name, aliases);
-                if let (Some(definition), Some(target)) = (
-                    definitions.get(&resolved),
-                    variants.get(&resolved),
-                ) {
+                if let (Some(definition), Some(target)) =
+                    (definitions.get(&resolved), variants.get(&resolved))
+                {
                     if let Ok(Some(function)) = parse_lambda(&definition.expr) {
                         let supplied = node.children.len().saturating_sub(1);
                         let params = node
@@ -815,7 +815,9 @@ fn rewrite_specialized_calls(
                             .collect::<Option<Vec<_>>>();
                         if supplied == function.params.len() {
                             if let (Some(params), Some(result)) = (params, node.typ.clone()) {
-                                if let Some(variant) = target.get(&call_signature_key(&params, &result)) {
+                                if let Some(variant) =
+                                    target.get(&call_signature_key(&params, &result))
+                                {
                                     rewritten_items[0] = Expression::Word(variant.clone());
                                 }
                             }

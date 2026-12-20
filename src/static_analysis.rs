@@ -235,6 +235,28 @@ struct ValueSummary {
     body: Expression,
 }
 
+/// Declarative facts attached to a named function. Preconditions are assumed
+/// inside the body; postconditions become caller facts only after the body has
+/// proved them.
+#[derive(Clone, Debug)]
+struct FunctionContract {
+    params: Vec<String>,
+    requires: Option<Expression>,
+    ensures: Option<Expression>,
+}
+
+impl PartialEq for FunctionContract {
+    fn eq(&self, other: &Self) -> bool {
+        self.params == other.params
+            && self.requires.as_ref().map(Expression::to_lisp)
+                == other.requires.as_ref().map(Expression::to_lisp)
+            && self.ensures.as_ref().map(Expression::to_lisp)
+                == other.ensures.as_ref().map(Expression::to_lisp)
+    }
+}
+
+impl Eq for FunctionContract {}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RecursiveRangeSummary {
     parameter_ranges: Vec<Option<IntInterval>>,
@@ -360,6 +382,10 @@ struct AbstractState {
     /// corresponding signed Int boundary.
     product_upper_safe: HashSet<(String, String)>,
     product_lower_safe: HashSet<(String, String)>,
+    /// Canonical `(numerator, denominator)` pairs proven not to be the one
+    /// signed Int division-overflow case: `Int::MIN / -1`.  This is a
+    /// relational fact: neither operand alone has to exclude its value.
+    division_overflow_safe: HashSet<(String, String)>,
     fixed_lengths: HashMap<String, usize>,
     minimum_lengths: HashMap<String, usize>,
     length_sources: HashMap<String, String>,
@@ -382,6 +408,11 @@ struct AbstractState {
     /// function values retain their identity, while scalar `let` bindings
     /// retain their evaluated value.
     callable_aliases: HashMap<String, String>,
+    /// A partially applied function carrying a declared contract.  This is
+    /// kept separately from ordinary aliases because it has already captured
+    /// one or more arguments, which must be restored when the resulting
+    /// callable is eventually saturated.
+    partial_contract_aliases: HashMap<String, String>,
     /// Trusted collection operations whose result retains only elements for
     /// which their predicate is true (`filter`) or false (`exclude`).  These
     /// contracts are installed after the bundled library is analysed and are
@@ -402,6 +433,8 @@ struct AbstractState {
     structural_summaries: HashMap<String, StructuralSummary>,
     recursive_range_summaries: HashMap<String, RecursiveRangeSummary>,
     nonshrinking_vectors: HashSet<String>,
+    contracts: HashMap<String, FunctionContract>,
+    verified_ensures: HashSet<String>,
 }
 
 /// Conservative control-flow merge.  A fact is available after a join only
@@ -482,6 +515,12 @@ fn join_states(left: &AbstractState, right: &AbstractState) -> AbstractState {
         .filter(|(name, value)| right.callable_aliases.get(*name) == Some(*value))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
+    let partial_contract_aliases = left
+        .partial_contract_aliases
+        .iter()
+        .filter(|(name, value)| right.partial_contract_aliases.get(*name) == Some(*value))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
     let boolean_conditions = left
         .boolean_conditions
         .iter()
@@ -553,6 +592,11 @@ fn join_states(left: &AbstractState, right: &AbstractState) -> AbstractState {
         affine_upper_bounds,
         product_upper_safe,
         product_lower_safe,
+        division_overflow_safe: left
+            .division_overflow_safe
+            .intersection(&right.division_overflow_safe)
+            .cloned()
+            .collect(),
         fixed_lengths,
         minimum_lengths,
         length_sources,
@@ -562,6 +606,7 @@ fn join_states(left: &AbstractState, right: &AbstractState) -> AbstractState {
         boolean_conditions,
         boolean_condition_dependencies,
         callable_aliases,
+        partial_contract_aliases,
         collection_refiners: left
             .collection_refiners
             .iter()
@@ -582,6 +627,12 @@ fn join_states(left: &AbstractState, right: &AbstractState) -> AbstractState {
         structural_summaries: left.structural_summaries.clone(),
         recursive_range_summaries: left.recursive_range_summaries.clone(),
         nonshrinking_vectors: left.nonshrinking_vectors.clone(),
+        contracts: left.contracts.clone(),
+        verified_ensures: left
+            .verified_ensures
+            .intersection(&right.verified_ensures)
+            .cloned()
+            .collect(),
     }
 }
 
@@ -1735,6 +1786,17 @@ fn validate_unary_callback_application(
                 }
                 return;
             }
+            // A higher-order collection operation still invokes this callback
+            // for each abstract element. Respect the callback's declared
+            // precondition before falling back to body expansion.
+            if validate_requires_contract_call(
+                name,
+                std::slice::from_ref(argument),
+                facts,
+                diagnostics,
+            ) {
+                return;
+            }
             if let Some(summary) = facts.value_summaries.get(name) {
                 if summary.params.len() == 1 {
                     let substitutions = HashMap::from([(summary.params[0].as_str(), argument)]);
@@ -2043,6 +2105,11 @@ fn collect_static_bound_guard_facts(
         return;
     };
     match items.as_slice() {
+        [Expression::Word(op), vector]
+            if (op == "not-empty?" && is_true) || (op == "empty?" && !is_true) =>
+        {
+            minimum_lengths.push((canonical_access(vector, facts), 1));
+        }
         [Expression::Word(op), operands @ ..]
             if operands.len() >= 2 && ((op == "and" && is_true) || (op == "or" && !is_true)) =>
         {
@@ -2585,6 +2652,9 @@ fn collect_numeric_guard_facts(
             }
         }
         [Expression::Word(op), inner] if op == "not" => {
+            if is_true {
+                record_division_overflow_guard(inner, facts);
+            }
             collect_numeric_guard_facts(inner, facts, !is_true, expansion_depth);
         }
         [Expression::Word(op), left, right]
@@ -2718,6 +2788,54 @@ fn collect_numeric_guard_facts(
     }
 }
 
+/// Preserve the relational part of a division guard.  General interval facts
+/// cannot represent `a != Int::MIN || b != -1`: joining those alternatives
+/// loses the correlation and makes a later `(/ a b)` look unsafe again.
+///
+/// This recognises the semantic shape used by `/safe?`, independently of its
+/// spelling or whether the two equality operands are reversed:
+/// `(not (and (= numerator Int::MIN) (= denominator -1)))`.
+fn record_division_overflow_guard(expr: &Expression, facts: &mut AbstractState) {
+    let Expression::Apply(items) = expr else {
+        return;
+    };
+    let [Expression::Word(op), conditions @ ..] = items.as_slice() else {
+        return;
+    };
+    if op != "and" {
+        return;
+    }
+
+    let mut numerator = None;
+    let mut denominator = None;
+    for condition in conditions {
+        let Expression::Apply(equality) = condition else {
+            continue;
+        };
+        let [Expression::Word(op), left, right] = equality.as_slice() else {
+            continue;
+        };
+        if op != "=" {
+            continue;
+        }
+        if integer_constant(right, facts) == Some(i32::MIN) {
+            numerator = Some(canonical_scalar(left, facts));
+        } else if integer_constant(left, facts) == Some(i32::MIN) {
+            numerator = Some(canonical_scalar(right, facts));
+        }
+        if integer_constant(right, facts) == Some(-1) {
+            denominator = Some(canonical_scalar(left, facts));
+        } else if integer_constant(left, facts) == Some(-1) {
+            denominator = Some(canonical_scalar(right, facts));
+        }
+    }
+    if let (Some(numerator), Some(denominator)) = (numerator, denominator) {
+        facts
+            .division_overflow_safe
+            .insert((numerator, denominator));
+    }
+}
+
 fn state_for_branch(expr: &Expression, facts: &AbstractState, is_true: bool) -> AbstractState {
     // A Boolean `let` is an evaluated predicate, not merely an opaque scalar.
     // Re-evaluate its saved condition to recover the same branch refinements
@@ -2777,6 +2895,22 @@ fn predicate_truth(
         return None;
     };
     match items.as_slice() {
+        // A parameter is an immutable value for the duration of a single
+        // call.  Recognise the elementary reflexive facts directly rather
+        // than requiring an interval proof for `(= x x)`, `(<= x x)`, or
+        // `(>= x x)`. Restrict this to words: duplicating an arbitrary call
+        // expression would not establish that two effectful evaluations agree.
+        [Expression::Word(op), Expression::Word(left), Expression::Word(right)]
+            if matches!(op.as_str(), "=" | "<=" | ">=") && left == right =>
+        {
+            Some(true)
+        }
+        [Expression::Word(op), vector] if op == "empty?" => vector_length_info(vector, facts)
+            .and_then(|info| info.exact)
+            .map(|length| length == 0),
+        [Expression::Word(op), vector] if op == "not-empty?" => vector_length_info(vector, facts)
+            .and_then(|info| info.exact)
+            .map(|length| length != 0),
         [Expression::Word(op), inner] if op == "not" => {
             predicate_truth(inner, facts, expansion_depth).map(|value| !value)
         }
@@ -3124,6 +3258,9 @@ fn assign_abstract_scalar(name: &str, value: &Expression, facts: &mut AbstractSt
     facts
         .product_lower_safe
         .retain(|(left, right)| left != name && right != name);
+    facts
+        .division_overflow_safe
+        .retain(|(numerator, denominator)| numerator != name && denominator != name);
 
     if remains_nonnegative {
         facts.nonnegative.insert(name.to_string());
@@ -3224,6 +3361,9 @@ fn forget_local_name(name: &str, facts: &mut AbstractState) {
     facts
         .product_lower_safe
         .retain(|(left, right)| left != name && right != name);
+    facts
+        .division_overflow_safe
+        .retain(|(numerator, denominator)| numerator != name && denominator != name);
 }
 
 fn record_diagnostic(diagnostics: &mut AnalysisSink, message: String) {
@@ -5535,6 +5675,319 @@ fn access_proof_details(
     details
 }
 
+fn validate_lambda_with_contract(
+    lambda: &[Expression],
+    contract: Option<&FunctionContract>,
+    facts: &AbstractState,
+    diagnostics: &mut AnalysisSink,
+) -> bool {
+    // Immutable scalar facts remain valid when captured by a closure.
+    // Container/liveness facts do not: the vector may be mutated between
+    // closure creation and invocation.
+    let captured_minimum_lengths = facts
+        .minimum_lengths
+        .iter()
+        .filter(|(name, _)| facts.nonshrinking_vectors.contains(*name))
+        .map(|(name, length)| (name.clone(), *length))
+        .collect();
+    let captured_aliases = facts
+        .aliases
+        .iter()
+        .filter(|(name, _)| facts.nonshrinking_vectors.contains(*name))
+        .map(|(name, target)| (name.clone(), target.clone()))
+        .collect();
+    let mut scoped = AbstractState {
+        nonnegative: facts.nonnegative.clone(),
+        nonzero: facts.nonzero.clone(),
+        integer_constants: facts.integer_constants.clone(),
+        integer_ranges: facts.integer_ranges.clone(),
+        integer_alternatives: facts.integer_alternatives.clone(),
+        scalar_aliases: facts.scalar_aliases.clone(),
+        boolean_constants: facts.boolean_constants.clone(),
+        callable_aliases: facts.callable_aliases.clone(),
+        partial_contract_aliases: facts.partial_contract_aliases.clone(),
+        collection_refiners: facts.collection_refiners.clone(),
+        mutable_bindings: facts.mutable_bindings.clone(),
+        call_summaries_enabled: facts.call_summaries_enabled,
+        leq_pairs: facts.leq_pairs.clone(),
+        affine_upper_bounds: facts.affine_upper_bounds.clone(),
+        product_upper_safe: facts.product_upper_safe.clone(),
+        product_lower_safe: facts.product_lower_safe.clone(),
+        division_overflow_safe: facts.division_overflow_safe.clone(),
+        minimum_lengths: captured_minimum_lengths,
+        aliases: captured_aliases,
+        guard_summaries: facts.guard_summaries.clone(),
+        predicate_summaries: facts.predicate_summaries.clone(),
+        value_summaries: facts.value_summaries.clone(),
+        structural_summaries: facts.structural_summaries.clone(),
+        recursive_range_summaries: facts.recursive_range_summaries.clone(),
+        nonshrinking_vectors: facts.nonshrinking_vectors.clone(),
+        contracts: facts.contracts.clone(),
+        verified_ensures: facts.verified_ensures.clone(),
+        ..AbstractState::default()
+    };
+    for parameter in lambda.iter().skip(1).take(lambda.len().saturating_sub(2)) {
+        forget_lambda_parameter(parameter, &mut scoped);
+    }
+    if let Some(contract) = contract {
+        validate_contract_predicate(
+            contract.requires.as_ref(),
+            &contract.params,
+            false,
+            diagnostics,
+        );
+        validate_contract_predicate(
+            contract.ensures.as_ref(),
+            &contract.params,
+            true,
+            diagnostics,
+        );
+    }
+    // Contracts are currently a diagnostic-layer feature: unresolved
+    // preconditions remain warnings, not compile errors or runtime checks.
+    // Never turn one into a code-generation proof until that boundary is
+    // enforced, otherwise an unchecked load could rely on a caller claim.
+    if facts.call_summaries_enabled {
+        if let Some(predicate) = contract.and_then(|contract| contract.requires.as_ref()) {
+            scoped = state_for_true_branch(predicate, &scoped);
+        }
+    }
+    let mut ensures_proven = false;
+    if let Some(body) = lambda.last().filter(|_| lambda.len() >= 2) {
+        validate_static_bounds_expr(body, &mut scoped, diagnostics);
+        if facts.call_summaries_enabled {
+            if let Some(ensures) = contract.and_then(|contract| contract.ensures.as_ref()) {
+                let mut substitutions = HashMap::new();
+                substitutions.insert("result", body);
+                let predicate = substitute_predicate_body(ensures, &substitutions);
+                ensures_proven = predicate_truth(&predicate, &scoped, 0) == Some(true);
+                if !ensures_proven {
+                    record_diagnostic(
+                        diagnostics,
+                        format!(
+                            "static contract: postcondition not proven: `{}`\nhelp: return a value that establishes this condition",
+                            predicate.to_lisp()
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    ensures_proven
+}
+
+/// Contracts are declarative facts. Keeping their vocabulary free of writes
+/// and host I/O means analysis can safely substitute them at a call site.
+/// Full expression typing still happens in the ordinary inference pass; this
+/// check adds the contract-specific scope and effect boundary that a normal
+/// function body does not have.
+fn validate_contract_predicate(
+    predicate: Option<&Expression>,
+    params: &[String],
+    permits_result: bool,
+    diagnostics: &mut AnalysisSink,
+) {
+    fn walk(expression: &Expression, allowed: &HashSet<&str>, diagnostics: &mut AnalysisSink) {
+        let Expression::Apply(items) = expression else {
+            return;
+        };
+        let Some(op) = items.first().and_then(word) else {
+            record_diagnostic(
+                diagnostics,
+                "static contract: predicate must be a direct, pure expression".to_string(),
+            );
+            return;
+        };
+        // All `!` operations are deliberately excluded. Even an unknown
+        // bang-named call is treated as impure: contracts must never observe
+        // or change program state while the analyser is using them as facts.
+        if op.ends_with('!') || matches!(op, "read" | "read!" | "print" | "print!") {
+            record_diagnostic(
+                diagnostics,
+                format!("static contract: predicate must be pure; `{op}` is not allowed"),
+            );
+            return;
+        }
+        for item in items.iter().skip(1) {
+            if let Expression::Word(name) = item {
+                // A bare word can be a parameter, a literal Boolean, or a
+                // named pure helper. The type checker handles the latter;
+                // only `result` has contract-specific scope rules.
+                if name == "result" && !allowed.contains("result") {
+                    record_diagnostic(
+                        diagnostics,
+                        "static contract: `result` is only available in an (ensures ...) clause"
+                            .to_string(),
+                    );
+                }
+            }
+            walk(item, allowed, diagnostics);
+        }
+    }
+
+    let Some(predicate) = predicate else {
+        return;
+    };
+    let mut allowed = params.iter().map(String::as_str).collect::<HashSet<_>>();
+    if permits_result {
+        allowed.insert("result");
+    }
+    walk(predicate, &allowed, diagnostics);
+}
+
+fn validate_requires_contract_call(
+    function: &str,
+    arguments: &[Expression],
+    facts: &AbstractState,
+    diagnostics: &mut AnalysisSink,
+) -> bool {
+    validate_requires_contract_application(
+        &Expression::Word(function.to_string()),
+        arguments,
+        facts,
+        diagnostics,
+    )
+}
+
+/// Recover the original function and all arguments from a curried call.  A
+/// partial application is just a callable value in Que, so a contract must
+/// follow it through both `((f a) b)` and `(let g (f a)) (g b)`.
+fn contract_call_parts(
+    callee: &Expression,
+    arguments: &[Expression],
+    facts: &AbstractState,
+) -> Option<(String, Vec<Expression>)> {
+    let mut current = callee.clone();
+    let mut collected = arguments.to_vec();
+    let mut seen_aliases = HashSet::new();
+
+    for _ in 0..32 {
+        match current {
+            Expression::Word(name) => {
+                if !seen_aliases.insert(name.clone()) {
+                    return None;
+                }
+                if let Some(partial) = facts.partial_contract_aliases.get(&name) {
+                    let parsed = crate::parser::build(partial).ok()?;
+                    current = single_built_expression(&parsed).clone();
+                    continue;
+                }
+                if let Some(alias) = facts.callable_aliases.get(&name) {
+                    current = Expression::Word(alias.clone());
+                    continue;
+                }
+                return Some((name, collected));
+            }
+            Expression::Apply(mut items) => {
+                if items.is_empty() {
+                    return None;
+                }
+                let head = items.remove(0);
+                items.extend(collected);
+                collected = items;
+                current = head;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn is_partial_contract_application(value: &Expression, facts: &AbstractState) -> bool {
+    let Expression::Apply(items) = value else {
+        return false;
+    };
+    let Some((function, arguments)) = contract_call_parts(&items[0], &items[1..], facts) else {
+        return false;
+    };
+    let function = resolved_callable_name(&function, facts);
+    facts
+        .contracts
+        .get(&function)
+        .is_some_and(|contract| arguments.len() < contract.params.len())
+}
+
+fn validate_requires_contract_application(
+    callee: &Expression,
+    arguments: &[Expression],
+    facts: &AbstractState,
+    diagnostics: &mut AnalysisSink,
+) -> bool {
+    if !facts.call_summaries_enabled {
+        return false;
+    }
+    let Some((function, arguments)) = contract_call_parts(callee, arguments, facts) else {
+        return false;
+    };
+    let resolved = resolved_callable_name(&function, facts);
+    let Some(contract) = facts.contracts.get(&resolved) else {
+        return false;
+    };
+    if contract.params.len() != arguments.len() {
+        return false;
+    }
+    let substitutions: HashMap<&str, &Expression> = contract
+        .params
+        .iter()
+        .map(String::as_str)
+        .zip(arguments.iter())
+        .collect();
+    let Some(requires) = contract.requires.as_ref() else {
+        return false;
+    };
+    let predicate = substitute_predicate_body(requires, &substitutions);
+    match predicate_truth(&predicate, facts, 0) {
+        Some(true) => {}
+        Some(false) => record_diagnostic(
+            diagnostics,
+            format!(
+                "static contract: precondition definitely false for `{function}`: `{}`",
+                predicate.to_lisp()
+            ),
+        ),
+        None => record_diagnostic(
+            diagnostics,
+            format!(
+                "static contract: precondition not proven for `{function}`: `{}`\nhelp: establish this condition before the call",
+                predicate.to_lisp()
+            ),
+        ),
+    }
+    true
+}
+
+fn apply_verified_ensures_to_binding(value: &Expression, binding: &str, facts: &mut AbstractState) {
+    let Expression::Apply(items) = value else {
+        return;
+    };
+    let Some(function) = items.first().and_then(word) else {
+        return;
+    };
+    let function = resolved_callable_name(function, facts);
+    if !facts.verified_ensures.contains(&function) {
+        return;
+    }
+    let Some(contract) = facts.contracts.get(&function) else {
+        return;
+    };
+    let Some(ensures) = contract.ensures.as_ref() else {
+        return;
+    };
+    if contract.params.len() != items.len().saturating_sub(1) {
+        return;
+    }
+    let mut substitutions: HashMap<&str, &Expression> = contract
+        .params
+        .iter()
+        .map(String::as_str)
+        .zip(items.iter().skip(1))
+        .collect();
+    let result = Expression::Word(binding.to_string());
+    substitutions.insert("result", &result);
+    let predicate = substitute_predicate_body(ensures, &substitutions);
+    *facts = state_for_true_branch(&predicate, facts);
+}
+
 fn validate_static_bounds_expr(
     expr: &Expression,
     facts: &mut AbstractState,
@@ -5620,7 +6073,11 @@ fn validate_static_bounds_expr(
             let overflow_possible = numerator_ranges
                 .iter()
                 .any(|range| contains(range, i32::MIN as i64))
-                && divisor_ranges.iter().any(|range| contains(range, -1));
+                && divisor_ranges.iter().any(|range| contains(range, -1))
+                && !facts.division_overflow_safe.contains(&(
+                    canonical_scalar(&items[1], facts),
+                    canonical_scalar(&items[2], facts),
+                ));
             let overflow_certain = numerator_ranges
                 .iter()
                 .all(|range| *range == IntInterval::exact(i32::MIN))
@@ -5925,6 +6382,7 @@ fn validate_static_bounds_expr(
                 return;
             }
             let summary = facts.recursive_range_summaries.get(function).cloned();
+            let contract = facts.contracts.get(function).cloned();
             let captured_minimum_lengths = facts
                 .minimum_lengths
                 .iter()
@@ -5949,6 +6407,7 @@ fn validate_static_bounds_expr(
                 scalar_aliases: facts.scalar_aliases.clone(),
                 boolean_constants: facts.boolean_constants.clone(),
                 callable_aliases: facts.callable_aliases.clone(),
+                partial_contract_aliases: facts.partial_contract_aliases.clone(),
                 collection_refiners: facts.collection_refiners.clone(),
                 mutable_bindings: facts.mutable_bindings.clone(),
                 call_summaries_enabled: facts.call_summaries_enabled,
@@ -5956,6 +6415,7 @@ fn validate_static_bounds_expr(
                 affine_upper_bounds: facts.affine_upper_bounds.clone(),
                 product_upper_safe: facts.product_upper_safe.clone(),
                 product_lower_safe: facts.product_lower_safe.clone(),
+                division_overflow_safe: facts.division_overflow_safe.clone(),
                 minimum_lengths: captured_minimum_lengths,
                 aliases: captured_aliases,
                 guard_summaries: facts.guard_summaries.clone(),
@@ -5964,10 +6424,26 @@ fn validate_static_bounds_expr(
                 structural_summaries: facts.structural_summaries.clone(),
                 recursive_range_summaries: facts.recursive_range_summaries.clone(),
                 nonshrinking_vectors: facts.nonshrinking_vectors.clone(),
+                contracts: facts.contracts.clone(),
+                verified_ensures: facts.verified_ensures.clone(),
                 ..AbstractState::default()
             };
             for parameter in lambda.iter().skip(1).take(lambda.len().saturating_sub(2)) {
                 forget_lambda_parameter(parameter, &mut scoped);
+            }
+            if let Some(contract) = contract.as_ref() {
+                validate_contract_predicate(
+                    contract.requires.as_ref(),
+                    &contract.params,
+                    false,
+                    diagnostics,
+                );
+                validate_contract_predicate(
+                    contract.ensures.as_ref(),
+                    &contract.params,
+                    true,
+                    diagnostics,
+                );
             }
             if let Some(summary) = summary {
                 for (parameter, range) in lambda
@@ -5991,62 +6467,79 @@ fn validate_static_bounds_expr(
                     }
                 }
             }
+            // Recursive implementations receive the same diagnostic-only
+            // precondition facts as ordinary functions. This intentionally
+            // does not feed lowering proofs: a recursive call still retains
+            // its runtime safety checks unless the compiler can prove them.
+            if facts.call_summaries_enabled {
+                if let Some(predicate) = contract
+                    .as_ref()
+                    .and_then(|contract| contract.requires.as_ref())
+                {
+                    scoped = state_for_true_branch(predicate, &scoped);
+                }
+            }
+            let mut ensures_proven = false;
             if let Some(body) = lambda.last() {
                 validate_static_bounds_expr(body, &mut scoped, diagnostics);
+                if facts.call_summaries_enabled {
+                    if let Some(ensures) = contract
+                        .as_ref()
+                        .and_then(|contract| contract.ensures.as_ref())
+                    {
+                        let mut substitutions = HashMap::new();
+                        substitutions.insert("result", body);
+                        let predicate = substitute_predicate_body(ensures, &substitutions);
+                        ensures_proven = predicate_truth(&predicate, &scoped, 0) == Some(true);
+                        if !ensures_proven {
+                            record_diagnostic(
+                                diagnostics,
+                                format!(
+                                    "static contract: postcondition not proven: `{}`\nhelp: return a value that establishes this condition",
+                                    predicate.to_lisp()
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            if ensures_proven {
+                facts.verified_ensures.insert(function.clone());
             }
         }
         "lambda" => {
-            // Immutable scalar facts remain valid when captured by a closure.
-            // Container/liveness facts do not: the vector may be mutated
-            // between closure creation and invocation.
-            let captured_minimum_lengths = facts
-                .minimum_lengths
-                .iter()
-                .filter(|(name, _)| facts.nonshrinking_vectors.contains(*name))
-                .map(|(name, length)| (name.clone(), *length))
-                .collect();
-            let captured_aliases = facts
-                .aliases
-                .iter()
-                .filter(|(name, _)| facts.nonshrinking_vectors.contains(*name))
-                .map(|(name, target)| (name.clone(), target.clone()))
-                .collect();
-            let mut scoped = AbstractState {
-                nonnegative: facts.nonnegative.clone(),
-                nonzero: facts.nonzero.clone(),
-                integer_constants: facts.integer_constants.clone(),
-                integer_ranges: facts.integer_ranges.clone(),
-                integer_alternatives: facts.integer_alternatives.clone(),
-                scalar_aliases: facts.scalar_aliases.clone(),
-                boolean_constants: facts.boolean_constants.clone(),
-                callable_aliases: facts.callable_aliases.clone(),
-                collection_refiners: facts.collection_refiners.clone(),
-                mutable_bindings: facts.mutable_bindings.clone(),
-                call_summaries_enabled: facts.call_summaries_enabled,
-                leq_pairs: facts.leq_pairs.clone(),
-                affine_upper_bounds: facts.affine_upper_bounds.clone(),
-                product_upper_safe: facts.product_upper_safe.clone(),
-                product_lower_safe: facts.product_lower_safe.clone(),
-                minimum_lengths: captured_minimum_lengths,
-                aliases: captured_aliases,
-                guard_summaries: facts.guard_summaries.clone(),
-                predicate_summaries: facts.predicate_summaries.clone(),
-                value_summaries: facts.value_summaries.clone(),
-                structural_summaries: facts.structural_summaries.clone(),
-                recursive_range_summaries: facts.recursive_range_summaries.clone(),
-                nonshrinking_vectors: facts.nonshrinking_vectors.clone(),
-                ..AbstractState::default()
-            };
-            for parameter in items.iter().skip(1).take(items.len().saturating_sub(2)) {
-                forget_lambda_parameter(parameter, &mut scoped);
-            }
-            if let Some(body) = items.last().filter(|_| items.len() >= 2) {
-                validate_static_bounds_expr(body, &mut scoped, diagnostics);
-            }
+            validate_lambda_with_contract(items, None, facts, diagnostics);
         }
+        "sig" => {}
         "let" | "mut" if items.len() >= 3 => {
-            validate_static_bounds_expr(&items[2], facts, diagnostics);
+            let contract = (op == "let")
+                .then(|| match (&items[1], &items[2]) {
+                    (Expression::Word(name), Expression::Apply(lambda))
+                        if matches!(lambda.first(), Some(Expression::Word(head)) if head == "lambda") =>
+                    {
+                        facts.contracts.get(name)
+                    }
+                    _ => None,
+                })
+                .flatten();
+            let ensures_proven = if let Some(contract) = contract {
+                validate_lambda_with_contract(
+                    match &items[2] {
+                        Expression::Apply(lambda) => lambda,
+                        _ => unreachable!("contract binding must be a lambda"),
+                    },
+                    Some(contract),
+                    facts,
+                    diagnostics,
+                )
+            } else {
+                validate_static_bounds_expr(&items[2], facts, diagnostics);
+                false
+            };
             if let Expression::Word(name) = &items[1] {
+                if ensures_proven {
+                    facts.verified_ensures.insert(name.clone());
+                }
                 // A `let` evaluates its right-hand side now.  It must keep a
                 // snapshot of that value, rather than a symbolic alias that
                 // follows a later `alter!` of a source variable.
@@ -6083,6 +6576,9 @@ fn validate_static_bounds_expr(
                         _ => None,
                     })
                     .flatten();
+                let partial_contract_alias = (op == "let"
+                    && is_partial_contract_application(&items[2], facts))
+                .then(|| items[2].to_lisp());
                 let alias = match &items[2] {
                     Expression::Word(_) => Some(canonical_access(&items[2], facts)),
                     Expression::Apply(rhs) if matches!(rhs.first(), Some(Expression::Word(op)) if op == "get") => {
@@ -6092,6 +6588,7 @@ fn validate_static_bounds_expr(
                 };
                 let length_info = vector_length_info(&items[2], facts);
                 assign_abstract_scalar(name, &items[2], facts);
+                apply_verified_ensures_to_binding(&items[2], name, facts);
                 if let Some(info) = length_info {
                     if let Some(length) = info.exact {
                         facts.fixed_lengths.insert(name.clone(), length);
@@ -6118,8 +6615,12 @@ fn validate_static_bounds_expr(
                 if let Some(callable_alias) = callable_alias {
                     facts.callable_aliases.insert(name.clone(), callable_alias);
                 }
+                facts.partial_contract_aliases.remove(name);
+                if let Some(partial) = partial_contract_alias {
+                    facts.partial_contract_aliases.insert(name.clone(), partial);
+                }
                 // Refinement contracts belong to the bundled collection
-                // combinators, not to a spelling.  A user declaration may
+                // combinators, not to a spelling. A user declaration may
                 // shadow `filter` or `exclude`, so discard the contract on a
                 // rebind. Immutable aliases retain the contract explicitly.
                 if facts.call_summaries_enabled {
@@ -6274,7 +6775,17 @@ fn validate_static_bounds_expr(
                 validate_static_bounds_expr(child, facts, diagnostics);
             }
             if !items.is_empty() {
-                validate_direct_safety_wrapper_call(op, &items[1..], facts, diagnostics);
+                // A contract is the function's complete safety boundary: its
+                // body was checked under the assumption above, so do not
+                // re-expand the same body at a call and duplicate its risks.
+                if !validate_requires_contract_application(
+                    &items[0],
+                    &items[1..],
+                    facts,
+                    diagnostics,
+                ) {
+                    validate_direct_safety_wrapper_call(op, &items[1..], facts, diagnostics);
+                }
             }
         }
     }
@@ -6339,6 +6850,7 @@ pub fn analyze_user_program_report(
     let guard_summaries = infer_guard_summaries(&all_expressions);
     let predicate_summaries = infer_predicate_summaries(&all_expressions);
     let value_summaries = infer_value_summaries(&all_expressions);
+    let contracts = infer_contracts(&all_expressions);
     let recursive_range_summaries = infer_recursive_range_summaries(&all_expressions);
     let nonshrinking_vectors =
         infer_nonshrinking_vectors(&all_expressions, &value_summaries, &predicate_summaries);
@@ -6352,6 +6864,7 @@ pub fn analyze_user_program_report(
         structural_summaries: structural_summaries.clone(),
         recursive_range_summaries,
         nonshrinking_vectors,
+        contracts,
         ..AbstractState::default()
     };
     // Seed facts from bundled/project library forms so public immutable
@@ -6438,6 +6951,7 @@ pub fn analyze_codegen_proofs(typed_program: &TypedExpression) -> Vec<StaticProo
     let guard_summaries = infer_guard_summaries(&all_expressions);
     let predicate_summaries = infer_predicate_summaries(&all_expressions);
     let value_summaries = infer_value_summaries(&all_expressions);
+    let contracts = infer_contracts(&all_expressions);
     let recursive_range_summaries = infer_recursive_range_summaries(&all_expressions);
     let nonshrinking_vectors =
         infer_nonshrinking_vectors(&all_expressions, &value_summaries, &predicate_summaries);
@@ -6449,6 +6963,7 @@ pub fn analyze_codegen_proofs(typed_program: &TypedExpression) -> Vec<StaticProo
         structural_summaries,
         recursive_range_summaries,
         nonshrinking_vectors,
+        contracts,
         ..AbstractState::default()
     };
     let mut proofs = Vec::new();
@@ -7083,6 +7598,78 @@ fn substitute_predicate_body(
     }
 }
 
+fn infer_contracts(expressions: &[&Expression]) -> HashMap<String, FunctionContract> {
+    let mut declared: HashMap<String, (Option<Expression>, Option<Expression>)> = HashMap::new();
+    for expression in expressions {
+        let Expression::Apply(items) = expression else {
+            continue;
+        };
+        let [Expression::Word(keyword), Expression::Word(name), _, clauses @ ..] = items.as_slice()
+        else {
+            continue;
+        };
+        if keyword == "sig" {
+            let mut requires = None;
+            let mut ensures = None;
+            for clause in clauses {
+                if let Expression::Apply(parts) = clause {
+                    if let [Expression::Word(kind), predicate] = parts.as_slice() {
+                        match kind.as_str() {
+                            "requires" => requires = Some(predicate.clone()),
+                            "ensures" => ensures = Some(predicate.clone()),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if requires.is_some() || ensures.is_some() {
+                declared.insert(name.clone(), (requires, ensures));
+            }
+        }
+    }
+
+    let mut contracts = HashMap::new();
+    for expression in expressions {
+        let Expression::Apply(items) = expression else {
+            continue;
+        };
+        let [Expression::Word(keyword), Expression::Word(name), Expression::Apply(lambda)] =
+            items.as_slice()
+        else {
+            continue;
+        };
+        if !matches!(keyword.as_str(), "let" | "letrec")
+            || !matches!(lambda.first(), Some(Expression::Word(head)) if head == "lambda")
+            || lambda.len() < 2
+        {
+            continue;
+        }
+        let Some((requires, ensures)) = declared.get(name) else {
+            continue;
+        };
+        let params: Option<Vec<String>> = lambda
+            .iter()
+            .skip(1)
+            .take(lambda.len().saturating_sub(2))
+            .map(|parameter| match parameter {
+                Expression::Word(name) => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        if let Some(params) = params {
+            contracts.insert(
+                name.clone(),
+                FunctionContract {
+                    params,
+                    requires: requires.clone(),
+                    ensures: ensures.clone(),
+                },
+            );
+        }
+    }
+    contracts
+}
+
 fn infer_value_summaries(expressions: &[&Expression]) -> HashMap<String, ValueSummary> {
     let mut summaries: HashMap<String, ValueSummary> = HashMap::new();
     for _ in 0..expressions.len().max(1) {
@@ -7637,6 +8224,170 @@ mod tests {
         )
         .expect("source should infer");
         analyze_user_program_report(&typed, user_form_count)
+    }
+
+    #[test]
+    fn requires_contract_proves_body_and_checks_callers() {
+        let source = r#"
+            (do
+              (sig first-safe ([Int] -> Int)
+                (requires (> (length xs) 0)))
+              (let first-safe (lambda (xs) (car xs)))
+              (first-safe [7]))
+        "#;
+        assert_eq!(analyze(source, 3), Ok(()));
+
+        let unsafe_source = r#"
+            (do
+              (sig first-safe ([Int] -> Int)
+                (requires (> (length xs) 0)))
+              (let first-safe (lambda (xs) (car xs)))
+              (first-safe []))
+        "#;
+        let error = analyze(unsafe_source, 3).expect_err("empty call violates contract");
+        assert!(error.contains("static contract: precondition"), "{error}");
+    }
+
+    #[test]
+    fn requires_contract_survives_partial_application() {
+        let source = r#"
+            (do
+              (sig f
+                (Int -> Int -> Int)
+                (requires (and (> x 0) (> y 0))))
+              (let f (lambda (x y) x))
+              (let g (f 1))
+              (g 0))
+        "#;
+        let error = analyze(source, 4).expect_err("partial application must retain requires");
+        assert!(
+            error.contains("static contract: precondition definitely false"),
+            "{error}"
+        );
+
+        let immediate = r#"
+            (do
+              (sig f
+                (Int -> Int -> Int)
+                (requires (and (> x 0) (> y 0))))
+              (let f (lambda (x y) x))
+              ((f 1) 0))
+        "#;
+        let error = analyze(immediate, 3).expect_err("curried call must retain requires");
+        assert!(
+            error.contains("static contract: precondition definitely false"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn reflexive_postconditions_are_proved() {
+        let source = r#"
+            (do
+              (sig identity
+                (Int -> Int)
+                (ensures (= result x)))
+              (let identity (lambda (x) x))
+              (identity 2))
+        "#;
+        assert_eq!(analyze(source, 3), Ok(()));
+    }
+
+    #[test]
+    fn verified_ensures_contract_refines_a_direct_result_binding() {
+        let source = r#"
+            (do
+              (sig singleton
+                (Int -> [Int])
+                (ensures (> (length result) 0)))
+              (let singleton (lambda (x) [x]))
+              (let xs (singleton 7))
+              (car xs))
+        "#;
+        assert_eq!(analyze(source, 4), Ok(()));
+    }
+
+    #[test]
+    fn verified_numeric_ensures_refine_a_direct_result_binding() {
+        let source = r#"
+            (do
+              (sig one
+                (Int -> Int)
+                (ensures (= result 1)))
+              (let one (lambda (ignored) 1))
+              (let divisor (one 0))
+              (/ 12 divisor))
+        "#;
+        assert_eq!(analyze(source, 4), Ok(()));
+    }
+
+    #[test]
+    fn numeric_postconditions_are_proved_from_all_branches() {
+        let source = r#"
+            (do
+              (sig clamp-zero
+                (Int -> Int)
+                (ensures (>= result 0)))
+              (let clamp-zero
+                (lambda (x)
+                  (if (< x 0) 0 x)))
+              (let divisor (clamp-zero -5))
+              (if (= divisor 0) 0 (/ 12 divisor)))
+        "#;
+        assert_eq!(analyze(source, 4), Ok(()));
+    }
+
+    #[test]
+    fn contracts_apply_to_letrec_bindings() {
+        let source = r#"
+            (do
+              (sig one
+                (Int -> Int)
+                (requires (>= ignored 0))
+                (ensures (= result 1)))
+              (letrec one (lambda (ignored) 1))
+              (let divisor (one 0))
+              (/ 12 divisor))
+        "#;
+        assert_eq!(analyze(source, 4), Ok(()));
+    }
+
+    #[test]
+    fn contract_predicates_cannot_mutate_or_use_result_in_requires() {
+        let source = r#"
+            (do
+              (sig bad
+                ([Int] -> Int)
+                (requires (= result result)))
+              (let bad (lambda (xs) 0)))
+        "#;
+        let error = analyze(source, 2).expect_err("invalid contract scope must be rejected");
+        assert!(error.contains("Undefined variable: result"), "{error}");
+
+        let impure_source = r#"
+            (do
+              (sig bad
+                ([Int] -> Int)
+                (requires (block (empty! xs) true)))
+              (let bad (lambda (xs) 0)))
+        "#;
+        let error = analyze(impure_source, 2).expect_err("impure contract must be rejected");
+        assert!(error.contains("`empty!` is not allowed"), "{error}");
+    }
+
+    #[test]
+    fn contracts_follow_immutable_function_aliases() {
+        let source = r#"
+            (do
+              (sig singleton
+                (Int -> [Int])
+                (ensures (> (length result) 0)))
+              (let singleton (lambda (x) [x]))
+              (let f singleton)
+              (let xs (f 7))
+              (car xs))
+        "#;
+        assert_eq!(analyze(source, 5), Ok(()));
     }
 
     #[test]
@@ -9020,6 +9771,41 @@ mod tests {
         assert!(predicate_diagnostics
             .iter()
             .any(|message| message.contains("Int overflow possible")));
+    }
+
+    #[test]
+    fn division_safe_predicate_proves_the_relational_overflow_guard() {
+        let source = r#"
+            (let /safe?
+              (lambda a b
+                (and (not (= b 0))
+                     (not (and (= a -2147483648) (= b -1))))))
+            (let divide
+              (lambda numerator denominator
+                (if (/safe? numerator denominator)
+                    (/ numerator denominator)
+                    0)))
+        "#;
+        assert_eq!(analyze(source, 2), Ok(()));
+    }
+
+    #[test]
+    fn division_safe_requires_contract_proves_the_body() {
+        let source = r#"
+            (do
+              (let /safe?
+                (lambda a b
+                  (and (not (= b 0))
+                       (not (and (= a -2147483648) (= b -1))))))
+              (sig divide
+                (Int -> Int -> Int)
+                (requires (and (not (= denominator 0))
+                               (/safe? numerator denominator))))
+              (let divide
+                (lambda (numerator denominator)
+                  (/ numerator denominator))))
+        "#;
+        assert_eq!(analyze(source, 3), Ok(()));
     }
 
     #[test]

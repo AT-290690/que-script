@@ -9283,6 +9283,60 @@ fn"#;
     }
 
     #[test]
+    fn test_sig_contract_predicates_are_checked_as_bool_in_lambda_scope() {
+        let invalid = crate::parser::build(
+            r#"(do
+                  (sig nonnegative (Int -> Int) (requires 42))
+                  (let nonnegative (lambda (x) x)))"#,
+        )
+        .expect("program should parse");
+        let error = crate::infer::infer_with_builtins_typed(
+            &invalid,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .expect_err("non-Boolean contract must not infer");
+        assert!(
+            error.contains("sig contract must be a Bool expression"),
+            "{error}"
+        );
+
+        let valid = crate::parser::build(
+            r#"(do
+                  (sig nonnegative (Int -> Int) (requires (>= x 0)))
+                  (let nonnegative (lambda (x) x)))"#,
+        )
+        .expect("program should parse");
+        crate::infer::infer_with_builtins_typed(
+            &valid,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .expect("parameter-scoped Boolean contract should infer");
+    }
+
+    #[test]
+    fn test_sig_contracts_retain_standard_library_predicates() {
+        let defs = crate::baked::ast_to_definitions(crate::baked::load_ast(), "active library")
+            .expect("active library definitions should load");
+        let expr = crate::parser::merge_std_and_program(
+            r#"(do
+                  (sig singleton
+                    (Int -> [Int])
+                    (ensures (not (empty? result))))
+                  (let singleton (lambda (x) [x]))
+                  (let xs (singleton 7))
+                  (car xs))"#,
+            defs,
+        )
+        .expect("program should merge with the standard library");
+
+        crate::infer::infer_with_builtins_typed(
+            &expr,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .expect("contract predicates should retain standard-library helpers");
+    }
+
+    #[test]
     fn test_baked_native_sig_matches_inferred_lambda_type() {
         let std_ast = crate::baked::load_ast();
         let defs = crate::baked::ast_to_definitions(std_ast, "active library")

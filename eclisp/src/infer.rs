@@ -2099,11 +2099,20 @@ pub struct DeclaredType {
     rigid_vars: HashMap<u64, String>,
 }
 
+/// The predicates attached to a `sig`. Their parameter names are supplied by
+/// the paired lambda, so they are type-checked when that binding is inferred.
+#[derive(Clone, Debug)]
+struct SignatureContract {
+    requires: Option<Expression>,
+    ensures: Option<Expression>,
+}
+
 #[derive(Clone)]
 pub struct InferenceContext {
     pub env: TypeEnv,
     pub mut_scopes: Vec<HashSet<String>>,
     pub declared_type_scopes: Vec<HashMap<String, (DeclaredType, bool)>>,
+    signature_contracts: HashMap<String, SignatureContract>,
     pub enum_scopes: Vec<HashMap<String, Arc<EnumType>>>,
     pub record_scopes: Vec<HashMap<String, Arc<RecordType>>>,
     pub lambda_scope_bases: Vec<usize>,
@@ -2166,11 +2175,7 @@ impl InferenceContext {
         }
     }
 
-    fn type_error_shared(
-        &self,
-        variant: TypeErrorVariant,
-        expr: Arc<[Expression]>,
-    ) -> TypeError {
+    fn type_error_shared(&self, variant: TypeErrorVariant, expr: Arc<[Expression]>) -> TypeError {
         TypeError {
             variant,
             expr,
@@ -2421,8 +2426,10 @@ impl InferenceContext {
                 constructor_type =
                     Type::Function(Box::new(field.typ.clone()), Box::new(constructor_type));
             }
-            self.env
-                .insert(variant.name, TypeScheme::new(scheme_vars.clone(), constructor_type))?;
+            self.env.insert(
+                variant.name,
+                TypeScheme::new(scheme_vars.clone(), constructor_type),
+            )?;
         }
         Ok(())
     }
@@ -2497,15 +2504,20 @@ impl InferenceContext {
             .iter()
             .map(|param| param.var.id)
             .collect::<Vec<_>>();
-        self.env
-            .insert(name.clone(), TypeScheme::new(scheme_vars.clone(), constructor_type))?;
+        self.env.insert(
+            name.clone(),
+            TypeScheme::new(scheme_vars.clone(), constructor_type),
+        )?;
         for field in &record_type.fields {
             self.env.insert(
                 format!("{}/{}", name, field.name),
-                TypeScheme::new(scheme_vars.clone(), Type::Function(
-                    Box::new(Type::Record(record_type.clone())),
-                    Box::new(field.typ.clone()),
-                )),
+                TypeScheme::new(
+                    scheme_vars.clone(),
+                    Type::Function(
+                        Box::new(Type::Record(record_type.clone())),
+                        Box::new(field.typ.clone()),
+                    ),
+                ),
             )?;
         }
         Ok(record_type)
@@ -2797,11 +2809,50 @@ fn infer_extern(exprs: &[Expression], ctx: &mut InferenceContext) -> Result<Type
 }
 
 fn infer_sig(exprs: &[Expression], ctx: &mut InferenceContext) -> Result<Type, String> {
-    let [Expression::Word(_kw), Expression::Word(local_name), type_expr] = exprs else {
-        return Err("sig expects: (sig name Type)".to_string());
+    let [Expression::Word(_kw), Expression::Word(local_name), type_expr, clauses @ ..] = exprs
+    else {
+        return Err(
+            "sig expects: (sig name Type [(requires predicate)] [(ensures predicate)])".to_string(),
+        );
     };
+    let mut saw_requires = false;
+    let mut saw_ensures = false;
+    let mut requires = None;
+    let mut ensures = None;
+    for clause in clauses {
+        let Expression::Apply(items) = clause else {
+            return Err(
+                "sig contract expects: (requires predicate) or (ensures predicate)".to_string(),
+            );
+        };
+        let Some(Expression::Word(keyword)) = items.first() else {
+            return Err(
+                "sig contract expects: (requires predicate) or (ensures predicate)".to_string(),
+            );
+        };
+        if items.len() != 2
+            || !matches!(keyword.as_str(), "requires" | "ensures")
+            || (keyword == "requires" && std::mem::replace(&mut saw_requires, true))
+            || (keyword == "ensures" && std::mem::replace(&mut saw_ensures, true))
+        {
+            return Err(
+                "sig contract expects at most one (requires ...) and one (ensures ...)".to_string(),
+            );
+        }
+        match keyword.as_str() {
+            "requires" => requires = items.get(1).cloned(),
+            "ensures" => ensures = items.get(1).cloned(),
+            _ => unreachable!("validated contract keyword"),
+        }
+    }
     let typ = parse_declared_type_hint(type_expr, ctx)?;
     ctx.declare_type(local_name.clone(), typ)?;
+    if requires.is_some() || ensures.is_some() {
+        ctx.signature_contracts.insert(
+            local_name.clone(),
+            SignatureContract { requires, ensures },
+        );
+    }
     if ctx.collect_expr_types {
         ctx.expr_types.insert(
             expression_id(&exprs[1]),
@@ -2829,7 +2880,10 @@ fn type_hint_words(expr: &Expression, out: &mut HashSet<String>) {
     }
 }
 
-fn fresh_type_parameters(ctx: &mut InferenceContext, names: &[String]) -> Result<Vec<TypeParameter>, String> {
+fn fresh_type_parameters(
+    ctx: &mut InferenceContext,
+    names: &[String],
+) -> Result<Vec<TypeParameter>, String> {
     let mut seen = HashSet::new();
     let mut params = Vec::with_capacity(names.len());
     for name in names {
@@ -2855,12 +2909,17 @@ fn declaration_type_var_map(params: &[TypeParameter]) -> HashMap<String, Type> {
 }
 
 fn type_uses_only_parameters(typ: &Type, params: &[TypeParameter]) -> bool {
-    let permitted = params.iter().map(|param| param.var.id).collect::<HashSet<_>>();
+    let permitted = params
+        .iter()
+        .map(|param| param.var.id)
+        .collect::<HashSet<_>>();
     typ.free_vars().iter().all(|var| permitted.contains(var))
 }
 
 fn is_type_parameter_spelling(name: &str) -> bool {
-    name.chars().next().is_some_and(|first| first.is_ascii_uppercase())
+    name.chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_uppercase())
         && !matches!(name, "Int" | "Dec" | "Bool" | "Char")
 }
 
@@ -2962,11 +3021,8 @@ fn infer_enum(exprs: &[Expression], ctx: &mut InferenceContext) -> Result<Type, 
                             name, variant_name, field_name
                         ));
                     }
-                    let typ = parse_type_hint_with_named_vars(
-                        &pair[1],
-                        ctx,
-                        &mut declaration_vars,
-                    )?;
+                    let typ =
+                        parse_type_hint_with_named_vars(&pair[1], ctx, &mut declaration_vars)?;
                     if !type_uses_only_parameters(&typ, &type_params) {
                         return Err(format!(
                             "enum '{}' variant '{}' field '{}' must have a concrete type, got {}",
@@ -2996,7 +3052,9 @@ fn infer_record(exprs: &[Expression], ctx: &mut InferenceContext) -> Result<Type
     };
     let generic_count = declaration_items
         .iter()
-        .take_while(|item| matches!(item, Expression::Word(word) if is_type_parameter_spelling(word)))
+        .take_while(
+            |item| matches!(item, Expression::Word(word) if is_type_parameter_spelling(word)),
+        )
         .count();
     let parameter_names = declaration_items[..generic_count]
         .iter()
@@ -3547,12 +3605,24 @@ impl Unifier {
                 Type::Function(Box::new(self.apply(a)), Box::new(self.apply(b)))
             }
             Type::Tuple(items) => Type::Tuple(items.iter().map(|t| self.apply(t)).collect()),
-            Type::Enum(enum_type) => Type::Enum(enum_type.instantiate(
-                enum_type.type_args.iter().map(|arg| self.apply(arg)).collect(),
-            )),
-            Type::Record(record_type) => Type::Record(record_type.instantiate(
-                record_type.type_args.iter().map(|arg| self.apply(arg)).collect(),
-            )),
+            Type::Enum(enum_type) => Type::Enum(
+                enum_type.instantiate(
+                    enum_type
+                        .type_args
+                        .iter()
+                        .map(|arg| self.apply(arg))
+                        .collect(),
+                ),
+            ),
+            Type::Record(record_type) => Type::Record(
+                record_type.instantiate(
+                    record_type
+                        .type_args
+                        .iter()
+                        .map(|arg| self.apply(arg))
+                        .collect(),
+                ),
+            ),
             other => other.clone(),
         }
     }
@@ -3679,7 +3749,10 @@ pub fn solve_constraints_list(
             (Type::Enum(a_enum), Type::Enum(b_enum)) if a_enum.name == b_enum.name => {
                 if a_enum.type_args.len() != b_enum.type_args.len() {
                     return Err(SolveError {
-                        message: with_src(format_type_mismatch(&Type::Enum(a_enum), &Type::Enum(b_enum), &src), &src),
+                        message: with_src(
+                            format_type_mismatch(&Type::Enum(a_enum), &Type::Enum(b_enum), &src),
+                            &src,
+                        ),
                         scope: src.scope.clone(),
                         snippet: src_snippet(&src),
                     });
@@ -3696,7 +3769,14 @@ pub fn solve_constraints_list(
             (Type::Record(a_record), Type::Record(b_record)) if a_record.name == b_record.name => {
                 if a_record.type_args.len() != b_record.type_args.len() {
                     return Err(SolveError {
-                        message: with_src(format_type_mismatch(&Type::Record(a_record), &Type::Record(b_record), &src), &src),
+                        message: with_src(
+                            format_type_mismatch(
+                                &Type::Record(a_record),
+                                &Type::Record(b_record),
+                                &src,
+                            ),
+                            &src,
+                        ),
                         scope: src.scope.clone(),
                         snippet: src_snippet(&src),
                     });
@@ -3801,20 +3881,24 @@ pub fn apply_subst_map_to_type(subst: &HashMap<u64, Type>, ty: &Type) -> Type {
                 .map(|it| apply_subst_map_to_type(subst, it))
                 .collect(),
         ),
-        Type::Enum(enum_type) => Type::Enum(enum_type.instantiate(
-            enum_type
-                .type_args
-                .iter()
-                .map(|arg| apply_subst_map_to_type(subst, arg))
-                .collect(),
-        )),
-        Type::Record(record_type) => Type::Record(record_type.instantiate(
-            record_type
-                .type_args
-                .iter()
-                .map(|arg| apply_subst_map_to_type(subst, arg))
-                .collect(),
-        )),
+        Type::Enum(enum_type) => Type::Enum(
+            enum_type.instantiate(
+                enum_type
+                    .type_args
+                    .iter()
+                    .map(|arg| apply_subst_map_to_type(subst, arg))
+                    .collect(),
+            ),
+        ),
+        Type::Record(record_type) => Type::Record(
+            record_type.instantiate(
+                record_type
+                    .type_args
+                    .iter()
+                    .map(|arg| apply_subst_map_to_type(subst, arg))
+                    .collect(),
+            ),
+        ),
         other => other.clone(),
     }
 }
@@ -3868,20 +3952,24 @@ impl<'a> SignatureMatcher<'a> {
             Type::Tuple(items) => {
                 Type::Tuple(items.iter().map(|item| self.apply_inferred(item)).collect())
             }
-            Type::Enum(enum_type) => Type::Enum(enum_type.instantiate(
-                enum_type
-                    .type_args
-                    .iter()
-                    .map(|arg| self.apply_inferred(arg))
-                    .collect(),
-            )),
-            Type::Record(record_type) => Type::Record(record_type.instantiate(
-                record_type
-                    .type_args
-                    .iter()
-                    .map(|arg| self.apply_inferred(arg))
-                    .collect(),
-            )),
+            Type::Enum(enum_type) => Type::Enum(
+                enum_type.instantiate(
+                    enum_type
+                        .type_args
+                        .iter()
+                        .map(|arg| self.apply_inferred(arg))
+                        .collect(),
+                ),
+            ),
+            Type::Record(record_type) => Type::Record(
+                record_type.instantiate(
+                    record_type
+                        .type_args
+                        .iter()
+                        .map(|arg| self.apply_inferred(arg))
+                        .collect(),
+                ),
+            ),
             _ => typ.clone(),
         }
     }
@@ -3993,11 +4081,7 @@ impl<'a> SignatureMatcher<'a> {
             Type::Var(_) => Ok(()),
             _ => match &inferred {
                 Type::Var(var) if !self.is_rigid(var.id) => self.bind_inferred(var.id, declared),
-                Type::Int
-                | Type::Dec
-                | Type::Bool
-                | Type::Char
-                | Type::Unit => {
+                Type::Int | Type::Dec | Type::Bool | Type::Char | Type::Unit => {
                     if declared == &inferred {
                         Ok(())
                     } else {
@@ -4137,6 +4221,7 @@ fn infer_rec(exprs: &[Expression], ctx: &mut InferenceContext) -> Result<Type, S
     if let Expression::Word(var_name) = var_expr {
         let name = var_name.to_string();
         let declared_type = ctx.declared_type_in_current_scope(&name);
+        let signature_contract = ctx.signature_contracts.get(&name).cloned();
 
         // assign a fresh monotype placeholder
         let tv = ctx.fresh_var();
@@ -4207,11 +4292,109 @@ fn infer_rec(exprs: &[Expression], ctx: &mut InferenceContext) -> Result<Type, S
             let declared_scheme = generalize(&ctx.env, declared_type.typ.clone());
             ctx.env.insert(name.clone(), declared_scheme)?;
             ctx.mark_declared_type_used(&name);
+            check_signature_contracts_for_binding(
+                &name,
+                value_expr,
+                &declared_type.typ,
+                signature_contract,
+                ctx,
+            )?;
         }
+        ctx.signature_contracts.remove(&name);
         Ok(Type::Unit)
     } else {
         Err("Let variable must be a variable name".to_string())
     }
+}
+
+fn signature_function_parts(typ: &Type) -> (Vec<Type>, Type) {
+    let mut params = Vec::new();
+    let mut current = typ;
+    while let Type::Function(input, output) = current {
+        params.push((**input).clone());
+        current = output;
+    }
+    // A zero-argument Calque lambda is represented as `() -> T`, not a
+    // one-argument function whose caller supplies a value.
+    if params.len() == 1 && params[0] == Type::Unit {
+        params.clear();
+    }
+    (params, current.clone())
+}
+
+fn check_contract_predicate_type(
+    predicate: &Expression,
+    params: &[String],
+    param_types: &[Type],
+    result_type: Option<&Type>,
+    ctx: &InferenceContext,
+) -> Result<(), String> {
+    let mut contract_ctx = ctx.clone();
+    contract_ctx.enter_lexical_scope();
+    let checked = (|| -> Result<(), String> {
+        for (name, typ) in params.iter().zip(param_types) {
+            contract_ctx
+                .env
+                .insert(name.clone(), TypeScheme::monotype(typ.clone()))?;
+        }
+        if let Some(result_type) = result_type {
+            contract_ctx
+                .env
+                .insert("result".to_string(), TypeScheme::monotype(result_type.clone()))?;
+        }
+        let inferred = infer_expr(predicate, &mut contract_ctx)?;
+        contract_ctx.add_constraint(
+            inferred,
+            Type::Bool,
+            contract_ctx.type_error(TypeErrorVariant::Source, vec![predicate.clone()]),
+        );
+        solve_constraints_list(&contract_ctx.constraints)
+            .map(|_| ())
+            .map_err(|error| error.message)
+    })();
+    contract_ctx.exit_lexical_scope();
+    checked.map_err(|error| format!("sig contract must be a Bool expression: {error}"))
+}
+
+fn check_signature_contracts_for_binding(
+    name: &str,
+    value_expr: &Expression,
+    signature_type: &Type,
+    contract: Option<SignatureContract>,
+    ctx: &InferenceContext,
+) -> Result<(), String> {
+    let Some(contract) = contract else {
+        return Ok(());
+    };
+    let Expression::Apply(lambda) = value_expr else {
+        return Err(format!("sig contract for '{name}' requires a lambda binding"));
+    };
+    if !matches!(lambda.first(), Some(Expression::Word(keyword)) if keyword == "lambda") {
+        return Err(format!("sig contract for '{name}' requires a lambda binding"));
+    }
+    let params: Option<Vec<String>> = lambda
+        .iter()
+        .skip(1)
+        .take(lambda.len().saturating_sub(2))
+        .map(|parameter| match parameter {
+            Expression::Word(name) => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    let Some(params) = params else {
+        return Err(format!("sig contract for '{name}' requires named lambda parameters"));
+    };
+    let (param_types, result_type) = signature_function_parts(signature_type);
+    if params.len() != param_types.len() {
+        return Err(format!("sig contract for '{name}' has the wrong number of lambda parameters"));
+    }
+    if let Some(predicate) = contract.requires.as_ref() {
+        check_contract_predicate_type(predicate, &params, &param_types, None, ctx)?;
+    }
+    if let Some(predicate) = contract.ensures.as_ref() {
+        check_contract_predicate_type(predicate, &params, &param_types, Some(&result_type), ctx)?;
+    }
+    Ok(())
 }
 
 fn infer_let(exprs: &[Expression], ctx: &mut InferenceContext) -> Result<Type, String> {
@@ -4233,6 +4416,7 @@ fn infer_let(exprs: &[Expression], ctx: &mut InferenceContext) -> Result<Type, S
     if let Expression::Word(var_name) = var_expr {
         let value_type = infer_expr(value_expr, ctx)?;
         let declared_type = ctx.declared_type_in_current_scope(var_name);
+        let signature_contract = ctx.signature_contracts.get(var_name).cloned();
 
         let constraints_vec: Vec<(Type, Type, TypeError)> = ctx
             .constraints
@@ -4276,6 +4460,16 @@ fn infer_let(exprs: &[Expression], ctx: &mut InferenceContext) -> Result<Type, S
             TypeScheme::monotype(solved_type.clone())
         };
 
+        if let Some(declared_type) = declared_type.as_ref() {
+            check_signature_contracts_for_binding(
+                var_name,
+                value_expr,
+                &declared_type.typ,
+                signature_contract,
+                ctx,
+            )?;
+        }
+        ctx.signature_contracts.remove(var_name);
         ctx.env.insert(var_name.clone(), scheme)?;
         Ok(Type::Unit)
     } else {
@@ -4909,6 +5103,7 @@ fn infer_with_builtins_typed_internal(
         env,
         mut_scopes: vec![HashSet::new()],
         declared_type_scopes: vec![HashMap::new()],
+        signature_contracts: HashMap::new(),
         enum_scopes: vec![HashMap::new()],
         record_scopes: vec![HashMap::new()],
         lambda_scope_bases: Vec::new(),

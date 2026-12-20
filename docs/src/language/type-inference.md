@@ -32,6 +32,86 @@ generate. The signature supplies the expected result type.
 (let restored (deserialize saved))
 ```
 
+### Preconditions with `requires`
+
+`sig` can also attach a pure precondition to a named function. The analyser
+assumes that predicate while checking the function body, and asks callers to
+establish it before a direct call:
+
+```que
+(sig first-safe
+  ([Int] -> Int)
+  (requires (not (empty? xs))))
+
+(let first-safe
+  (lambda (xs)
+    (car xs))) ; proven safe by the contract
+
+(first-safe [7]) ; accepted
+; (first-safe []) ; strict warning: precondition definitely false
+```
+
+The names in the predicate are the lambda's parameter names. A contract is a
+static proof aid, not a runtime assertion: it keeps ordinary Calque warnings
+useful while letting a function state the invariant it expects from callers.
+Use side-effect-free predicates such as comparisons, `empty?`, and `length`.
+Contracts reject mutation and host-I/O operations such as `push!`, `empty!`,
+`read!`, and `print!`; they describe a fact, rather than running a second
+piece of program logic. Their predicates are type-checked as `Bool` in the
+paired lambda's parameter scope, so a misspelled parameter or `(requires 42)`
+is a regular checker error.
+
+An `ensures` clause describes the returned value with the special name
+`result`. Calque checks the function body can establish it, then carries the
+fact into a direct result binding:
+
+```que
+(sig singleton
+  (Int -> [Int])
+  (ensures (not (empty? result))))
+
+(let singleton (lambda (x) [x]))
+(let xs (singleton 7))
+(car xs) ; proven safe
+```
+
+Only a postcondition the analyser has proved is propagated to callers. As with
+`requires`, this is currently static analysis—not a runtime assertion or a
+license to remove runtime safety checks.
+
+Postconditions work for scalar facts too. Here the exact result makes the
+later division statically safe:
+
+```que
+(sig one
+  (Int -> Int)
+  (ensures (= result 1)))
+
+(let one (lambda (ignored) 1))
+(let divisor (one 0))
+(/ 12 divisor) ; divisor is proven nonzero
+```
+
+Range guarantees can be proved across branches, too:
+
+```que
+(sig clamp-zero
+  (Int -> Int)
+  (ensures (>= result 0)))
+
+(let clamp-zero
+  (lambda (x)
+    (if (< x 0) 0 x)))
+```
+
+`requires` and `ensures` work with `letrec` just as they do with `let`. The
+precondition is available while checking the recursive body; recursive calls
+are still checked normally, and contracts never remove a runtime safety check.
+
+Contracts also follow an immutable function alias, so `(let f singleton)`
+retains the same `requires` and verified `ensures` facts at a direct `(f ...)`
+call.
+
 The type above is the physical representation of a `Table` in the current
 library: a vector of buckets, each containing `{key value}` entries. Programs
 normally use `Table/new`, `Table/set!`, and `Table/get`; the representation only

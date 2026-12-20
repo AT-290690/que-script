@@ -84,15 +84,24 @@ fn candidate_library_paths() -> Vec<PathBuf> {
             out.push(PathBuf::from(path));
         }
     }
-    out.push(default_external_library_path());
 
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
             out.push(dir.join("que-lib.lisp"));
+            // AI bundles deliberately keep the executable in `bin/` and the
+            // matching library at the bundle root.  Looking one directory up
+            // makes the archive self-contained while retaining the ordinary
+            // installed layouts above.
+            if let Some(bundle_root) = dir.parent() {
+                out.push(bundle_root.join("que-lib.lisp"));
+            }
             out.push(dir.join("../share/que/que-lib.lisp"));
         }
     }
 
+    // An explicitly installed library remains the fallback for launchers
+    // that do not ship a colocated copy.
+    out.push(default_external_library_path());
     out.push(PathBuf::from("./dist/que-lib.lisp"));
     out
 }

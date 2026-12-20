@@ -149,10 +149,12 @@ fn collect_free_idents(expr: &Expression, bound: &mut HashSet<String>, acc: &mut
                 if op == "do" {
                     for it in &exprs[1..] {
                         if let Expression::Apply(sig_items) = it {
-                            if matches!(sig_items.first(), Some(Expression::Word(w)) if w == "sig") {
+                            if matches!(sig_items.first(), Some(Expression::Word(w)) if w == "sig")
+                            {
                                 if let Some(type_hint) = sig_items.get(2) {
                                     collect_type_hint_idents(type_hint, acc);
                                 }
+                                collect_sig_contract_idents(sig_items, bound, acc);
                                 continue;
                             }
                         }
@@ -212,6 +214,7 @@ fn collect_free_idents(expr: &Expression, bound: &mut HashSet<String>, acc: &mut
                     if let Some(type_hint) = exprs.get(2) {
                         collect_type_hint_idents(type_hint, acc);
                     }
+                    collect_sig_contract_idents(exprs, bound, acc);
                     return;
                 }
                 if op == "enum" {
@@ -274,6 +277,38 @@ fn collect_free_idents(expr: &Expression, bound: &mut HashSet<String>, acc: &mut
             }
         }
         _ => {}
+    }
+}
+
+/// Contract predicates are executable expressions, not type syntax.  The
+/// standard-library tree shaker must therefore retain every helper they use
+/// (for example `empty?` in an `ensures` clause).
+fn collect_sig_contract_idents(
+    sig_items: &[Expression],
+    bound: &HashSet<String>,
+    acc: &mut HashSet<String>,
+) {
+    for clause in sig_items.iter().skip(3) {
+        let Expression::Apply(parts) = clause else {
+            continue;
+        };
+        let Some(Expression::Word(kind)) = parts.first() else {
+            continue;
+        };
+        if !matches!(kind.as_str(), "requires" | "ensures") {
+            continue;
+        }
+        let Some(predicate) = parts.get(1) else {
+            continue;
+        };
+
+        let mut scoped = bound.clone();
+        // `result` is supplied by postcondition checking rather than by the
+        // surrounding program, so it is never a standard-library dependency.
+        if kind == "ensures" {
+            scoped.insert("result".to_string());
+        }
+        collect_free_idents(predicate, &mut scoped, acc);
     }
 }
 
@@ -423,13 +458,14 @@ fn tree_shake(
                                             && !matches!(param.as_str(), "Int" | "Dec" | "Bool" | "Char"))
                                 })
                                 .count();
-                            for type_hint in declarations[generic_count..].iter().skip(1).step_by(2) {
+                            for type_hint in declarations[generic_count..].iter().skip(1).step_by(2)
+                            {
                                 collect_type_hint_idents(type_hint, &mut deps);
                             }
                         }
                         _ => {
-                        let mut scoped = HashSet::new();
-                        collect_free_idents(&list[2], &mut scoped, &mut deps);
+                            let mut scoped = HashSet::new();
+                            collect_free_idents(&list[2], &mut scoped, &mut deps);
                         }
                     }
                     if let Some(signature) = signatures.get(name) {
@@ -2215,9 +2251,7 @@ fn destructure_pattern(
                     let record_fields = elements
                         .iter()
                         .map(|element| match element {
-                            Expression::Word(field_name) => {
-                                Some((field_name.as_str(), element))
-                            }
+                            Expression::Word(field_name) => Some((field_name.as_str(), element)),
                             Expression::Apply(parts) => match &parts[..] {
                                 [Expression::Word(field_name), binding] => {
                                     Some((field_name.as_str(), binding))
@@ -2243,7 +2277,9 @@ fn destructure_pattern(
                         };
 
                         for (field_name, binding_pattern) in record_fields {
-                            if field_name == "_" || matches!(binding_pattern, Expression::Word(name) if name == "_") {
+                            if field_name == "_"
+                                || matches!(binding_pattern, Expression::Word(name) if name == "_")
+                            {
                                 continue;
                             }
                             let (field_bindings, _) = destructure_pattern(
@@ -3023,7 +3059,7 @@ fn rename_block_sequence_item(
     let Expression::Apply(items) = expr else {
         return rename_block_expr(expr, names, binding_counter);
     };
-    if let [Expression::Word(kw), Expression::Word(name), rhs] = &items[..] {
+    if let [Expression::Word(kw), Expression::Word(name), rhs, ..] = &items[..] {
         if kw == "let" || kw == "letrec" || kw == "mut" {
             let fresh = fresh_block_binding(name, binding_counter);
             let renamed_rhs = if kw == "letrec" {
@@ -3045,11 +3081,19 @@ fn rename_block_sequence_item(
                 .entry(name.clone())
                 .or_insert_with(|| fresh_block_binding(name, binding_counter))
                 .clone();
-            return Expression::Apply(vec![
+            let mut renamed = vec![
                 Expression::Word(kw.clone()),
                 Expression::Word(fresh),
                 rename_block_expr(rhs.clone(), names, binding_counter),
-            ]);
+            ];
+            renamed.extend(
+                items
+                    .iter()
+                    .skip(3)
+                    .cloned()
+                    .map(|item| rename_block_expr(item, names, binding_counter)),
+            );
+            return Expression::Apply(renamed);
         }
     }
     rename_block_expr(Expression::Apply(items), names, binding_counter)
