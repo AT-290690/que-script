@@ -4634,6 +4634,35 @@ fn contains_recursive_call(expr: &Expression, function: &str) -> bool {
             .any(|child| contains_recursive_call(child, function))
 }
 
+/// A value summary is only sound when its returned value can be understood
+/// without simulating effects.  In particular, expanding a helper that builds
+/// an output vector imperatively used to expose its initial `[]` binding and
+/// incorrectly conclude that calls such as `(reverse [1 2])` were empty.
+///
+/// Keep this deliberately structural rather than naming library helpers: any
+/// effectful body is not a transparent value summary.  It may still acquire a
+/// useful result fact through an independently verified contract.
+fn contains_mutation(expr: &Expression) -> bool {
+    let Expression::Apply(items) = expr else {
+        return false;
+    };
+    matches!(
+        items.first().and_then(word),
+        Some(
+            "mut"
+                | "alter!"
+                | "set!"
+                | "push!"
+                | "pop!"
+                | "pop-val!"
+                | "empty!"
+                | "capacity!"
+                | "Table/set!"
+                | "Table/delete!"
+        )
+    ) || items.iter().skip(1).any(contains_mutation)
+}
+
 fn contains_if(expr: &Expression) -> bool {
     let Expression::Apply(items) = expr else {
         return false;
@@ -8171,7 +8200,8 @@ fn infer_value_summaries(expressions: &[&Expression]) -> HashMap<String, ValueSu
             // otherwise make analysis exponential and exhaust the compiler's
             // stack. Inferring recursive postconditions needs a fixed point;
             // until then their result remains conservatively unknown.
-            if keyword == "letrec" || contains_recursive_call(body, name) {
+            if keyword == "letrec" || contains_recursive_call(body, name) || contains_mutation(body)
+            {
                 continue;
             }
             let summary = ValueSummary {
@@ -8820,6 +8850,38 @@ mod tests {
               (with-prefix []))
         "#;
         assert_eq!(analyze(source, 5), Ok(()));
+    }
+
+    #[test]
+    fn effectful_vector_builders_do_not_produce_false_empty_result_summaries() {
+        let source = r#"
+            (do
+              (let empty? (lambda (xs) (= (length xs) 0)))
+              (sig frst
+                ([T] -> T)
+                (requires (not (empty? xs))))
+              (let frst (lambda (xs) (car xs)))
+              (let transform
+                (lambda (xs)
+                  (do
+                    (let out [])
+                    (push! 1 out)
+                    out)))
+              (frst (transform [7 8])))
+        "#;
+        let findings = diagnostics(source, 5);
+        assert!(
+            findings
+                .iter()
+                .any(|message| message.contains("precondition not proven")),
+            "{findings:?}"
+        );
+        assert!(
+            !findings
+                .iter()
+                .any(|message| message.contains("precondition definitely false")),
+            "{findings:?}"
+        );
     }
 
     #[test]
