@@ -135,6 +135,7 @@ fn base_library_defs() -> Result<Vec<Expression>, String> {
         "./lisp/fp.lisp",
         "./lisp/ds.lisp",
     ] {
+        eprintln!("quebake: reading {path}");
         defs.extend(load_defs_from_path(path, false)?);
     }
     Ok(defs)
@@ -183,6 +184,7 @@ fn run() -> io::Result<()> {
         );
     }
 
+    eprintln!("quebake: combining {} definitions", defs.len());
     let wrapped = Expression::Apply(
         std::iter::once(Expression::Word("do".to_string()))
             .chain(defs)
@@ -194,6 +196,7 @@ fn run() -> io::Result<()> {
             fs::create_dir_all(parent)?;
         }
     }
+    eprintln!("quebake: serializing library");
     fs::write(&output_path, format!("{}\n", wrapped.to_lisp()))?;
     if !bundle_paths.is_empty() {
         eprintln!("quebake: included {} bundle file(s)", bundle_paths.len());

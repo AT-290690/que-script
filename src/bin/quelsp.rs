@@ -662,6 +662,8 @@ impl ServerState {
 
         for keyword in [
             "sig",
+            "requires",
+            "ensures",
             "loop",
             "set!",
             "capacity!",
@@ -733,6 +735,8 @@ impl ServerState {
         let prefix = completion_prefix_and_range(text, position);
         for keyword in [
             "sig",
+            "requires",
+            "ensures",
             "loop",
             "set!",
             "capacity!",

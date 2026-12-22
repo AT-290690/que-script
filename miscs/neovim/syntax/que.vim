@@ -13,10 +13,10 @@ syn match queNumber /\v<[-+]?\d+(\.\d+)?>/
 
 " --- Keywords (Control Flow & Structure) ---
 syn keyword queKeyword
-      \ lambda comp if let letrec letmacro mut do block while enum record match
+      \ lambda comp if let letrec letmacro mut do block while enum record match sig requires ensures
       \ cond unless when when-not loop and or not quote qq uq uqs gensym
       \ fst snd
-      \ macroexpand macroexpand-1 as sig
+      \ macroexpand macroexpand-1 as
 
 " Keyword forms containing punctuation cannot be expressed reliably with
 " :syn keyword because characters such as &, ! and . are not keyword chars.

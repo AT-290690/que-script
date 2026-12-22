@@ -2264,6 +2264,31 @@ xs)"#,
     }
 
     #[test]
+    fn test_lsp_base_environment_includes_contract_keywords() {
+        let (_, _, signatures, _) = crate::lsp_native_core::build_base_environment(&[]);
+        assert_eq!(
+            signatures.get("sig").map(String::as_str),
+            Some("name -> Type -> contract clauses... -> ()")
+        );
+        assert_eq!(
+            signatures.get("let").map(String::as_str),
+            Some("name -> value -> () (immutable binding)")
+        );
+        assert_eq!(
+            signatures.get("letrec").map(String::as_str),
+            Some("name -> value -> () (recursive immutable binding)")
+        );
+        assert_eq!(
+            signatures.get("requires").map(String::as_str),
+            Some("signature precondition clause")
+        );
+        assert_eq!(
+            signatures.get("ensures").map(String::as_str),
+            Some("signature postcondition clause")
+        );
+    }
+
+    #[test]
     fn test_lsp_symbol_prefix_at_position_keeps_namespace_slash() {
         let prefix = crate::lsp_native_core::symbol_prefix_at_position(
             "(let data/department_id 1)\ndata/",
@@ -7157,6 +7182,23 @@ out"#,
     }
 
     #[test]
+    fn test_wasm_lsp_completions_include_contract_keywords() {
+        for (prefix, expected_label) in [("req", "requires"), ("ens", "ensures")] {
+            let completion_json =
+                crate::wasm_api::lsp_completions_at(prefix.to_string(), 0, prefix.len() as u32);
+            let items: serde_json::Value = serde_json::from_str(&completion_json)
+                .expect("completion response should be valid JSON");
+            let item = items
+                .as_array()
+                .expect("completion response should be an array")
+                .iter()
+                .find(|item| item["label"] == expected_label)
+                .expect("contract keyword should be offered as a completion");
+            assert_eq!(item["kind"], "keyword");
+        }
+    }
+
+    #[test]
     fn test_lsp_base_environment_includes_stdin_host_externs() {
         let std_defs = crate::lsp_native_core::load_std_definitions();
         let (_env, _next_id, signatures, effects) =
@@ -8376,6 +8418,38 @@ parse-value"#;
             .expect("unproven get should produce a static-analysis warning");
         assert_eq!(warning.get("severity"), Some(&serde_json::json!("warning")));
         assert_eq!(warning["range"]["start"]["line"], serde_json::json!(3));
+    }
+
+    #[test]
+    fn test_wasm_lsp_reports_forwarded_contract_violations() {
+        let source = r#"; use-strict-warnings!
+(let in-bounds? (lambda (i xs) (and (>= i 0) (< i (length xs)))))
+(sig at (Int -> [Int] -> Int) (requires (in-bounds? i xs)))
+(let at (lambda (i xs) (get i xs)))
+(let invoke (lambda (f i xs) (f i xs)))
+(let outer (lambda (f i xs) (invoke f i xs)))
+(let apply-at (invoke at))
+(outer at 99 [10 20 30])
+(apply-at 99 [10 20 30])"#;
+        let diagnostics_json = crate::wasm_api::lsp_diagnostics(source.to_string());
+        let diagnostics: serde_json::Value =
+            serde_json::from_str(&diagnostics_json).expect("diagnostics should be valid JSON");
+        let findings = diagnostics
+            .as_array()
+            .expect("diagnostics should be an array")
+            .iter()
+            .filter(|item| {
+                item.get("message")
+                    .and_then(|value| value.as_str())
+                    .is_some_and(|message| {
+                        message.contains("precondition definitely false for `at`")
+                    })
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(findings.len(), 2, "got: {diagnostics_json}");
+        assert!(findings
+            .iter()
+            .all(|finding| finding.get("severity") == Some(&serde_json::json!("warning"))));
     }
 
     #[test]

@@ -214,6 +214,8 @@ pub fn explain_program_with_effects_and_source(
             "static_arithmetic"
         } else if message.starts_with("termination:") {
             "termination"
+        } else if message.starts_with("static contract:") {
+            "static_contract"
         } else {
             "static_analysis"
         };
@@ -326,7 +328,7 @@ pub fn render_text(report: &ExplainReport) -> String {
         .filter(|warning| {
             matches!(
                 warning.kind.as_str(),
-                "static_bounds" | "static_arithmetic" | "termination"
+                "static_bounds" | "static_arithmetic" | "static_contract" | "termination"
             )
         })
         .collect::<Vec<_>>();
@@ -393,7 +395,11 @@ pub fn render_text(report: &ExplainReport) -> String {
     for warning in report.warnings.iter().filter(|warning| {
         !matches!(
             warning.kind.as_str(),
-            "static_bounds" | "static_arithmetic" | "termination" | "host_imports"
+            "static_bounds"
+                | "static_arithmetic"
+                | "static_contract"
+                | "termination"
+                | "host_imports"
         )
     }) {
         lines.push(format!("  {}: {}", warning.kind, warning.message));
@@ -1332,6 +1338,27 @@ mod tests {
                         .as_str()
                         .is_some_and(|message| message.contains("overflow"))
             })));
+    }
+
+    #[test]
+    fn explain_renders_contract_warnings_under_correctness() {
+        let report = explain_source(
+            "(let in-bounds? (lambda (i xs) (and (>= i 0) (< i (length xs)))))\n\
+             (sig at (Int -> [Int] -> Int) (requires (in-bounds? i xs)))\n\
+             (let at (lambda (i xs) (get i xs)))\n\
+             (at 99 [10 20 30])",
+        );
+        assert!(report
+            .warnings
+            .iter()
+            .any(|warning| warning.kind == "static_contract"));
+        let text = render_text(&report);
+        let correctness = text.find("Correctness:").expect("correctness section");
+        let performance = text.find("Performance:").expect("performance section");
+        let contract = text
+            .find("static contract: precondition definitely false")
+            .expect("contract warning");
+        assert!(contract > correctness && contract < performance, "{text}");
     }
 
     #[test]
