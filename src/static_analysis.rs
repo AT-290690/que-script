@@ -3286,13 +3286,17 @@ fn predicate_truth(
         return None;
     };
     match items.as_slice() {
-        // A parameter is an immutable value for the duration of a single
-        // call.  Recognise the elementary reflexive facts directly rather
-        // than requiring an interval proof for `(= x x)`, `(<= x x)`, or
-        // `(>= x x)`. Restrict this to words: duplicating an arbitrary call
-        // expression would not establish that two effectful evaluations agree.
-        [Expression::Word(op), Expression::Word(left), Expression::Word(right)]
-            if matches!(op.as_str(), "=" | "<=" | ">=") && left == right =>
+        // A parameter is stable for the duration of a single call.  The same
+        // is true for expressions built exclusively from non-mutating core
+        // operations, such as `(length xs)`. Recognise reflexive facts
+        // directly rather than requiring an interval proof for
+        // `(= value value)`, `(<= value value)`, or `(>= value value)`.
+        // Unknown calls and mutation stay excluded: evaluating the same
+        // spelling twice does not in general yield the same value.
+        [Expression::Word(op), left, right]
+            if matches!(op.as_str(), "=" | "<=" | ">=")
+                && left.to_lisp() == right.to_lisp()
+                && is_stable_contract_expression(left) =>
         {
             Some(true)
         }
@@ -3382,6 +3386,71 @@ fn predicate_truth(
             predicate_truth(&expanded, facts, expansion_depth + 1)
         }
         _ => None,
+    }
+}
+
+/// Whether evaluating an expression cannot mutate program state or invoke an
+/// unknown callback. This is intentionally a small core-language set used for
+/// reflexive contract facts only; it is not a replacement for effect
+/// inference. A possible trap is fine here: if evaluation returns, evaluating
+/// the identical expression has the identical value.
+fn is_stable_contract_expression(expr: &Expression) -> bool {
+    match expr {
+        Expression::Int(_) | Expression::Dec(_) | Expression::Word(_) => true,
+        Expression::Apply(items) => {
+            let Some(Expression::Word(op)) = items.first() else {
+                return false;
+            };
+            matches!(
+                op.as_str(),
+                "+" | "+#"
+                    | "+."
+                    | "-"
+                    | "-#"
+                    | "-."
+                    | "*"
+                    | "*#"
+                    | "*."
+                    | "/"
+                    | "/#"
+                    | "/."
+                    | "%"
+                    | "%."
+                    | "="
+                    | "=?"
+                    | "=#"
+                    | "=~"
+                    | "=."
+                    | "<"
+                    | "<#"
+                    | "<."
+                    | ">"
+                    | ">#"
+                    | ">."
+                    | "<="
+                    | "<=#"
+                    | "<=."
+                    | ">="
+                    | ">=#"
+                    | ">=."
+                    | "not"
+                    | "and"
+                    | "or"
+                    | "~"
+                    | "^"
+                    | "|"
+                    | "&"
+                    | "<<"
+                    | ">>"
+                    | "length"
+                    | "empty?"
+                    | "not-empty?"
+                    | "in-bounds?"
+                    | "Int->Dec"
+                    | "Dec->Int"
+                    | "char"
+            ) && items.iter().skip(1).all(is_stable_contract_expression)
+        }
     }
 }
 
@@ -8925,6 +8994,19 @@ mod tests {
                 (ensures (= result x)))
               (let identity (lambda (x) x))
               (identity 2))
+        "#;
+        assert_eq!(analyze(source, 3), Ok(()));
+    }
+
+    #[test]
+    fn reflexive_length_postconditions_are_proved() {
+        let source = r#"
+            (do
+              (sig ident
+                ([T] -> [T])
+                (ensures (= (length result) (length xs))))
+              (let ident (lambda (xs) xs))
+              (ident [7 8]))
         "#;
         assert_eq!(analyze(source, 3), Ok(()));
     }
