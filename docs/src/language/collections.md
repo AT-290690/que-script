@@ -63,8 +63,8 @@ Strings are sequences of `Char` values, so their language type is `[Char]`:
 
 ```que
 (let title "Calque")
-(get 0 title)      ; 'Q'
-(length title)     ; 3
+(get 0 title)      ; 'C'
+(length title)     ; 6
 (cons "Hello, " title)
 ```
 

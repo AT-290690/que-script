@@ -32,7 +32,7 @@ fi
 "$root_dir/scripts/build-ai-runner.sh" >/dev/null
 
 mkdir -p "$bundle_dir/assets" "$bundle_dir/vendor/binaryen" "$bundle_dir/bin" \
-  "$bundle_dir/examples" "$out_dir"
+  "$bundle_dir/docs/src" "$bundle_dir/examples/demo" "$out_dir"
 cp "$ai_dir/runner/calque-ai.mjs" "$bundle_dir/calque-ai.mjs"
 cp "$root_dir/dist/que_bg.wasm" "$bundle_dir/assets/que_bg.wasm"
 cp "$ai_dir/node_modules/binaryen/index.js" "$bundle_dir/vendor/binaryen/index.js"
@@ -41,12 +41,15 @@ cp "$library" "$bundle_dir/que-lib.lisp"
 cp "$ai_dir/direct-c/calque-ai-direct-c.sh" "$bundle_dir/"
 cp "$ai_dir/direct-c/COMBINED-README.md" "$bundle_dir/README.md"
 cp "$ai_dir/direct-c/CALQUE-AGENT-GUIDE.md" "$bundle_dir/"
-# Keep the complete book source and its included demo programs local. Coding
-# agents often cannot fetch external documentation after a ZIP upload, so
-# README.md points them here before they write Calque.
-cp -R "$root_dir/docs/src" "$bundle_dir/docs"
-cp -R "$root_dir/examples/demo" "$bundle_dir/examples/"
+# Keep the complete book source and its included demo programs local. Preserve
+# the repository layout: mdBook includes in docs/src/examples resolve through
+# ../../../examples/demo, and agents get one canonical copy of each demo.
+cp -R "$root_dir/docs/src/." "$bundle_dir/docs/src/"
+cp -R "$root_dir/examples/demo/." "$bundle_dir/examples/demo/"
+# Finder metadata must never become part of a release archive.
+find "$bundle_dir" -name .DS_Store -type f -delete
 chmod 755 "$bundle_dir/calque-ai.mjs" "$bundle_dir/calque-ai-direct-c.sh" "$bundle_dir/bin/que"
 
+rm -f "$out_dir/$bundle_name.zip"
 (cd "$stage_dir" && zip -q -r "$out_dir/$bundle_name.zip" "$bundle_name")
 echo "$out_dir/$bundle_name.zip"

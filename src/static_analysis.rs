@@ -776,6 +776,48 @@ fn refine_bounded_loop_updates(
         let Some(initial) = integer_interval(&Expression::Word(name.clone()), entry) else {
             continue;
         };
+        // A common counted-loop recurrence: `total += counter`.  The normal
+        // per-iteration delta refinement only understands constants, which
+        // used to leave this accumulator at its initial value and miss a
+        // genuine Int overflow.
+        if name != *counter {
+            let [value] = values.as_slice() else {
+                continue;
+            };
+            let is_counter_accumulation = matches!(value,
+                Expression::Apply(parts) if matches!(parts.as_slice(),
+                    [Expression::Word(add), Expression::Word(left), Expression::Word(right)]
+                        if add == "+" && ((left == &name && right == counter) || (left == counter && right == &name))
+                )
+            );
+            if is_counter_accumulation && start >= 0 {
+                let last = i64::from(end) - i64::from(op == "<");
+                let sum_to = |value: i64| {
+                    if value <= 0 {
+                        Some(0)
+                    } else {
+                        value
+                            .checked_mul(value.checked_add(1)?)
+                            .and_then(|product| product.checked_div(2))
+                    }
+                };
+                let increment = sum_to(last).and_then(|total| {
+                    sum_to(i64::from(start) - 1).and_then(|before| total.checked_sub(before))
+                });
+                if let Some(maximum) = increment.and_then(|value| initial.max.checked_add(value)) {
+                    let range = IntInterval {
+                        min: initial.min,
+                        max: maximum,
+                    };
+                    header.integer_ranges.insert(name.clone(), range);
+                    header
+                        .integer_alternatives
+                        .insert(name.clone(), vec![range]);
+                    header.integer_constants.remove(&name);
+                }
+                continue;
+            }
+        }
         let mut delta_min = 0_i64;
         let mut delta_max = 0_i64;
         let mut understood = true;
@@ -6293,7 +6335,7 @@ fn validate_lambda_with_contract(
                 let mut substitutions = HashMap::new();
                 substitutions.insert("result", body);
                 let predicate = substitute_predicate_body(ensures, &substitutions);
-                ensures_proven = predicate_truth(&predicate, &scoped, 0) == Some(true);
+                ensures_proven = postcondition_proven_for_return(body, ensures, &scoped);
                 if !ensures_proven {
                     record_diagnostic(
                         diagnostics,
@@ -6493,36 +6535,114 @@ fn validate_requires_contract_application(
     true
 }
 
-fn apply_verified_ensures_to_binding(value: &Expression, binding: &str, facts: &mut AbstractState) {
+/// Instantiate the verified postcondition of a saturated direct call.  This
+/// is deliberately expressed in terms of the callable's declared contract,
+/// rather than naming any library operation, so user-defined contracts compose
+/// in exactly the same way as built-in ones eventually will.
+fn verified_ensures_for_call(
+    value: &Expression,
+    result: &Expression,
+    facts: &AbstractState,
+) -> Option<Expression> {
     let Expression::Apply(items) = value else {
-        return;
+        return None;
     };
-    let Some(function) = items.first().and_then(word) else {
-        return;
+    let Some(callee) = items.first() else {
+        return None;
     };
-    let function = resolved_callable_name(function, facts);
+    let Some((function, arguments)) = contract_call_parts(callee, &items[1..], facts) else {
+        return None;
+    };
+    let function = resolved_callable_name(&function, facts);
     if !facts.verified_ensures.contains(&function) {
-        return;
+        return None;
     }
     let Some(contract) = facts.contracts.get(&function) else {
-        return;
+        return None;
     };
     let Some(ensures) = contract.ensures.as_ref() else {
-        return;
+        return None;
     };
-    if contract.params.len() != items.len().saturating_sub(1) {
-        return;
+    if contract.params.len() != arguments.len() {
+        return None;
     }
     let mut substitutions: HashMap<&str, &Expression> = contract
         .params
         .iter()
         .map(String::as_str)
-        .zip(items.iter().skip(1))
+        .zip(arguments.iter())
         .collect();
-    let result = Expression::Word(binding.to_string());
-    substitutions.insert("result", &result);
+    substitutions.insert("result", result);
+    Some(substitute_predicate_body(ensures, &substitutions))
+}
+
+fn postcondition_proven_for_return(
+    body: &Expression,
+    ensures: &Expression,
+    facts: &AbstractState,
+) -> bool {
+    let normalized_body = transparent_return_expression(body).unwrap_or_else(|| body.clone());
+    let mut substitutions = HashMap::new();
+    substitutions.insert("result", &normalized_body);
     let predicate = substitute_predicate_body(ensures, &substitutions);
-    *facts = state_for_true_branch(&predicate, facts);
+    if predicate_truth(&predicate, facts, 0) == Some(true) {
+        return true;
+    }
+
+    // The body may itself be a call with a verified postcondition. Carry that
+    // fact into the enclosing function proof. This is contract composition,
+    // not body expansion: the callee implementation remains opaque here.
+    let Some(callee_ensures) = verified_ensures_for_call(&normalized_body, &normalized_body, facts)
+    else {
+        return false;
+    };
+    if callee_ensures.to_lisp() == predicate.to_lisp() {
+        return true;
+    }
+    predicate_truth(
+        &predicate,
+        &state_for_true_branch(&callee_ensures, facts),
+        0,
+    ) == Some(true)
+}
+
+/// Recover a direct value returned through a sequence of immutable local
+/// bindings. This keeps contract composition lexical: `(let y (f x)) y` has
+/// the same returned value as `(f x)`. Mutable bindings, arbitrary preceding
+/// expressions, and nested scopes deliberately remain opaque.
+fn transparent_return_expression(expression: &Expression) -> Option<Expression> {
+    let Expression::Apply(items) = expression else {
+        return Some(expression.clone());
+    };
+    let Some(op) = items.first().and_then(word) else {
+        return Some(expression.clone());
+    };
+    if !matches!(op, "do" | "block") || items.len() < 2 {
+        return Some(expression.clone());
+    }
+
+    let mut result = items.last()?.clone();
+    for binding in items[1..items.len() - 1].iter().rev() {
+        let Expression::Apply(binding) = binding else {
+            return None;
+        };
+        let [Expression::Word(keyword), Expression::Word(name), value] = binding.as_slice() else {
+            return None;
+        };
+        if keyword != "let" {
+            return None;
+        }
+        let substitutions = HashMap::from([(name.as_str(), value)]);
+        result = substitute_predicate_body(&result, &substitutions);
+    }
+    transparent_return_expression(&result)
+}
+
+fn apply_verified_ensures_to_binding(value: &Expression, binding: &str, facts: &mut AbstractState) {
+    let result = Expression::Word(binding.to_string());
+    if let Some(predicate) = verified_ensures_for_call(value, &result, facts) {
+        *facts = state_for_true_branch(&predicate, facts);
+    }
 }
 
 fn validate_static_bounds_expr(
@@ -7029,7 +7149,8 @@ fn validate_static_bounds_expr(
                             let mut substitutions = HashMap::new();
                             substitutions.insert("result", body);
                             let predicate = substitute_predicate_body(ensures, &substitutions);
-                            ensures_proven = predicate_truth(&predicate, &scoped, 0) == Some(true);
+                            ensures_proven =
+                                postcondition_proven_for_return(body, ensures, &scoped);
                             if !ensures_proven {
                                 record_diagnostic(
                                 diagnostics,
@@ -8874,7 +8995,7 @@ mod tests {
               (let first-safe (lambda (xs) (car xs)))
               (first-safe [7]))
         "#;
-        assert_eq!(analyze(source, 3), Ok(()));
+        assert_eq!(analyze(source, 5), Ok(()));
 
         let unsafe_source = r#"
             (do
@@ -9009,6 +9130,43 @@ mod tests {
               (ident [7 8]))
         "#;
         assert_eq!(analyze(source, 3), Ok(()));
+    }
+
+    #[test]
+    fn verified_user_postconditions_compose_through_wrappers() {
+        let source = r#"
+            (do
+              (sig ident
+                ([T] -> [T])
+                (ensures (= (length result) (length xs))))
+              (let ident (lambda (xs) xs))
+              (sig wrap
+                ([T] -> [T])
+                (ensures (= (length result) (length xs))))
+              (let wrap (lambda (xs) (ident xs)))
+              (wrap [7 8]))
+        "#;
+        assert_eq!(analyze(source, 5), Ok(()));
+    }
+
+    #[test]
+    fn verified_user_postconditions_compose_through_immutable_locals() {
+        let source = r#"
+            (do
+              (sig ident
+                ([T] -> [T])
+                (ensures (= (length result) (length xs))))
+              (let ident (lambda (xs) xs))
+              (sig wrap
+                ([T] -> [T])
+                (ensures (= (length result) (length xs))))
+              (let wrap
+                (lambda (xs)
+                  (let ys (ident xs))
+                  ys))
+              (wrap [7 8]))
+        "#;
+        assert_eq!(analyze(source, 5), Ok(()));
     }
 
     #[test]
@@ -9700,6 +9858,29 @@ mod tests {
             });
             assert_eq!(warned, should_warn, "n={n}: {findings:?}");
         }
+    }
+
+    #[test]
+    fn counted_loop_accumulator_reports_triangular_sum_overflow() {
+        let findings = diagnostics(
+            "(mut total 0) (mut i 0) (while (< i 1000000) (do (alter! total (+ i total)) (alter! i (+ i 1)))) total",
+            99,
+        );
+        assert!(
+            findings.iter().any(|message| {
+                message.contains("Int overflow possible") && message.contains("(+ i total)")
+            }),
+            "{findings:?}"
+        );
+
+        let safe = diagnostics(
+            "(mut total 0) (mut i 0) (while (< i 1000) (do (alter! total (+ i total)) (alter! i (+ i 1)))) total",
+            99,
+        );
+        assert!(
+            !safe.iter().any(|message| message.contains("(+ i total)")),
+            "{safe:?}"
+        );
     }
 
     #[test]

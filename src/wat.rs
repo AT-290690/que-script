@@ -17614,7 +17614,7 @@ fn is_borrowed_projection_local(name: &str, ctx: &Ctx<'_>) -> bool {
         .contains_key(&format!("__borrowed_projection::{name}"))
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum CallSpecialization {
     Unique(Vec<Type>, Type),
     Conflicting,
@@ -17685,6 +17685,63 @@ fn collect_call_specializations(
     }
     for ch in &node.children {
         collect_call_specializations(ch, top_defs, out);
+    }
+}
+
+/// Direct-call specialization has to flow through helper bodies as well as
+/// the source program.  The standard library deliberately implements Tables
+/// in Que, so `(Table/set! 7 value table)` first specializes `Table/set!`,
+/// whose body in turn calls `Table/hash`.  Stopping at the outer call left the
+/// inner helper polymorphic and forced it to guess whether an i32 was a heap
+/// pointer at runtime.  Besides being slow, that is unsound: an ordinary Int
+/// can have the same bit pattern as a valid heap address.
+fn propagate_direct_call_specializations(
+    top_defs: &HashMap<String, TopDef>,
+    out: &mut HashMap<String, CallSpecialization>,
+) {
+    loop {
+        let before = out.clone();
+        for (name, specialization) in before.iter() {
+            let CallSpecialization::Unique(spec_params, spec_ret) = specialization else {
+                continue;
+            };
+            let Some(def) = top_defs.get(name) else {
+                continue;
+            };
+            let Expression::Apply(items) = &def.expr else {
+                continue;
+            };
+            if !matches!(items.first(), Some(Expression::Word(head)) if head == "lambda") {
+                continue;
+            }
+            let Some(declared_type) = def.node.typ.as_ref() else {
+                continue;
+            };
+            let (mut declared_params, declared_ret) = function_parts(declared_type);
+            let arity = lambda_syntax_arity(&def.expr);
+            if arity == 0 && declared_params.len() == 1 && matches!(declared_params[0], Type::Unit)
+            {
+                declared_params.clear();
+            } else {
+                declared_params.truncate(arity);
+            }
+            if declared_params.len() != spec_params.len() {
+                continue;
+            }
+            let mut subst = HashMap::new();
+            for (declared, concrete) in declared_params.iter().zip(spec_params) {
+                collect_type_subst(declared, concrete, &mut subst);
+            }
+            collect_type_subst(&declared_ret, spec_ret, &mut subst);
+            let Some(body) = def.node.children.last() else {
+                continue;
+            };
+            let body = specialize_typed_expr(body, &subst);
+            collect_call_specializations(&body, top_defs, out);
+        }
+        if *out == before {
+            return;
+        }
     }
 }
 
@@ -19141,6 +19198,7 @@ fn compile_program_to_wat_build_typed_with_opts(
     let mut call_specs: HashMap<String, CallSpecialization> = HashMap::new();
     if enable_optimizer {
         collect_call_specializations(typed_ast, &top_defs, &mut call_specs);
+        propagate_direct_call_specializations(&top_defs, &mut call_specs);
     }
     for (name, def) in &top_defs {
         let is_lambda_def = matches!(

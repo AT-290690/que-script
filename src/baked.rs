@@ -99,10 +99,13 @@ fn candidate_library_paths() -> Vec<PathBuf> {
         }
     }
 
-    // An explicitly installed library remains the fallback for launchers
-    // that do not ship a colocated copy.
-    out.push(default_external_library_path());
+    // A repository-local bake must win while developing Calque. Otherwise a
+    // stale globally installed library can silently disagree with the binary
+    // just built from this checkout.
     out.push(PathBuf::from("./dist/que-lib.lisp"));
+    // An explicitly installed library remains the fallback for launchers
+    // that do not ship a colocated or repository-local copy.
+    out.push(default_external_library_path());
     out
 }
 

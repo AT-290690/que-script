@@ -12,13 +12,13 @@ Before writing, changing, or explaining a `.que` program, read these local
 files in this order:
 
 1. `CALQUE-AGENT-GUIDE.md` — concise syntax, workflow, and common pitfalls.
-2. `docs/language/tour.md` — idiomatic Calque in a few minutes.
-3. `docs/reference/quick-reference.md` — forms and collection operations.
-4. The relevant chapter under `docs/` when the task uses files, tables, enums,
+2. `docs/src/language/tour.md` — idiomatic Calque in a few minutes.
+3. `docs/src/reference/quick-reference.md` — forms and collection operations.
+4. The relevant chapter under `docs/src/` when the task uses files, tables, enums,
    effects, contracts, or a library function not already understood.
 
 For an Advent of Code or other file-processing task, step 4 specifically means
-reading **both** `docs/language/collections.md` and `docs/compiler/ffi.md`
+reading **both** `docs/src/language/collections.md` and `docs/src/compiler/ffi.md`
 before writing the solution. They cover characters, strings, `read!`,
 `println!`, and WASI permissions.
 
@@ -92,6 +92,6 @@ checks and safety diagnostics.
 
 ## Offline book
 
-`docs/SUMMARY.md` is the table of contents for the full bundled book source.
+`docs/src/SUMMARY.md` is the table of contents for the full bundled book source.
 The source programs included by book chapters live in `examples/demo/`. The
 online copy is optional: <https://at-290690.github.io/rust-lisp/>.

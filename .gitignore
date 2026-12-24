@@ -35,8 +35,7 @@ miscs/extension/que-lang/*.vsix
 # companion files for external demonstrations.
 examples/*
 !examples/demo/
-examples/demo/*
-!examples/demo/04-enum-table-round-trip.que
+!examples/demo/**
 !docs/src/examples/
 !docs/src/examples/grid-paths.md
 !docs/src/examples/enum-table-serialization.md

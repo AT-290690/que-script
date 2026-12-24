@@ -41,5 +41,6 @@ cp "$root_dir/miscs/ai/direct-c/calque-ai-direct-c.sh" "$bundle_dir/"
 cp "$root_dir/miscs/ai/direct-c/README.md" "$bundle_dir/"
 chmod 755 "$bundle_dir/bin/que" "$bundle_dir/calque-ai-direct-c.sh"
 
+rm -f "$out_dir/$bundle_name.zip"
 (cd "$stage_dir" && zip -q -r "$out_dir/$bundle_name.zip" "$bundle_name")
 echo "$out_dir/$bundle_name.zip"

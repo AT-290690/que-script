@@ -9,6 +9,24 @@ Enable strict warnings in a source file:
 ; use-strict-warnings!
 ```
 
+This asks editors to show static-analysis findings, but does not prevent the
+program from running. For an opt-in verification gate, use:
+
+```que
+; use-strict-errors!
+```
+
+or run any program with checked runtime guards and blocking analysis findings:
+
+```sh
+que program.que --strict-debug
+```
+
+Both strict-error forms reject compilation before execution if the analyser
+has an unresolved warning. They do not turn every warning into a claim that
+the program is wrong: they simply make unresolved proof obligations a chosen
+build policy.
+
 For a compact message-to-fix table, see [Warnings and proof
 recipes](../reference/warnings.md).
 

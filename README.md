@@ -40,7 +40,7 @@ control over performance matters.
 - Optimizations for pipelines, scalar helpers, loops, vector access, tuple
   projections, bounds checks, and reference-count operations
 - Compilation to expanded source, optimized source, WAT, split WAT, or Wasm
-- Wasmtime execution through `que`, plus an optional wasm2c/native-C path
+- Wasmtime execution through `que`, plus an optional direct-C native path
 - Capability-gated filesystem, standard-input, terminal, and clock IO
 - Native and Wasm language servers, a formatter, Neovim and Emacs
   integrations, and a VS Code extension
@@ -419,15 +419,16 @@ signatures, definitions, formatting, and run/debug commands. See the
 ## Native C output
 
 Calque programs compile to standard Wasm and can be run by any compatible host.
-For native experiments, the repository also contains a wasm2c host adapter:
+For native experiments, the installed CLI also has an experimental direct-C
+backend:
 
 ```bash
-./scripts/compile-native-c.sh program.que build/native
-./build/native/main --allow read write print -- argument
+que compile-c program.que --out build/native/program
+./build/native/program
 ```
 
-This requires WABT's `wasm2c`. The maintained C host implementation lives in
-[`miscs/native-c`](miscs/native-c/README.md).
+It requires a platform C compiler (`cc`, Clang, or GCC). The generated C source
+is retained next to the executable as `build/native/program.c`.
 
 The native path uses the same in-guest `serialize`/`deserialize` implementation
 as the WASI path, including records and payload enums. A native program can
@@ -453,9 +454,8 @@ que fmt program.que
 ```
 
 Normal `que program.que` execution uses a runtime installed by the user. Calque
-neither embeds nor installs a runtime. The optional native-C experiment remains
-available as `./scripts/compile-native-c.sh`; it is not part of the installed
-CLI.
+neither embeds nor installs a runtime. The optional native-C experiment is
+available through `que compile-c program.que --out program`.
 
 The external-Wasmtime backend can also be invoked explicitly with:
 

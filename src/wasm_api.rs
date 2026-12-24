@@ -252,14 +252,25 @@ fn analyze_document_text(text: &str, core: &WasmLspCore) -> DocAnalysis {
             if let Err(error) = crate::wat::validate_rc_cycles_typed(&typed) {
                 diagnostics.extend(make_error_diagnostic(text, error, None, None));
             }
-            if native_core::lsp_static_analysis_enabled(text) {
+            let analysis_directive = native_core::static_analysis_directive(text);
+            if !matches!(
+                analysis_directive,
+                native_core::StaticAnalysisDirective::Off
+            ) {
                 let analysis_form_count = native_core::desugared_user_form_count(&analysis_source)
                     .unwrap_or(user_form_count);
                 for finding in crate::static_analysis::analyze_user_program_diagnostics_detailed(
                     &typed,
                     analysis_form_count,
                 ) {
-                    diagnostics.extend(make_static_analysis_warning(text, finding));
+                    diagnostics.extend(make_static_analysis_diagnostic(
+                        text,
+                        finding,
+                        matches!(
+                            analysis_directive,
+                            native_core::StaticAnalysisDirective::Errors
+                        ),
+                    ));
                 }
             }
             collect_hover_type_data(
@@ -878,9 +889,10 @@ fn make_error_diagnostic(
         .collect()
 }
 
-fn make_static_analysis_warning(
+fn make_static_analysis_diagnostic(
     text: &str,
     finding: crate::static_analysis::StaticAnalysisDiagnostic,
+    is_error: bool,
 ) -> Vec<JsonDiagnostic> {
     let message = finding.message;
     let source_occurrence = finding.source_occurrence;
@@ -901,13 +913,13 @@ fn make_static_analysis_warning(
             .into_iter()
             .map(|range| JsonDiagnostic {
                 message: display_message.clone(),
-                severity: "warning".to_string(),
+                severity: if is_error { "error" } else { "warning" }.to_string(),
                 range: to_json_range(from_core_range(range)),
             })
             .collect()
     };
     for diagnostic in &mut diagnostics {
-        diagnostic.severity = "warning".to_string();
+        diagnostic.severity = if is_error { "error" } else { "warning" }.to_string();
     }
     diagnostics
 }
@@ -1059,6 +1071,31 @@ pub fn wat(program: String) -> *const u8 {
 
                     match infer_result {
                         Ok((_typ, typed_ast)) => {
+                            if matches!(
+                                native_core::static_analysis_directive(&program),
+                                native_core::StaticAnalysisDirective::Errors
+                            ) {
+                                let findings = crate::static_analysis::analyze_user_program_diagnostics_detailed(
+                                    &typed_ast,
+                                    user_form_count,
+                                );
+                                if let Some(finding) = findings.first() {
+                                    return format!(
+                                        "3\n{}",
+                                        format_basic_debug_error_report(
+                                            "static-analysis",
+                                            &program,
+                                            &format!(
+                                                "static analysis found {} blocking {}: {}",
+                                                findings.len(),
+                                                if findings.len() == 1 { "error" } else { "errors" },
+                                                native_core::static_analysis_diagnostic_summary(&finding.message),
+                                            ),
+                                            None,
+                                        )
+                                    );
+                                }
+                            }
                             match wat::compile_program_to_wat_typed(&typed_ast) {
                                 Ok(wat_src) => wat_src,
                                 Err(err) => format!(

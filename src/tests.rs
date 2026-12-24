@@ -988,6 +988,37 @@ xs)"#,
     }
 
     #[test]
+    fn test_table_scalar_key_does_not_alias_a_wasm_heap_address() {
+        // `65544` is large enough to overlap a live Wasm heap address in a
+        // small program. Table helpers must retain the concrete `Int` key
+        // type through their library call chain rather than guessing from the
+        // raw i32 bit pattern whether this is a vector pointer.
+        let source = r#"(do
+            (let table (Table/new))
+            (Table/set! 65544 1 table)
+            (Table/get* 65544 table))"#;
+        assert_eq!(
+            run_program_output_with_std_and_opts(source, true),
+            "Option{ Some 1 }"
+        );
+    }
+
+    #[test]
+    fn test_table_keep_preserves_values_not_keys() {
+        let source = r#"(do
+            (let table (Table/new))
+            (Table/set! 10 101 table)
+            (Table/set! 20 202 table)
+            (let kept (Table/keep [10] table))
+            (Table/get* 10 kept))"#;
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(
+            run_program_output_with_std_and_opts(source, true),
+            "Option{ Some 101 }"
+        );
+    }
+
+    #[test]
     fn test_table_uses_structural_payload_enum_keys() {
         let source = r#"(do
             (enum Tree Empty (Node value Int left Tree right Tree))
@@ -7616,6 +7647,10 @@ out"#,
         assert!(!crate::lsp_native_core::lsp_static_analysis_enabled(
             "(let x 1)\n; use-strict-warnings!"
         ));
+        assert_eq!(
+            crate::lsp_native_core::static_analysis_directive("; use-strict-errors!\n(get 3 [1])"),
+            crate::lsp_native_core::StaticAnalysisDirective::Errors
+        );
     }
 
     #[test]
@@ -8418,6 +8453,25 @@ parse-value"#;
             .expect("unproven get should produce a static-analysis warning");
         assert_eq!(warning.get("severity"), Some(&serde_json::json!("warning")));
         assert_eq!(warning["range"]["start"]["line"], serde_json::json!(3));
+    }
+
+    #[test]
+    fn test_wasm_lsp_errors_for_strict_error_directive() {
+        let source = "; use-strict-errors!\n(let xs [1 2 3])\n(get 10 xs)";
+        let diagnostics_json = crate::wasm_api::lsp_diagnostics(source.to_string());
+        let diagnostics: serde_json::Value =
+            serde_json::from_str(&diagnostics_json).expect("diagnostics should be valid JSON");
+        let finding = diagnostics
+            .as_array()
+            .expect("diagnostics should be an array")
+            .iter()
+            .find(|item| {
+                item.get("message")
+                    .and_then(|value| value.as_str())
+                    .is_some_and(|message| message.contains("index not proven safe"))
+            })
+            .expect("unproven get should produce a static-analysis diagnostic");
+        assert_eq!(finding.get("severity"), Some(&serde_json::json!("error")));
     }
 
     #[test]

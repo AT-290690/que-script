@@ -1244,23 +1244,42 @@ pub fn desugared_top_level_form_counts(text: &str) -> Option<Vec<usize>> {
         .collect()
 }
 
-/// Static-analysis diagnostics are intentionally opt-in in editors.  Accept
-/// the directive anywhere in the leading blank/comment header, but not after
-/// program forms have begun.
-pub fn lsp_static_analysis_enabled(text: &str) -> bool {
+/// How a leading source directive asks editors and runners to surface static
+/// analysis findings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StaticAnalysisDirective {
+    Off,
+    Warnings,
+    Errors,
+}
+
+/// Static-analysis diagnostics are intentionally opt-in in editors. Accept a
+/// directive anywhere in the leading blank/comment header, but not after
+/// program forms have begun. `use-strict-errors!` is stronger than the older
+/// warnings directive: callers must treat findings as blocking errors.
+pub fn static_analysis_directive(text: &str) -> StaticAnalysisDirective {
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
         if !line.starts_with(';') {
-            return false;
+            return StaticAnalysisDirective::Off;
         }
-        if line == "; use-strict-warnings!" {
-            return true;
+        match line {
+            "; use-strict-errors!" => return StaticAnalysisDirective::Errors,
+            "; use-strict-warnings!" => return StaticAnalysisDirective::Warnings,
+            _ => {}
         }
     }
-    false
+    StaticAnalysisDirective::Off
+}
+
+pub fn lsp_static_analysis_enabled(text: &str) -> bool {
+    !matches!(
+        static_analysis_directive(text),
+        StaticAnalysisDirective::Off
+    )
 }
 
 pub fn strip_comment_bodies_preserve_newlines(text: &str) -> String {

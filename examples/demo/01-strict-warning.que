@@ -1,0 +1,9 @@
+; use-strict-warnings!
+; The caller happens to pass data, but `first-reading` accepts any vector.
+; Que refuses to assume that index zero exists.
+
+(let first-reading
+  (lambda xs
+    (get 0 xs)))
+
+(first-reading [19 22 21])

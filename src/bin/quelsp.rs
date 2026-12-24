@@ -1448,7 +1448,11 @@ fn analyze_document_text(
         user_form_count,
     ) {
         Ok((_typ, typed)) => {
-            if que::lsp_native_core::lsp_static_analysis_enabled(text) {
+            let analysis_directive = que::lsp_native_core::static_analysis_directive(text);
+            if !matches!(
+                analysis_directive,
+                que::lsp_native_core::StaticAnalysisDirective::Off
+            ) {
                 let analysis_form_count =
                     que::lsp_native_core::desugared_user_form_count(&analysis_source)
                         .unwrap_or(user_form_count);
@@ -1456,7 +1460,14 @@ fn analyze_document_text(
                     &typed,
                     analysis_form_count,
                 ) {
-                    diagnostics.extend(make_static_analysis_warning(text, finding));
+                    diagnostics.extend(make_static_analysis_diagnostic(
+                        text,
+                        finding,
+                        matches!(
+                            analysis_directive,
+                            que::lsp_native_core::StaticAnalysisDirective::Errors
+                        ),
+                    ));
                 }
             }
             collect_hover_type_data(
@@ -1756,9 +1767,10 @@ fn make_error_diagnostic(
         .collect()
 }
 
-fn make_static_analysis_warning(
+fn make_static_analysis_diagnostic(
     text: &str,
     finding: que::static_analysis::StaticAnalysisDiagnostic,
+    is_error: bool,
 ) -> Vec<Diagnostic> {
     let message = finding.message;
     let source_occurrence = finding.source_occurrence;
@@ -1779,7 +1791,11 @@ fn make_static_analysis_warning(
             .into_iter()
             .map(|range| Diagnostic {
                 range: from_core_range(range),
-                severity: Some(DiagnosticSeverity::WARNING),
+                severity: Some(if is_error {
+                    DiagnosticSeverity::ERROR
+                } else {
+                    DiagnosticSeverity::WARNING
+                }),
                 message: display_message.clone(),
                 source: Some("que static analysis".to_string()),
                 ..Diagnostic::default()
@@ -1787,7 +1803,11 @@ fn make_static_analysis_warning(
             .collect()
     };
     for diagnostic in &mut diagnostics {
-        diagnostic.severity = Some(DiagnosticSeverity::WARNING);
+        diagnostic.severity = Some(if is_error {
+            DiagnosticSeverity::ERROR
+        } else {
+            DiagnosticSeverity::WARNING
+        });
         diagnostic.source = Some("que static analysis".to_string());
     }
     diagnostics
