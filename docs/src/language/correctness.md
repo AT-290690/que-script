@@ -81,7 +81,10 @@ runtime profile**. It can identify a remaining allocation or bounds check and
 point toward a useful rewrite, but timing, CPU effects, and allocator behavior
 still require a real benchmark.
 
-`--json` contains the same information in stable fields such as
+`--json` contains the same information in versioned, stable fields. Every
+report begins with `schema_version`; consumers may rely on the documented
+meaning of fields for that version. Additive fields keep the version, while an
+incompatible change increments it. Version 1 contains fields such as
 `result_type`, `warnings`, `bounds_proofs`, `termination`, `effect`,
 `host_imports`, `metrics`, `compiled_functions`, and `optimization_targets`.
 That form is intended for editor integrations, CI, and custom reporting.
@@ -173,6 +176,11 @@ The same model supports several analyses:
   is shown to move toward a base-case guard;
 - **effects** — mutation, host I/O, and calls whose effect cannot yet be
   resolved.
+
+For the boundary between the guarantees available now and planned work such as
+old-state contracts, declared loop invariants, explicit termination measures,
+and an optional solver fallback, see the [Checked Calque
+roadmap](../compiler/checked-calque-roadmap.md).
 
 Recognised helper predicates can carry proof information too. A conventional
 definition such as `in-bounds?` can establish a later `get` when its true

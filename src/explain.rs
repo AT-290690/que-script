@@ -6,6 +6,10 @@ use std::collections::HashMap;
 
 #[derive(Debug, Serialize)]
 pub struct ExplainReport {
+    /// Version of the machine-readable `que explain --json` contract.
+    /// Additive fields keep this version; an incompatible meaning or shape
+    /// change must increment it.
+    pub schema_version: u32,
     pub result_type: String,
     pub effect: Vec<String>,
     pub host_imports: Vec<String>,
@@ -301,6 +305,7 @@ pub fn explain_program_with_effects_and_source(
     }
 
     ExplainReport {
+        schema_version: 1,
         result_type,
         effect: effect_labels(user_effect),
         host_imports,
@@ -1309,6 +1314,7 @@ mod tests {
     fn explain_reports_json_shape() {
         let report = explain_source("(+ 1 2)");
         let json = render_json(&report).expect("json should render");
+        assert!(json.contains("\"schema_version\": 1"));
         assert!(json.contains("\"result_type\": \"Int\""));
         assert!(json.contains("\"metrics\""));
     }

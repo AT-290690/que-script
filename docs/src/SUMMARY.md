@@ -22,6 +22,7 @@
 - [Macros](language/macros.md)
 - [Inference and signatures](language/type-inference.md)
 - [Correctness analysis](language/correctness.md)
+- [Checked Calque roadmap](compiler/checked-calque-roadmap.md)
 - [Warnings and proof recipes](reference/warnings.md)
 - [Effects and permissions](language/effects.md)
 
