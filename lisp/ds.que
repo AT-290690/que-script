@@ -1,3 +1,5 @@
+; use-syntax-only!
+
 (let Vector/append/raw! (lambda x xs (do (push! x xs) xs)))
 
 (let Vector/cons/raw

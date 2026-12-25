@@ -129,11 +129,11 @@ fn load_defs_from_path(path: &str, require_que_ext: bool) -> Result<Vec<Expressi
 fn base_library_defs() -> Result<Vec<Expression>, String> {
     let mut defs = Vec::new();
     for path in [
-        "./lisp/const.lisp",
-        "./lisp/macros.lisp",
-        "./lisp/types.lisp",
-        "./lisp/fp.lisp",
-        "./lisp/ds.lisp",
+        "./lisp/const.que",
+        "./lisp/macros.que",
+        "./lisp/types.que",
+        "./lisp/fp.que",
+        "./lisp/ds.que",
     ] {
         eprintln!("quebake: reading {path}");
         defs.extend(load_defs_from_path(path, false)?);

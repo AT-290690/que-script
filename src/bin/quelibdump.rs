@@ -238,13 +238,13 @@ fn collect_defs_from_file(path: &str, is_std: bool) -> io::Result<Vec<SymbolDef>
 
 fn build_final_symbol_defs(include_std: bool) -> io::Result<Vec<SymbolDef>> {
     let mut files = vec![
-        ("./lisp/const.lisp", false),
-        ("./lisp/types.lisp", false),
-        ("./lisp/fp.lisp", false),
-        ("./lisp/ds.lisp", false),
+        ("./lisp/const.que", false),
+        ("./lisp/types.que", false),
+        ("./lisp/fp.que", false),
+        ("./lisp/ds.que", false),
     ];
     if include_std {
-        files.insert(1, ("./lisp/macros.lisp", true));
+        files.insert(1, ("./lisp/macros.que", true));
     }
 
     let mut by_name: HashMap<String, SymbolDef> = HashMap::new();

@@ -32,6 +32,13 @@ use std::time::{Duration, Instant, SystemTime};
 const ANALYSIS_DELAY_MS: u64 = 500;
 const SERVER_NAME: &str = "Calque language server";
 
+/// An editor-only escape hatch for generated, experimental, or library source
+/// that should retain Calque highlighting without language-server analysis.
+/// The compiler sees this as an ordinary comment.
+fn uses_syntax_only_directive(text: &str) -> bool {
+    text.lines().any(|line| line.trim() == "; use-syntax-only!")
+}
+
 fn server_build_info() -> String {
     format!("{}+{}", env!("CARGO_PKG_VERSION"), env!("CALQUE_BUILD_ID"))
 }
@@ -39,6 +46,7 @@ fn server_build_info() -> String {
 #[derive(Clone, Debug)]
 struct DocAnalysis {
     text: String,
+    syntax_only: bool,
     diagnostics: Vec<Diagnostic>,
     symbol_types: HashMap<String, String>,
     let_binding_types: HashMap<String, String>,
@@ -46,6 +54,22 @@ struct DocAnalysis {
     let_binding_external_impure: HashMap<String, bool>,
     user_bound_symbols: HashSet<String>,
     form_scoped_symbols: Vec<FormScopedAnalysis>,
+}
+
+impl DocAnalysis {
+    fn syntax_only(text: &str) -> Self {
+        Self {
+            text: text.to_string(),
+            syntax_only: true,
+            diagnostics: Vec::new(),
+            symbol_types: HashMap::new(),
+            let_binding_types: HashMap::new(),
+            let_binding_effects: HashMap::new(),
+            let_binding_external_impure: HashMap::new(),
+            user_bound_symbols: HashSet::new(),
+            form_scoped_symbols: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -252,11 +276,15 @@ fn build_lsp_core_from_std_defs(std_defs: Vec<Expression>) -> LspCore {
 
 impl ServerState {
     fn analyze_text_for_doc_path(&self, text: &str, doc_path: Option<&Path>) -> DocAnalysis {
+        if uses_syntax_only_directive(text) {
+            return DocAnalysis::syntax_only(text);
+        }
         let project_defs = match self.load_project_analysis_definitions_for_doc_path(doc_path) {
             Ok(defs) => defs,
             Err(message) => {
                 return DocAnalysis {
                     text: text.to_string(),
+                    syntax_only: false,
                     diagnostics: make_error_diagnostic(text, message, None, None),
                     symbol_types: HashMap::new(),
                     let_binding_types: HashMap::new(),
@@ -440,6 +468,7 @@ impl ServerState {
                         uri.clone(),
                         DocAnalysis {
                             text: last_change.text.clone(),
+                            syntax_only: false,
                             diagnostics: Vec::new(),
                             symbol_types: HashMap::new(),
                             let_binding_types: HashMap::new(),
@@ -516,6 +545,9 @@ impl ServerState {
     }
 
     fn hover_for_analyzed_doc(&self, doc: &DocAnalysis, position: Position) -> Option<Hover> {
+        if doc.syntax_only {
+            return None;
+        }
         if let Some((literal_type, literal_range)) = literal_type_at_position(&doc.text, position) {
             let value = format!(
                 "```que\n{}\n```",
@@ -654,6 +686,13 @@ impl ServerState {
     fn completion_items_for_document(&self, params: &CompletionParams) -> Vec<CompletionItem> {
         let uri = &params.text_document_position.text_document.uri;
         let position = params.text_document_position.position;
+        if self
+            .documents
+            .get(uri)
+            .is_some_and(|document| document.syntax_only)
+        {
+            return Vec::new();
+        }
         let mut items = Vec::new();
         let prefix = self
             .documents
@@ -732,6 +771,9 @@ impl ServerState {
 
     fn completion_items_for_text(&self, text: &str, position: Position) -> Vec<CompletionItem> {
         let analysis = self.analyze_text_for_doc_path(text, None);
+        if analysis.syntax_only {
+            return Vec::new();
+        }
         let mut items = Vec::new();
         let prefix = completion_prefix_and_range(text, position);
         for keyword in [
@@ -923,6 +965,9 @@ impl ServerState {
         position: Option<Position>,
     ) -> Option<String> {
         if let Some(doc) = self.documents.get(uri) {
+            if doc.syntax_only {
+                return None;
+            }
             return self
                 .resolve_signature_for_doc(doc, symbol, position)
                 .map(|s| normalize_signature(&s));
@@ -938,6 +983,9 @@ impl ServerState {
         position: Option<Position>,
     ) -> Option<String> {
         let analysis = self.analyze_text_for_doc_path(text, None);
+        if analysis.syntax_only {
+            return None;
+        }
         self.resolve_signature_for_doc(&analysis, symbol, position)
             .map(|s| normalize_signature(&s))
     }
@@ -948,6 +996,9 @@ impl ServerState {
         symbol: &str,
         position: Option<Position>,
     ) -> Option<String> {
+        if doc.syntax_only {
+            return None;
+        }
         let scoped_sig = position
             .and_then(|pos| self.form_signatures_at(doc, pos))
             .and_then(|symbols| symbols.get(symbol))
@@ -1275,11 +1326,11 @@ fn load_std_definitions() -> Vec<Expression> {
 fn current_source_std_definitions() -> Vec<Expression> {
     let source_library = format!(
         "{}\n{}\n{}\n{}\n{}",
-        include_str!("../../lisp/const.lisp"),
-        include_str!("../../lisp/macros.lisp"),
-        include_str!("../../lisp/types.lisp"),
-        include_str!("../../lisp/fp.lisp"),
-        include_str!("../../lisp/ds.lisp"),
+        include_str!("../../lisp/const.que"),
+        include_str!("../../lisp/macros.que"),
+        include_str!("../../lisp/types.que"),
+        include_str!("../../lisp/fp.que"),
+        include_str!("../../lisp/ds.que"),
     );
     let ast =
         que::parser::build_library(&source_library).expect("current source library should parse");
@@ -1387,9 +1438,13 @@ fn analyze_document_text(
     global_effects: &HashMap<String, EffectFlags>,
     std_fallback_names: &HashSet<String>,
 ) -> DocAnalysis {
+    if uses_syntax_only_directive(text) {
+        return DocAnalysis::syntax_only(text);
+    }
     if text.trim().is_empty() {
         return DocAnalysis {
             text: text.to_string(),
+            syntax_only: false,
             diagnostics: Vec::new(),
             symbol_types: HashMap::new(),
             let_binding_types: HashMap::new(),
@@ -1431,6 +1486,7 @@ fn analyze_document_text(
                     diagnostics.extend(make_error_diagnostic(text, primary_err, None, None));
                     return DocAnalysis {
                         text: text.to_string(),
+                        syntax_only: false,
                         diagnostics,
                         symbol_types: HashMap::new(),
                         let_binding_types: HashMap::new(),
@@ -1540,6 +1596,7 @@ fn analyze_document_text(
 
     DocAnalysis {
         text: text.to_string(),
+        syntax_only: false,
         diagnostics,
         symbol_types,
         let_binding_types,
@@ -1609,6 +1666,7 @@ fn analyze_document_text_safe(
             );
             DocAnalysis {
                 text: text.to_string(),
+                syntax_only: false,
                 diagnostics: make_error_diagnostic(text, message, None, None),
                 symbol_types: HashMap::new(),
                 let_binding_types: HashMap::new(),
@@ -2349,6 +2407,19 @@ mod tests {
             .expect("payload constructor should be offered as a completion");
         assert_eq!(item.detail.as_deref(), Some("Int -> Tree -> Tree -> Tree"));
         assert_eq!(item.kind, Some(CompletionItemKind::FUNCTION));
+    }
+
+    #[test]
+    fn syntax_only_directive_disables_lsp_analysis_and_interaction() {
+        let source = "; use-syntax-only!\n(this is deliberately not Calque)";
+        let state = test_server_state();
+
+        assert!(state.analyze_text(source).is_empty());
+        assert!(state.hover_for_text(source, Position::new(1, 1)).is_none());
+        assert!(state
+            .completion_items_for_text(source, Position::new(1, 5))
+            .is_empty());
+        assert!(state.signature_for_text(source, "this", None).is_none());
     }
 
     #[test]

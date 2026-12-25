@@ -1,3 +1,5 @@
+; use-syntax-only!
+
 (letmacro unless
   ((con)
     (qq (if (uq con) nil nil)))

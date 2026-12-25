@@ -62,7 +62,7 @@ such as `++` and `+=`, and compile-time helpers such as `test`.
 
 ## Functional and vector helpers
 
-The unnamespaced functional collection surface is in `lisp/fp.lisp`:
+The unnamespaced functional collection surface is in `lisp/fp.que`:
 
 - Construction and shape: `range`, `range/inclusive`, `range/exclusive`,
   `range/dec`, `fill`, `replicate`, `copy`, `reverse`, `flat`, `flat-map`,

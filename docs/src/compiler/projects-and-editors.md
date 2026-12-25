@@ -120,6 +120,18 @@ and project-aware definitions. The repository includes:
 - an Emacs 29.1+ mode with built-in Eglot support in `miscs/emacs`
 - a VS Code extension in `miscs/extension/que-lang`
 
+For generated, experimental, or library-oriented source that should retain
+Calque highlighting without editor analysis, place this exact comment near the
+top of the file:
+
+```que
+; use-syntax-only!
+```
+
+It disables Calque language-server diagnostics, hover, completion, and
+signatures for that file. It is a comment, so it has no compiler or runtime
+meaning; it also takes precedence over any other `use-*` directive.
+
 The Neovim integration provides `:QueFormat` / `<Space>f` and `:QueLib` /
 `<Space>g`. In `que nvim`, scratch commands include optimized run, debug run,
 WAT, inferred types, `explain`, expanded source, and library browsing.

@@ -1,3 +1,5 @@
+; use-syntax-only!
+
 (let Vector/swap! (lambda i j xs (do (let temp (get i xs)) (set! i (get j xs) xs) (set! j temp xs))))
 
 (let Vector/sort-partition! (lambda start end fn arr (do
