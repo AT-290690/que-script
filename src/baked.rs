@@ -137,9 +137,9 @@ pub fn load_embedded_ast() -> Result<Expression, String> {
         include_str!("../lisp/const.que"),
         include_str!("../lisp/macros.que"),
         include_str!("../lisp/types.que"),
+        include_str!("../lisp/contracts.que"),
         include_str!("../lisp/fp.que"),
-        include_str!("../lisp/ds.que"),
-        include_str!("../lisp/contracts.que")
+        include_str!("../lisp/ds.que")
     );
     parse_ast_source(&combined, "embedded Calque library")
 }

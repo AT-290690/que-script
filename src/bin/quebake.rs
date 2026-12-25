@@ -132,9 +132,9 @@ fn base_library_defs() -> Result<Vec<Expression>, String> {
         "./lisp/const.que",
         "./lisp/macros.que",
         "./lisp/types.que",
+        "./lisp/contracts.que",
         "./lisp/fp.que",
         "./lisp/ds.que",
-        "./lisp/contracts.que",
     ] {
         eprintln!("quebake: reading {path}");
         defs.extend(load_defs_from_path(path, false)?);

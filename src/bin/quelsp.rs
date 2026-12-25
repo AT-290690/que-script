@@ -1325,13 +1325,13 @@ fn load_std_definitions() -> Vec<Expression> {
 #[cfg(test)]
 fn current_source_std_definitions() -> Vec<Expression> {
     let source_library = format!(
-        "{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}",
         include_str!("../../lisp/const.que"),
         include_str!("../../lisp/macros.que"),
         include_str!("../../lisp/types.que"),
+        include_str!("../../lisp/contracts.que"),
         include_str!("../../lisp/fp.que"),
         include_str!("../../lisp/ds.que"),
-        include_str!("../../lisp/contracts.que"),
     );
     let ast =
         que::parser::build_library(&source_library).expect("current source library should parse");

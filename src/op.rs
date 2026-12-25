@@ -6262,6 +6262,13 @@ fn is_pure_literal_expr(expr: &Expression) -> bool {
 }
 
 fn is_elidable_do_statement_expr(expr: &Expression, typed: &TypedExpression) -> bool {
+    // Signatures are consumed by type inference and static analysis. They
+    // carry no runtime value or effect, and keeping their type syntax in the
+    // optimized tree confuses later expression-only optimization passes.
+    if matches!(expr, Expression::Apply(items) if matches!(items.first(), Some(Expression::Word(op)) if op == "sig"))
+    {
+        return true;
+    }
     if !typed.effect.is_pure() {
         return false;
     }

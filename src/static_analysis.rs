@@ -392,6 +392,11 @@ struct AbstractState {
     division_overflow_safe: HashSet<(String, String)>,
     fixed_lengths: HashMap<String, usize>,
     minimum_lengths: HashMap<String, usize>,
+    /// Symbolic vector-length equalities established by a proven loop or a
+    /// verified postcondition. `out -> xs` means `length(out) = length(xs)`.
+    /// This is deliberately separate from exact lengths: both collections may
+    /// have an unknown runtime size.
+    length_equalities: HashMap<String, String>,
     length_sources: HashMap<String, String>,
     /// Value-numbering table for immutable aliases and projected vectors.
     /// The canonical expression is the symbolic identity used by proofs.
@@ -487,6 +492,12 @@ fn join_states(left: &AbstractState, right: &AbstractState) -> AbstractState {
         .length_sources
         .iter()
         .filter(|(name, source)| right.length_sources.get(*name) == Some(*source))
+        .map(|(name, source)| (name.clone(), source.clone()))
+        .collect();
+    let length_equalities = left
+        .length_equalities
+        .iter()
+        .filter(|(name, source)| right.length_equalities.get(*name) == Some(*source))
         .map(|(name, source)| (name.clone(), source.clone()))
         .collect();
     let minimum_lengths = left
@@ -612,6 +623,7 @@ fn join_states(left: &AbstractState, right: &AbstractState) -> AbstractState {
             .collect(),
         fixed_lengths,
         minimum_lengths,
+        length_equalities,
         length_sources,
         aliases,
         scalar_aliases,
@@ -726,6 +738,9 @@ fn apply_counted_append_postcondition(
     let mut mutations = HashMap::new();
     let no_summaries = HashMap::new();
     for body in items.iter().skip(2) {
+        if has_conditional_size_mutation(body) {
+            return;
+        }
         collect_size_mutations(body, &no_summaries, &mut mutations);
     }
     for (vector, effects) in mutations {
@@ -741,6 +756,88 @@ fn apply_counted_append_postcondition(
         exit.fixed_lengths.insert(vector.clone(), final_length);
         exit.minimum_lengths.insert(vector, final_length);
     }
+}
+
+/// Establish `length(out) = length(xs)` for the small, ubiquitous collection
+/// loop shape shared by `copy`, `reverse`, and `map`:
+///
+/// ```text
+/// out = []
+/// i = 0
+/// while i < length(xs) { append one value to out; i += 1 }
+/// ```
+///
+/// This is intentionally a structural proof, not a function-name rule. Any
+/// user function with the same shape earns the same relation. Conditional
+/// appends (such as `filter`) do not match and therefore receive no equality
+/// fact.
+fn apply_symbolic_counted_append_relation(
+    items: &[Expression],
+    entry: &AbstractState,
+    exit: &mut AbstractState,
+) {
+    let Some(Expression::Apply(comparison)) = items.get(1) else {
+        return;
+    };
+    let [Expression::Word(op), Expression::Word(counter), bound] = comparison.as_slice() else {
+        return;
+    };
+    if op != "<" || integer_constant(&Expression::Word(counter.clone()), entry) != Some(0) {
+        return;
+    }
+    let source = match bound {
+        Expression::Apply(length) => match length.as_slice() {
+            [Expression::Word(op), vector] if op == "length" => canonical_access(vector, entry),
+            _ => return,
+        },
+        Expression::Word(length) => match entry.length_sources.get(length) {
+            Some(source) => source.clone(),
+            None => return,
+        },
+        _ => return,
+    };
+
+    let mut updates = HashMap::new();
+    for body in items.iter().skip(2) {
+        collect_altered_values(body, &mut updates);
+    }
+    if updates
+        .get(counter)
+        .is_none_or(|values| counter_step(counter, values, entry) != CounterStep::Increase)
+    {
+        return;
+    }
+
+    let mut mutations = HashMap::new();
+    let no_summaries = HashMap::new();
+    for body in items.iter().skip(2) {
+        if has_conditional_size_mutation(body) {
+            return;
+        }
+        collect_size_mutations(body, &no_summaries, &mut mutations);
+    }
+    if mutations.contains_key(&source) {
+        return;
+    }
+    let outputs: Vec<String> = mutations
+        .iter()
+        .filter_map(|(vector, effects)| {
+            (effects.len() == 1
+                && effects[0] == SizeStep::Grow
+                && entry.fixed_lengths.get(vector) == Some(&0))
+            .then_some(vector.clone())
+        })
+        .collect();
+    if outputs.len() != 1 {
+        return;
+    }
+    let output = outputs.into_iter().next().expect("one checked output");
+    if output == source {
+        return;
+    }
+    exit.fixed_lengths.remove(&output);
+    exit.minimum_lengths.remove(&output);
+    exit.length_equalities.insert(output, source);
 }
 
 fn refine_bounded_loop_updates(
@@ -1797,6 +1894,29 @@ fn canonical_access(expr: &Expression, state: &AbstractState) -> String {
     }
 }
 
+fn canonical_length_root(key: &str, state: &AbstractState) -> String {
+    let mut current = key.to_string();
+    let mut seen = HashSet::new();
+    while seen.insert(current.clone()) {
+        let Some(next) = state.length_equalities.get(&current) else {
+            break;
+        };
+        current = next.clone();
+    }
+    current
+}
+
+fn lengths_known_equal(left: &Expression, right: &Expression, state: &AbstractState) -> bool {
+    canonical_length_root(&canonical_access(left, state), state)
+        == canonical_length_root(&canonical_access(right, state), state)
+}
+
+fn forget_length_equalities_for(key: &str, state: &mut AbstractState) {
+    state
+        .length_equalities
+        .retain(|name, source| name != key && source != key);
+}
+
 fn word(expr: &Expression) -> Option<&str> {
     match expr {
         Expression::Word(name) => Some(name),
@@ -1928,6 +2048,7 @@ fn validate_unary_collection_callback(
 fn invalidate_captured_callback_mutations(callback: &Expression, facts: &mut AbstractState) {
     fn invalidate(vector: &str, effect: SizeStep, facts: &mut AbstractState) {
         let nested_prefix = "(get ".to_string();
+        forget_length_equalities_for(vector, facts);
         facts
             .fixed_lengths
             .retain(|name, _| name != vector && !name.starts_with(&nested_prefix));
@@ -2267,6 +2388,15 @@ fn vector_length_info_at_depth(
                     minimum: length,
                 });
             }
+            if let Some(source) = state.length_equalities.get(&key) {
+                if source != &key {
+                    return vector_length_info_at_depth(
+                        &Expression::Word(source.clone()),
+                        state,
+                        expansion_depth + 1,
+                    );
+                }
+            }
             state
                 .minimum_lengths
                 .get(&key)
@@ -2384,7 +2514,15 @@ fn vector_length_info_at_depth(
                 }
                 result
             }
-            [Expression::Word(op), args @ ..] if expansion_depth < 16 => {
+            _ if expansion_depth < 16 => {
+                if let Some(ensures) = verified_ensures_for_call(expr, expr, state) {
+                    if let Some(input) = length_preserving_contract_input(&ensures, expr, state) {
+                        return vector_length_info_at_depth(&input, state, expansion_depth + 1);
+                    }
+                }
+                let [Expression::Word(op), args @ ..] = items.as_slice() else {
+                    return None;
+                };
                 let summary = state.value_summaries.get(op)?;
                 if summary.params.len() != args.len() {
                     return None;
@@ -3342,6 +3480,48 @@ fn record_division_overflow_guard(expr: &Expression, facts: &mut AbstractState) 
     }
 }
 
+fn length_argument_expression(expr: &Expression) -> Option<&Expression> {
+    match expr {
+        Expression::Apply(parts)
+            if matches!(parts.first(), Some(Expression::Word(op)) if op == "length")
+                && parts.len() == 2 =>
+        {
+            Some(&parts[1])
+        }
+        _ => None,
+    }
+}
+
+fn record_length_equality_fact(expr: &Expression, facts: &mut AbstractState) {
+    let Expression::Apply(items) = expr else {
+        return;
+    };
+    let [Expression::Word(op), left, right] = items.as_slice() else {
+        return;
+    };
+    if op != "=" {
+        return;
+    }
+    let (Some(left), Some(right)) = (
+        length_argument_expression(left),
+        length_argument_expression(right),
+    ) else {
+        return;
+    };
+    let left_key = canonical_access(left, facts);
+    if let Some(info) = vector_length_info(right, facts) {
+        if let Some(length) = info.exact {
+            facts.fixed_lengths.insert(left_key.clone(), length);
+        }
+        facts.minimum_lengths.insert(left_key.clone(), info.minimum);
+    }
+    let right_key = canonical_access(right, facts);
+    if left_key != right_key {
+        let root = canonical_length_root(&right_key, facts);
+        facts.length_equalities.insert(left_key, root);
+    }
+}
+
 fn state_for_branch(expr: &Expression, facts: &AbstractState, is_true: bool) -> AbstractState {
     // A Boolean `let` is an evaluated predicate, not merely an opaque scalar.
     // Re-evaluate its saved condition to recover the same branch refinements
@@ -3354,6 +3534,23 @@ fn state_for_branch(expr: &Expression, facts: &AbstractState, is_true: bool) -> 
         }
     }
     let mut next = facts.clone();
+    if is_true {
+        record_length_equality_fact(expr, &mut next);
+    }
+    // A true emptiness test supplies an exact, not merely lower-bound, vector
+    // length. This is needed to prove the empty branch of shape-preserving
+    // collection functions such as `map`.
+    if is_true {
+        if let Expression::Apply(items) = expr {
+            if let [Expression::Word(op), vector] = items.as_slice() {
+                if op == "empty?" {
+                    let key = canonical_access(vector, &next);
+                    next.fixed_lengths.insert(key.clone(), 0);
+                    next.minimum_lengths.insert(key, 0);
+                }
+            }
+        }
+    }
     let mut lower = HashSet::new();
     let mut upper = Vec::new();
     let mut minimum_lengths = Vec::new();
@@ -3401,6 +3598,21 @@ fn predicate_truth(
         return None;
     };
     match items.as_slice() {
+        // A loop or verified postcondition may establish equality between two
+        // collection lengths without knowing either concrete length.
+        [Expression::Word(op), left, right]
+            if op == "="
+                && matches!(left, Expression::Apply(parts) if matches!(parts.as_slice(), [Expression::Word(length), _] if length == "length"))
+                && matches!(right, Expression::Apply(parts) if matches!(parts.as_slice(), [Expression::Word(length), _] if length == "length")) =>
+        {
+            let Expression::Apply(left) = left else {
+                unreachable!()
+            };
+            let Expression::Apply(right) = right else {
+                unreachable!()
+            };
+            lengths_known_equal(&left[1], &right[1], facts).then_some(true)
+        }
         // A parameter is stable for the duration of a single call.  The same
         // is true for expressions built exclusively from non-mutating core
         // operations, such as `(length xs)`. Recognise reflexive facts
@@ -3629,6 +3841,7 @@ fn apply_vector_mutation(items: &[Expression], facts: &mut AbstractState) {
         return;
     };
     let xs = canonical_access(xs_expr, facts);
+    forget_length_equalities_for(&xs, facts);
     let nested_prefix = "(get ".to_string();
 
     // A vector update may mutate either a table's backing storage or a
@@ -3854,6 +4067,7 @@ fn assign_abstract_scalar(name: &str, value: &Expression, facts: &mut AbstractSt
     facts.nonzero.remove(name);
     facts.fixed_lengths.remove(name);
     facts.minimum_lengths.remove(name);
+    forget_length_equalities_for(name, facts);
     facts.length_sources.remove(name);
     facts.aliases.remove(name);
     facts.scalar_aliases.remove(name);
@@ -3959,6 +4173,7 @@ fn forget_local_name(name: &str, facts: &mut AbstractState) {
     facts.nonzero.remove(name);
     facts.fixed_lengths.remove(name);
     facts.minimum_lengths.remove(name);
+    forget_length_equalities_for(name, facts);
     facts.length_sources.remove(name);
     facts.aliases.remove(name);
     facts.scalar_aliases.remove(name);
@@ -4213,6 +4428,15 @@ fn collect_size_mutations(
         [Expression::Word(op), _, Expression::Word(name)] if op == "push!" => {
             out.entry(name.clone()).or_default().push(SizeStep::Grow);
         }
+        // `set! (length out) value out` is Calque's append-at-end spelling.
+        // It is a growth step just like `push!`, provided the length and
+        // target name agree syntactically.
+        [Expression::Word(op), Expression::Apply(length), _, Expression::Word(name)]
+            if op == "set!"
+                && matches!(length.as_slice(), [Expression::Word(len), Expression::Word(target)] if len == "length" && target == name) =>
+        {
+            out.entry(name.clone()).or_default().push(SizeStep::Grow);
+        }
         _ => {}
     }
     if let Some(op) = items.first().and_then(word) {
@@ -4235,6 +4459,27 @@ fn collect_size_mutations(
     for child in items.iter().skip(1) {
         collect_size_mutations(child, summaries, out);
     }
+}
+
+/// Whether a vector-size change is conditional within `expr`. A counted loop
+/// proves an exact output length only when its append is unconditional on each
+/// iteration. Balanced branches are conservatively rejected for now: losing a
+/// proof is safe, inventing one is not.
+fn has_conditional_size_mutation(expr: &Expression) -> bool {
+    let Expression::Apply(items) = expr else {
+        return false;
+    };
+    if matches!(items.first(), Some(Expression::Word(op)) if op == "if") {
+        let mut mutations = HashMap::new();
+        let no_summaries = HashMap::new();
+        for branch in items.iter().skip(2) {
+            collect_size_mutations(branch, &no_summaries, &mut mutations);
+        }
+        if !mutations.is_empty() {
+            return true;
+        }
+    }
+    items.iter().skip(1).any(has_conditional_size_mutation)
 }
 
 fn length_operand(expr: &Expression) -> Option<&str> {
@@ -7018,12 +7263,69 @@ fn verified_ensures_for_call(
     Some(substitute_predicate_body(&ensures, &substitutions))
 }
 
+/// If a verified postcondition says the returned collection has the same
+/// length as one argument, recover that argument for structural length facts.
+/// This recognises the contract itself, not the callee name.
+fn length_preserving_contract_input(
+    ensures: &Expression,
+    result: &Expression,
+    facts: &AbstractState,
+) -> Option<Expression> {
+    let Expression::Apply(items) = ensures else {
+        return None;
+    };
+    let [Expression::Word(op), left, right] = items.as_slice() else {
+        return None;
+    };
+    if op != "=" {
+        return None;
+    }
+    let (left, right) = (
+        length_argument_expression(left)?,
+        length_argument_expression(right)?,
+    );
+    let result_key = canonical_access(result, facts);
+    if canonical_access(left, facts) == result_key {
+        return Some(right.clone());
+    }
+    if canonical_access(right, facts) == result_key {
+        return Some(left.clone());
+    }
+    None
+}
+
 fn postcondition_proven_for_return(
     body: &Expression,
     ensures: &Expression,
     facts: &AbstractState,
 ) -> bool {
-    let normalized_body = transparent_return_expression(body).unwrap_or_else(|| body.clone());
+    // Prove a conditional return branch by branch.  This lets a function
+    // preserve a relation both for its empty fast path and for a loop-built
+    // nonempty path, without pretending the two returned values are the same.
+    if let Expression::Apply(items) = body {
+        if let [Expression::Word(op), condition, consequent, alternate] = items.as_slice() {
+            if op == "if" {
+                let mut true_facts = state_for_true_branch(condition, facts);
+                let mut false_facts = state_for_false_branch(condition, facts);
+                let mut ignored = AnalysisSink {
+                    suppress_output: true,
+                    ..AnalysisSink::default()
+                };
+                validate_static_bounds_expr(consequent, &mut true_facts, &mut ignored);
+                validate_static_bounds_expr(alternate, &mut false_facts, &mut ignored);
+                return postcondition_proven_for_return(consequent, ensures, &true_facts)
+                    && postcondition_proven_for_return(alternate, ensures, &false_facts);
+            }
+        }
+    }
+    // First preserve immutable `let` substitution through a simple body. If
+    // that cannot work (for example, because an earlier loop mutates an
+    // accumulator), the abstract state has still already evaluated the body,
+    // so use its terminal return expression.
+    let normalized_body = transparent_return_expression(body).unwrap_or_else(|| {
+        let returned = terminal_return_expression(body).unwrap_or(body);
+        transparent_return_expression(returned).unwrap_or_else(|| returned.clone())
+    });
     let mut substitutions = HashMap::new();
     substitutions.insert("result", &normalized_body);
     let predicate = substitute_predicate_body(ensures, &substitutions);
@@ -7046,6 +7348,16 @@ fn postcondition_proven_for_return(
         &state_for_true_branch(&callee_ensures, facts),
         0,
     ) == Some(true)
+}
+
+fn terminal_return_expression(expression: &Expression) -> Option<&Expression> {
+    let Expression::Apply(items) = expression else {
+        return Some(expression);
+    };
+    match items.first().and_then(word) {
+        Some("do" | "block") => items.last().and_then(terminal_return_expression),
+        _ => Some(expression),
+    }
 }
 
 /// Recover a direct value returned through a sequence of immutable local
@@ -7839,6 +8151,7 @@ fn validate_static_bounds_expr(
             // condition edge.
             let mut exit = state_for_false_branch(&items[1], &header);
             apply_counted_append_postcondition(items, &entry, &mut exit);
+            apply_symbolic_counted_append_relation(items, &entry, &mut exit);
             *facts = exit;
         }
         "loop" if items.len() >= 4 => {
@@ -9803,6 +10116,95 @@ mod tests {
               (wrap [7 8]))
         "#;
         assert_eq!(analyze(source, 5), Ok(()));
+    }
+
+    #[test]
+    fn counted_append_loop_proves_symbolic_length_contract() {
+        let source = r#"
+            (do
+              (let empty? (lambda (xs) (= (length xs) 0)))
+              (sig copy
+                ([T] -> [T])
+                (ensures (= (length result) (length xs))))
+              (let copy
+                (lambda (xs)
+                  (do
+                    (let out [])
+                    (let len (length xs))
+                    (mut i 0)
+                    (while (< i len)
+                      (do
+                        (set! (length out) (get i xs) out)
+                        (alter! i (+ i 1))))
+                    out)))
+              (sig frst
+                ([T] -> T)
+                (requires (not (empty? xs))))
+              (let frst (lambda (xs) (car xs)))
+              (frst (copy [7 8])))
+        "#;
+        assert_eq!(analyze(source, 5), Ok(()));
+    }
+
+    #[test]
+    fn conditional_counted_append_loop_proves_length_contract() {
+        let source = r#"
+            (do
+              (let empty? (lambda (xs) (= (length xs) 0)))
+              (sig map-like
+                ((T -> U) -> [T] -> [U])
+                (ensures (= (length result) (length xs))))
+              (let map-like
+                (lambda (fn xs)
+                  (if (empty? xs)
+                      []
+                      (do
+                        (let out [])
+                        (mut i 0)
+                        (while (< i (length xs))
+                          (do
+                            (set! (length out) (fn (get i xs)) out)
+                            (alter! i (+ i 1))))
+                        out))))
+              (sig frst
+                ([T] -> T)
+                (requires (not (empty? xs))))
+              (let frst (lambda (xs) (car xs)))
+              (frst (map-like (lambda (x) x) [7 8])))
+        "#;
+        assert_eq!(analyze(source, 6), Ok(()));
+    }
+
+    #[test]
+    fn conditional_append_loop_does_not_claim_length_preservation() {
+        let source = r#"
+            (do
+              (sig select-zeroes
+                ([Int] -> [Int])
+                (ensures (= (length result) (length xs))))
+              (let select-zeroes
+                (lambda (xs)
+                  (do
+                    (let out [])
+                    (mut i 0)
+                    (while (< i (length xs))
+                      (do
+                        (if (= (get i xs) 0)
+                            (block
+                              (set! (length out) (get i xs) out)
+                              false)
+                            false)
+                        (alter! i (+ i 1))))
+                    out)))
+              (select-zeroes [0 1]))
+        "#;
+        let findings = diagnostics(source, 3);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.contains("postcondition not proven")),
+            "{findings:?}"
+        );
     }
 
     #[test]
