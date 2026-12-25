@@ -840,6 +840,311 @@ fn apply_symbolic_counted_append_relation(
     exit.length_equalities.insert(output, source);
 }
 
+/// Establish `length(out) = count` for an unconditional counted append loop:
+///
+/// ```text
+/// out = []
+/// i = 0
+/// while i < count { append one value to out; i += 1 }
+/// ```
+///
+/// The count need not itself be a collection length.  Requiring it to be
+/// nonnegative is essential: a negative bound would execute zero iterations
+/// rather than produce a negative-length vector.  This is deliberately a
+/// loop-shape proof, so user code receives the same result as `take/first`.
+fn apply_symbolic_append_count_relation(
+    items: &[Expression],
+    entry: &AbstractState,
+    exit: &mut AbstractState,
+) {
+    let Some(Expression::Apply(comparison)) = items.get(1) else {
+        return;
+    };
+    let [Expression::Word(op), Expression::Word(counter), count] = comparison.as_slice() else {
+        return;
+    };
+    if op != "<" || integer_constant(&Expression::Word(counter.clone()), entry) != Some(0) {
+        return;
+    }
+    let zero = Expression::Int(0);
+    if integer_constant(count, entry).is_none_or(|value| value < 0)
+        && !affine_comparison_is_proven(&zero, count, "<=", entry)
+        && refined_integer_interval(count, entry).min < 0
+    {
+        return;
+    }
+
+    let mut updates = HashMap::new();
+    for body in items.iter().skip(2) {
+        collect_altered_values(body, &mut updates);
+    }
+    if updates
+        .get(counter)
+        .is_none_or(|values| counter_step(counter, values, entry) != CounterStep::Increase)
+    {
+        return;
+    }
+
+    fn referenced_collections(
+        expression: &Expression,
+        facts: &AbstractState,
+        collections: &mut HashSet<String>,
+        depth: usize,
+    ) {
+        if depth >= 16 {
+            return;
+        }
+        match expression {
+            Expression::Word(name) => {
+                if let Some(source) = facts.length_sources.get(name) {
+                    collections.insert(source.clone());
+                }
+                if let Some(alias) = facts.scalar_aliases.get(name) {
+                    if let Ok(parsed) = crate::parser::build(alias) {
+                        referenced_collections(
+                            single_built_expression(&parsed),
+                            facts,
+                            collections,
+                            depth + 1,
+                        );
+                    }
+                }
+            }
+            Expression::Apply(parts) => {
+                if let [Expression::Word(op), vector] = parts.as_slice() {
+                    if op == "length" {
+                        collections.insert(canonical_access(vector, facts));
+                        return;
+                    }
+                }
+                for part in parts.iter().skip(1) {
+                    referenced_collections(part, facts, collections, depth + 1);
+                }
+            }
+            Expression::Int(_) | Expression::Dec(_) => {}
+        }
+    }
+
+    let mut mutations = HashMap::new();
+    for body in items.iter().skip(2) {
+        if has_conditional_size_mutation(body) {
+            return;
+        }
+        collect_size_mutations(body, &entry.structural_summaries, &mut mutations);
+    }
+    // The count is an entry value. If it was expressed in terms of a
+    // collection length, that collection must stay unchanged before we can
+    // state the result relation using the source expression again at return.
+    let mut count_collections = HashSet::new();
+    referenced_collections(count, entry, &mut count_collections, 0);
+    if count_collections
+        .iter()
+        .any(|collection| mutations.contains_key(collection))
+    {
+        return;
+    }
+    let outputs: Vec<String> = mutations
+        .iter()
+        .filter_map(|(vector, effects)| {
+            (effects.len() == 1
+                && effects[0] == SizeStep::Grow
+                && entry.fixed_lengths.get(vector) == Some(&0))
+            .then_some(vector.clone())
+        })
+        .collect();
+    if outputs.len() != 1 {
+        return;
+    }
+    let output = outputs.into_iter().next().expect("one checked output");
+    let output_length = Expression::Apply(vec![
+        Expression::Word("length".to_string()),
+        Expression::Word(output),
+    ]);
+    record_effective_affine_comparison(&output_length, count, "=", exit);
+    // Equality is also a pair of ordinary ordering facts. Keep both forms:
+    // affine facts establish arithmetic relationships, while the relation
+    // graph lets postcondition substitution recognize an exact symbolic
+    // equality at the return expression.
+    let output_key = canonical_scalar(&output_length, exit);
+    let count_key = canonical_scalar(count, exit);
+    exit.leq_pairs
+        .insert((output_key.clone(), count_key.clone()));
+    exit.leq_pairs.insert((count_key, output_key));
+    propagate_relational_ranges(exit);
+}
+
+/// Establish `length(out) <= length(xs)` for a bounded append loop. This is
+/// the shape used by `filter`: `out` begins empty, the counter traverses `xs`
+/// once, and any iteration may append at most one value. Unlike the exact
+/// relation above, an append may be conditional, so this proves only an upper
+/// bound. It is intentionally structural and therefore applies to ordinary
+/// user code as well as library definitions.
+fn apply_symbolic_bounded_append_relation(
+    items: &[Expression],
+    entry: &AbstractState,
+    exit: &mut AbstractState,
+) {
+    let Some(Expression::Apply(comparison)) = items.get(1) else {
+        return;
+    };
+    let [Expression::Word(op), Expression::Word(counter), bound] = comparison.as_slice() else {
+        return;
+    };
+    if op != "<" {
+        return;
+    }
+    let counter_expression = Expression::Word(counter.clone());
+    let zero = Expression::Int(0);
+    let counter_starts_nonnegative = integer_constant(&counter_expression, entry) == Some(0)
+        || affine_comparison_is_proven(&zero, &counter_expression, "<=", entry)
+        || refined_integer_interval(&counter_expression, entry).min >= 0;
+    if !counter_starts_nonnegative {
+        return;
+    }
+    let direct_source = match bound {
+        Expression::Apply(length) => match length.as_slice() {
+            [Expression::Word(op), vector] if op == "length" => {
+                Some(canonical_access(vector, entry))
+            }
+            _ => None,
+        },
+        Expression::Word(length) => match entry.length_sources.get(length) {
+            Some(source) => Some(source.clone()),
+            None => None,
+        },
+        _ => None,
+    };
+    let source = direct_source.or_else(|| bounded_loop_source(bound, items, entry));
+    let Some(source) = source else {
+        return;
+    };
+
+    let mut updates = HashMap::new();
+    for body in items.iter().skip(2) {
+        collect_altered_values(body, &mut updates);
+    }
+    if updates
+        .get(counter)
+        .is_none_or(|values| counter_step(counter, values, entry) != CounterStep::Increase)
+    {
+        return;
+    }
+
+    let mut mutations = HashMap::new();
+    for body in items.iter().skip(2) {
+        collect_size_mutations(body, &entry.structural_summaries, &mut mutations);
+    }
+    if mutations.contains_key(&source) {
+        return;
+    }
+    let outputs: Vec<String> = mutations
+        .iter()
+        .filter_map(|(vector, effects)| {
+            (effects.len() == 1
+                && effects[0] == SizeStep::Grow
+                && entry.fixed_lengths.get(vector) == Some(&0))
+            .then_some(vector.clone())
+        })
+        .collect();
+    if outputs.len() != 1 {
+        return;
+    }
+    let output = outputs.into_iter().next().expect("one checked output");
+    if output == source {
+        return;
+    }
+    let output_length = Expression::Apply(vec![
+        Expression::Word("length".to_string()),
+        Expression::Word(output),
+    ]);
+    let source_length = Expression::Apply(vec![
+        Expression::Word("length".to_string()),
+        Expression::Word(source),
+    ]);
+    record_effective_affine_comparison(&output_length, &source_length, "<=", exit);
+}
+
+/// Find the source collection for a loop bound that is affine-bounded by one
+/// of the lengths it mentions. For example, a precondition `0 <= end` lets
+/// `length(xs) - end` serve as a traversal bound for `xs`. This is deliberately
+/// about expressions and path facts, not library helper names.
+fn bounded_loop_source(
+    bound: &Expression,
+    loop_items: &[Expression],
+    facts: &AbstractState,
+) -> Option<String> {
+    fn collect_candidates(
+        expr: &Expression,
+        facts: &AbstractState,
+        out: &mut HashSet<String>,
+        depth: usize,
+    ) {
+        if depth >= 16 {
+            return;
+        }
+        if let Expression::Word(name) = expr {
+            if let Some(alias) = facts.scalar_aliases.get(name) {
+                if let Ok(parsed) = crate::parser::build(alias) {
+                    collect_candidates(single_built_expression(&parsed), facts, out, depth + 1);
+                }
+            }
+            return;
+        }
+        let Expression::Apply(items) = expr else {
+            return;
+        };
+        if let [Expression::Word(op), vector] = items.as_slice() {
+            if op == "length" {
+                out.insert(canonical_access(vector, facts));
+                return;
+            }
+        }
+        for item in items.iter().skip(1) {
+            collect_candidates(item, facts, out, depth + 1);
+        }
+    }
+
+    let mut candidates = HashSet::new();
+    collect_candidates(bound, facts, &mut candidates, 0);
+    // A count may be named independently of its source length, as in
+    // `while i < count { get i xs }`. In that case, a precondition such as
+    // `count <= length(xs)` still gives the loop a sound source relation.
+    // Require a unique indexed collection so unrelated reads cannot make a
+    // contract accidentally choose an arbitrary vector.
+    if candidates.is_empty() {
+        fn collect_indexed_vectors(
+            expr: &Expression,
+            facts: &AbstractState,
+            out: &mut HashSet<String>,
+        ) {
+            let Expression::Apply(items) = expr else {
+                return;
+            };
+            if let [Expression::Word(op), _, vector] = items.as_slice() {
+                if op == "get" {
+                    out.insert(canonical_access(vector, facts));
+                }
+            }
+            for item in items.iter().skip(1) {
+                collect_indexed_vectors(item, facts, out);
+            }
+        }
+        for body in loop_items.iter().skip(2) {
+            collect_indexed_vectors(body, facts, &mut candidates);
+        }
+    }
+    if candidates.len() != 1 {
+        return None;
+    }
+    candidates.into_iter().find(|source| {
+        let source_length = Expression::Apply(vec![
+            Expression::Word("length".to_string()),
+            Expression::Word(source.clone()),
+        ]);
+        affine_comparison_is_proven(bound, &source_length, "<=", facts)
+    })
+}
+
 fn refine_bounded_loop_updates(
     items: &[Expression],
     entry: &AbstractState,
@@ -1210,7 +1515,11 @@ fn affine_expression(expr: &Expression, state: &AbstractState) -> Option<(Affine
         scale: i64,
         terms: &mut BTreeMap<String, i64>,
         constant: &mut i64,
+        depth: usize,
     ) -> Option<()> {
+        if depth >= 16 {
+            return None;
+        }
         if let Some(value) = integer_constant(expr, state) {
             *constant = constant.checked_add(scale.checked_mul(value as i64)?)?;
             return Some(());
@@ -1218,12 +1527,12 @@ fn affine_expression(expr: &Expression, state: &AbstractState) -> Option<(Affine
         match expr {
             Expression::Apply(items) => match items.as_slice() {
                 [Expression::Word(op), left, right] if op == "+" => {
-                    collect(left, state, scale, terms, constant)?;
-                    collect(right, state, scale, terms, constant)
+                    collect(left, state, scale, terms, constant, depth + 1)?;
+                    collect(right, state, scale, terms, constant, depth + 1)
                 }
                 [Expression::Word(op), left, right] if op == "-" => {
-                    collect(left, state, scale, terms, constant)?;
-                    collect(right, state, -scale, terms, constant)
+                    collect(left, state, scale, terms, constant, depth + 1)?;
+                    collect(right, state, -scale, terms, constant, depth + 1)
                 }
                 _ => {
                     let atom = canonical_scalar(expr, state);
@@ -1231,7 +1540,18 @@ fn affine_expression(expr: &Expression, state: &AbstractState) -> Option<(Affine
                     Some(())
                 }
             },
-            Expression::Word(_) => {
+            Expression::Word(name) => {
+                if let Some(alias) = state.scalar_aliases.get(name) {
+                    let parsed = crate::parser::build(alias).ok()?;
+                    return collect(
+                        single_built_expression(&parsed),
+                        state,
+                        scale,
+                        terms,
+                        constant,
+                        depth + 1,
+                    );
+                }
                 let atom = canonical_scalar(expr, state);
                 *terms.entry(atom).or_default() += scale;
                 Some(())
@@ -1246,7 +1566,7 @@ fn affine_expression(expr: &Expression, state: &AbstractState) -> Option<(Affine
 
     let mut terms = BTreeMap::new();
     let mut constant = 0;
-    collect(expr, state, 1, &mut terms, &mut constant)?;
+    collect(expr, state, 1, &mut terms, &mut constant, 0)?;
     terms.retain(|_, coefficient| *coefficient != 0);
     Some((AffineTerms(terms.into_iter().collect()), constant))
 }
@@ -1363,6 +1683,77 @@ fn record_effective_affine_comparison(
         }
         _ => {}
     }
+}
+
+/// Return whether an affine comparison is already entailed by recorded path
+/// facts. Unlike interval intersection, this preserves cancellation: from
+/// `i < 0`, for example, it can establish `length(xs) + i < length(xs)`.
+fn affine_comparison_is_proven(
+    left: &Expression,
+    right: &Expression,
+    comparison: &str,
+    state: &AbstractState,
+) -> bool {
+    let (left, right, comparison) = match comparison {
+        ">" => (right, left, "<"),
+        ">=" => (right, left, "<="),
+        "<" | "<=" => (left, right, comparison),
+        // Equality needs both directions; callers that need it already use
+        // the relational equality path below.
+        _ => return false,
+    };
+    let (left_terms, left_constant) = match affine_expression(left, state) {
+        Some(value) => value,
+        None => return false,
+    };
+    let (right_terms, right_constant) = match affine_expression(right, state) {
+        Some(value) => value,
+        None => return false,
+    };
+    let mut combined: BTreeMap<String, i64> = left_terms.0.into_iter().collect();
+    for (atom, coefficient) in right_terms.0 {
+        *combined.entry(atom).or_default() -= coefficient;
+    }
+    combined.retain(|_, coefficient| *coefficient != 0);
+    let terms = AffineTerms(combined.into_iter().collect());
+    let Some(mut bound) = right_constant.checked_sub(left_constant) else {
+        return false;
+    };
+    if comparison == "<" {
+        bound -= 1;
+    }
+    if state
+        .affine_upper_bounds
+        .get(&terms)
+        .is_some_and(|known| *known <= bound)
+    {
+        return true;
+    }
+
+    // A single elimination step keeps common loop bounds symbolic. For
+    // example, `i < length(xs) - end` together with `0 <= end` entails
+    // `i < length(xs)`. This is a general affine consequence, not knowledge
+    // of a particular collection helper. Limit it to two recorded facts so
+    // path reasoning stays predictable and inexpensive.
+    for (first_terms, first_bound) in &state.affine_upper_bounds {
+        for (second_terms, second_bound) in &state.affine_upper_bounds {
+            let Some(combined_bound) = first_bound.checked_add(*second_bound) else {
+                continue;
+            };
+            if combined_bound > bound {
+                continue;
+            }
+            let mut combined: BTreeMap<String, i64> = first_terms.0.iter().cloned().collect();
+            for (atom, coefficient) in &second_terms.0 {
+                *combined.entry(atom.clone()).or_default() += coefficient;
+            }
+            combined.retain(|_, coefficient| *coefficient != 0);
+            if AffineTerms(combined.into_iter().collect()) == terms {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn relation_is_known_leq(left: &Expression, right: &Expression, state: &AbstractState) -> bool {
@@ -2045,8 +2436,20 @@ fn validate_unary_collection_callback(
 /// This deliberately follows only known function values and their structural
 /// summaries. Unknown callbacks are left opaque; known pure callbacks keep
 /// the caller's facts intact.
-fn invalidate_captured_callback_mutations(callback: &Expression, facts: &mut AbstractState) {
-    fn invalidate(vector: &str, effect: SizeStep, facts: &mut AbstractState) {
+fn invalidate_captured_callback_mutations(
+    callback: &Expression,
+    facts: &mut AbstractState,
+) -> HashSet<String> {
+    fn invalidate(
+        vector: &str,
+        effect: SizeStep,
+        facts: &mut AbstractState,
+        mutated: &mut HashSet<String>,
+    ) {
+        mutated.insert(canonical_access(
+            &Expression::Word(vector.to_string()),
+            facts,
+        ));
         let nested_prefix = "(get ".to_string();
         forget_length_equalities_for(vector, facts);
         facts
@@ -2113,6 +2516,7 @@ fn invalidate_captured_callback_mutations(callback: &Expression, facts: &mut Abs
         bound: &mut HashSet<String>,
         facts: &mut AbstractState,
         visited_functions: &mut HashSet<String>,
+        mutated: &mut HashSet<String>,
     ) {
         let Expression::Apply(items) = expr else {
             return;
@@ -2133,7 +2537,7 @@ fn invalidate_captured_callback_mutations(callback: &Expression, facts: &mut Abs
                 continue;
             };
             if !bound.contains(vector) {
-                invalidate(vector, effect, facts);
+                invalidate(vector, effect, facts, mutated);
             }
         }
 
@@ -2141,7 +2545,7 @@ fn invalidate_captured_callback_mutations(callback: &Expression, facts: &mut Abs
             Some("do" | "block") => {
                 let mut scoped_bound = bound.clone();
                 for child in items.iter().skip(1) {
-                    visit_expression(child, &mut scoped_bound, facts, visited_functions);
+                    visit_expression(child, &mut scoped_bound, facts, visited_functions, mutated);
                     if let Expression::Apply(binding) = child {
                         if matches!(binding.first(), Some(Expression::Word(op)) if op == "let" || op == "mut" || op == "letrec")
                         {
@@ -2154,12 +2558,12 @@ fn invalidate_captured_callback_mutations(callback: &Expression, facts: &mut Abs
             }
             Some("let" | "mut" | "letrec") => {
                 if let Some(rhs) = items.get(2) {
-                    visit_expression(rhs, bound, facts, visited_functions);
+                    visit_expression(rhs, bound, facts, visited_functions, mutated);
                 }
             }
             _ => {
                 for child in items.iter().skip(1) {
-                    visit_expression(child, bound, facts, visited_functions);
+                    visit_expression(child, bound, facts, visited_functions, mutated);
                 }
             }
         }
@@ -2169,12 +2573,18 @@ fn invalidate_captured_callback_mutations(callback: &Expression, facts: &mut Abs
         callback: &Expression,
         facts: &mut AbstractState,
         visited_functions: &mut HashSet<String>,
+        mutated: &mut HashSet<String>,
     ) {
         match callback {
             Expression::Word(name) => {
                 if let Some(alias) = facts.callable_aliases.get(name).cloned() {
                     if let Ok(parsed) = crate::parser::build(&alias) {
-                        visit_callback(single_built_expression(&parsed), facts, visited_functions);
+                        visit_callback(
+                            single_built_expression(&parsed),
+                            facts,
+                            visited_functions,
+                            mutated,
+                        );
                     }
                     return;
                 }
@@ -2185,7 +2595,7 @@ fn invalidate_captured_callback_mutations(callback: &Expression, facts: &mut Abs
                     return;
                 };
                 let mut bound: HashSet<String> = summary.params.into_iter().collect();
-                visit_expression(&summary.body, &mut bound, facts, visited_functions);
+                visit_expression(&summary.body, &mut bound, facts, visited_functions, mutated);
             }
             Expression::Apply(lambda)
                 if matches!(lambda.first(), Some(Expression::Word(op)) if op == "lambda")
@@ -2201,6 +2611,7 @@ fn invalidate_captured_callback_mutations(callback: &Expression, facts: &mut Abs
                     &mut bound,
                     facts,
                     visited_functions,
+                    mutated,
                 );
             }
             // A partial application can already capture a mutable collection
@@ -2214,6 +2625,7 @@ fn invalidate_captured_callback_mutations(callback: &Expression, facts: &mut Abs
                     &mut bound,
                     facts,
                     visited_functions,
+                    mutated,
                 );
             }
             _ => {}
@@ -2221,7 +2633,9 @@ fn invalidate_captured_callback_mutations(callback: &Expression, facts: &mut Abs
     }
 
     let mut visited_functions = HashSet::new();
-    visit_callback(callback, facts, &mut visited_functions);
+    let mut mutated = HashSet::new();
+    visit_callback(callback, facts, &mut visited_functions, &mut mutated);
+    mutated
 }
 
 /// Return the facts that hold for one element read from `collection`.
@@ -2516,8 +2930,8 @@ fn vector_length_info_at_depth(
             }
             _ if expansion_depth < 16 => {
                 if let Some(ensures) = verified_ensures_for_call(expr, expr, state) {
-                    if let Some(input) = length_preserving_contract_input(&ensures, expr, state) {
-                        return vector_length_info_at_depth(&input, state, expansion_depth + 1);
+                    if let Some(info) = contract_result_length_info(&ensures, expr, state) {
+                        return Some(info);
                     }
                 }
                 let [Expression::Word(op), args @ ..] = items.as_slice() else {
@@ -2914,6 +3328,80 @@ fn known_integer_predicate(expr: &Expression, state: &AbstractState) -> Option<b
         return None;
     }
 
+    // Path conditions are retained as affine inequalities.  Consult them
+    // before falling back to broad integer intervals so a branch such as
+    // `(if (> start end) ... ...)` can establish that exact symbolic fact
+    // while verifying a postcondition.
+    if affine_comparison_is_proven(left, right, op, state) {
+        return Some(true);
+    }
+
+    // The same path facts can prove a comparison false by establishing its
+    // logical complement. This matters when checking a branch-sensitive
+    // postcondition: from `start < end`, for example, we can rule out
+    // `start > end - 1` and select the nonempty branch of `range`'s
+    // contract. Keep this entirely general so ordinary user contracts get
+    // the same reasoning.
+    let complement = match op.as_str() {
+        ">" => Some("<="),
+        ">=" => Some("<"),
+        "<" => Some(">="),
+        "<=" => Some(">"),
+        _ => None,
+    };
+    if complement
+        .is_some_and(|comparison| affine_comparison_is_proven(left, right, comparison, state))
+    {
+        return Some(false);
+    }
+
+    // Collection analysis can retain a symbolic lower bound even when it
+    // cannot determine an exact length.  Let ordinary comparisons consume
+    // that fact: after `out` starts nonempty and a loop only appends, the
+    // verifier can establish `(> (length out) 0)` without knowing how many
+    // iterations occurred.
+    let length_comparison = |length: &Expression, bound: &Expression, op: &str| {
+        let Expression::Apply(parts) = length else {
+            return None;
+        };
+        let [Expression::Word(name), vector] = parts.as_slice() else {
+            return None;
+        };
+        if name != "length" {
+            return None;
+        }
+        let bound = integer_constant(bound, state)?;
+        let bound = i64::from(bound);
+        let info = vector_length_info(vector, state)?;
+        let exact = info.exact.and_then(|value| i64::try_from(value).ok());
+        let minimum = i64::try_from(info.minimum).ok()?;
+        match op {
+            ">" if minimum > bound => Some(true),
+            ">" => exact.map(|value| value > bound),
+            ">=" if minimum >= bound => Some(true),
+            ">=" => exact.map(|value| value >= bound),
+            "<" => exact.map(|value| value < bound),
+            "<=" if minimum > bound => Some(false),
+            "<=" => exact.map(|value| value <= bound),
+            "=" => exact.map(|value| value == bound),
+            _ => None,
+        }
+    };
+    if let Some(proven) = length_comparison(left, right, op) {
+        return Some(proven);
+    }
+    let reversed = match op.as_str() {
+        ">" => "<",
+        ">=" => "<=",
+        "<" => ">",
+        "<=" => ">=",
+        "=" => "=",
+        _ => unreachable!(),
+    };
+    if let Some(proven) = length_comparison(right, left, reversed) {
+        return Some(proven);
+    }
+
     // Keep symbolic ordering facts separate from numeric intervals.  A
     // contract such as `left <= right` remains useful even when both values
     // have the same wide interval.  This is especially important for calls
@@ -3169,7 +3657,11 @@ fn collect_numeric_guard_facts(
         [Expression::Word(op), operands @ ..]
             if operands.len() >= 2 && ((op == "or" && is_true) || (op == "and" && !is_true)) =>
         {
-            let mut alternatives = operands.iter().map(|operand| {
+            let feasible: Vec<_> = operands
+                .iter()
+                .filter(|operand| predicate_truth(operand, facts, expansion_depth) != Some(false))
+                .collect();
+            let mut alternatives = feasible.iter().map(|operand| {
                 let mut branch = facts.clone();
                 collect_numeric_guard_facts(operand, &mut branch, is_true, expansion_depth);
                 branch
@@ -3254,6 +3746,34 @@ fn collect_numeric_guard_facts(
                     _ => return,
                 }
             };
+            // A true comparison on `length(xs)` is a collection fact, not
+            // merely an interval fact about an opaque scalar expression.
+            // Preserve its lower bound so a verified postcondition such as
+            // `(> (length result) 0)` can discharge a later access contract.
+            if matches!(effective, ">" | ">=" | "=") {
+                if let Expression::Apply(length) = value {
+                    if let [Expression::Word(op), vector] = length.as_slice() {
+                        if op == "length" {
+                            let minimum = match effective {
+                                ">" => (bound as i64).saturating_add(1),
+                                ">=" | "=" => bound as i64,
+                                _ => unreachable!(),
+                            };
+                            if let Ok(minimum) = usize::try_from(minimum) {
+                                let key = canonical_access(vector, facts);
+                                if effective == "=" {
+                                    facts.fixed_lengths.insert(key.clone(), minimum);
+                                }
+                                facts
+                                    .minimum_lengths
+                                    .entry(key)
+                                    .and_modify(|known| *known = (*known).max(minimum))
+                                    .or_insert(minimum);
+                            }
+                        }
+                    }
+                }
+            }
             record_effective_affine_comparison(left, right, effective, facts);
             record_product_comparison(left, right, effective, facts);
             match effective {
@@ -3842,6 +4362,19 @@ fn apply_vector_mutation(items: &[Expression], facts: &mut AbstractState) {
     };
     let xs = canonical_access(xs_expr, facts);
     forget_length_equalities_for(&xs, facts);
+    // A cached `(length xs)` is a scalar snapshot, not a live view. Remove
+    // only its expansion alias before resizing `xs`, so later affine
+    // reasoning continues to see the saved scalar value instead of silently
+    // rewriting it to the collection's new length.
+    let stale_length_aliases: Vec<String> = facts
+        .length_sources
+        .iter()
+        .filter(|(_, source)| *source == &xs)
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in stale_length_aliases {
+        facts.scalar_aliases.remove(&name);
+    }
     let nested_prefix = "(get ".to_string();
 
     // A vector update may mutate either a table's backing storage or a
@@ -4421,7 +4954,7 @@ fn collect_size_mutations(
     }
     match items.as_slice() {
         [Expression::Word(op), Expression::Word(name)]
-            if matches!(op.as_str(), "pop!" | "pop-val!") =>
+            if matches!(op.as_str(), "pop!" | "pop-val!" | "empty!") =>
         {
             out.entry(name.clone()).or_default().push(SizeStep::Shrink);
         }
@@ -6631,6 +7164,22 @@ fn access_index_is_proven(
         return true;
     }
 
+    // Keep affine relations intact when proving an index. This covers a
+    // shifted index such as `length(xs) + i`: a negative-index contract can
+    // establish both `0 <= length(xs) + i` and
+    // `length(xs) + i < length(xs)` even though neither operand has a useful
+    // standalone numeric interval.
+    if !allow_append {
+        let zero = Expression::Int(0);
+        let length =
+            Expression::Apply(vec![Expression::Word("length".to_string()), vector.clone()]);
+        let nonnegative = affine_comparison_is_proven(&zero, index, "<=", facts)
+            || refined_integer_interval(index, facts).min >= 0;
+        if nonnegative && affine_comparison_is_proven(index, &length, "<", facts) {
+            return true;
+        }
+    }
+
     // Some collection expressions have a structural length contract without
     // receiving a named fact (for example `(reverse xs)`).  Use that contract
     // for literal accesses before falling back to name-based facts below.
@@ -6929,6 +7478,7 @@ fn validate_lambda_with_contract(
     }
     let mut ensures_proven = false;
     if let Some(body) = lambda.last().filter(|_| lambda.len() >= 2) {
+        let contract_entry = scoped.clone();
         validate_static_bounds_expr(body, &mut scoped, diagnostics);
         if facts.call_summaries_enabled {
             if let Some(ensures) = contract.and_then(|contract| contract.ensures.as_ref()) {
@@ -6948,7 +7498,7 @@ fn validate_lambda_with_contract(
                     substitutions.insert("result", body);
                     let predicate = substitute_predicate_body(&normalized_ensures, &substitutions);
                     ensures_proven =
-                        postcondition_proven_for_return(body, &normalized_ensures, &scoped);
+                        postcondition_proven_for_return(body, &normalized_ensures, &contract_entry);
                     if !ensures_proven {
                         record_diagnostic(
                             diagnostics,
@@ -7252,6 +7802,35 @@ fn verified_ensures_for_call(
     if contract.params.len() != arguments.len() {
         return None;
     }
+    // A higher-order callback may mutate a collection it captured from the
+    // caller. In that case a shape guarantee relating the result to that
+    // collection's *post-call* length is not valid. Do this from effects, not
+    // library names: any ordinary contract is withheld when one supplied
+    // callable structurally changes one supplied collection.
+    // Parameter facts may know only a symbolic lower bound, so they do not
+    // necessarily carry a `VectorLengthInfo`. Compare every actual argument
+    // by identity instead; the callback walker only reports structural
+    // collection mutations, so scalar arguments cannot create a false match.
+    let collection_arguments: HashSet<String> = arguments
+        .iter()
+        .map(|argument| canonical_access(argument, facts))
+        .collect();
+    if !collection_arguments.is_empty() {
+        let mut effect_facts = facts.clone();
+        let mut mutated = HashSet::new();
+        for argument in &arguments {
+            mutated.extend(invalidate_captured_callback_mutations(
+                argument,
+                &mut effect_facts,
+            ));
+        }
+        if mutated
+            .iter()
+            .any(|collection| collection_arguments.contains(collection))
+        {
+            return None;
+        }
+    }
     let ensures = normalize_old_postcondition(ensures, &contract.params)?;
     let mut substitutions: HashMap<&str, &Expression> = contract
         .params
@@ -7263,14 +7842,34 @@ fn verified_ensures_for_call(
     Some(substitute_predicate_body(&ensures, &substitutions))
 }
 
-/// If a verified postcondition says the returned collection has the same
-/// length as one argument, recover that argument for structural length facts.
-/// This recognises the contract itself, not the callee name.
-fn length_preserving_contract_input(
+/// Recover collection-length information from a verified postcondition. This
+/// recognises the relation expressed by the contract, not a library function
+/// name: exact preservation and an exact requested count are both ordinary
+/// equalities of the form `length(result) = expression`.
+fn contract_result_length_info(
     ensures: &Expression,
     result: &Expression,
     facts: &AbstractState,
-) -> Option<Expression> {
+) -> Option<VectorLengthInfo> {
+    if let Expression::Apply(items) = ensures {
+        if let [Expression::Word(op), condition, consequent, alternate] = items.as_slice() {
+            if op == "if" {
+                return match predicate_truth(condition, facts, 0) {
+                    Some(true) => contract_result_length_info(
+                        consequent,
+                        result,
+                        &state_for_true_branch(condition, facts),
+                    ),
+                    Some(false) => contract_result_length_info(
+                        alternate,
+                        result,
+                        &state_for_false_branch(condition, facts),
+                    ),
+                    None => None,
+                };
+            }
+        }
+    }
     let Expression::Apply(items) = ensures else {
         return None;
     };
@@ -7280,18 +7879,28 @@ fn length_preserving_contract_input(
     if op != "=" {
         return None;
     }
-    let (left, right) = (
-        length_argument_expression(left)?,
-        length_argument_expression(right)?,
-    );
     let result_key = canonical_access(result, facts);
-    if canonical_access(left, facts) == result_key {
-        return Some(right.clone());
+    let other = if length_argument_expression(left)
+        .is_some_and(|value| canonical_access(value, facts) == result_key)
+    {
+        right
+    } else if length_argument_expression(right)
+        .is_some_and(|value| canonical_access(value, facts) == result_key)
+    {
+        left
+    } else {
+        return None;
+    };
+
+    if let Some(vector) = length_argument_expression(other) {
+        return vector_length_info_at_depth(vector, facts, 1);
     }
-    if canonical_access(right, facts) == result_key {
-        return Some(left.clone());
-    }
-    None
+    let interval = integer_interval(other, facts)?;
+    let minimum = usize::try_from(interval.min).ok()?;
+    let exact = (interval.min == interval.max)
+        .then(|| usize::try_from(interval.min).ok())
+        .flatten();
+    Some(VectorLengthInfo { exact, minimum })
 }
 
 fn postcondition_proven_for_return(
@@ -7299,10 +7908,35 @@ fn postcondition_proven_for_return(
     ensures: &Expression,
     facts: &AbstractState,
 ) -> bool {
+    // A postcondition may describe an operation with natural piecewise
+    // behavior, such as a clipping operation that returns an empty vector
+    // once its requested count exceeds the input length. Prove each contract
+    // branch under its own pure condition rather than encoding a special
+    // helper rule in the analyser.
+    if let Expression::Apply(items) = ensures {
+        if let [Expression::Word(op), condition, consequent, alternate] = items.as_slice() {
+            if op == "if" {
+                return postcondition_proven_for_return(
+                    body,
+                    consequent,
+                    &state_for_true_branch(condition, facts),
+                ) && postcondition_proven_for_return(
+                    body,
+                    alternate,
+                    &state_for_false_branch(condition, facts),
+                );
+            }
+        }
+    }
     // Prove a conditional return branch by branch.  This lets a function
     // preserve a relation both for its empty fast path and for a loop-built
     // nonempty path, without pretending the two returned values are the same.
-    if let Expression::Apply(items) = body {
+    // Function bodies are commonly wrapped in `do`/`block` by macro
+    // expansion.  Inspect their terminal return before looking for the
+    // conditional, otherwise a perfectly ordinary branch-sensitive contract
+    // is reduced to a single opaque `if` expression.
+    let branch_body = terminal_return_expression(body).unwrap_or(body);
+    if let Expression::Apply(items) = branch_body {
         if let [Expression::Word(op), condition, consequent, alternate] = items.as_slice() {
             if op == "if" {
                 let mut true_facts = state_for_true_branch(condition, facts);
@@ -7326,17 +7960,30 @@ fn postcondition_proven_for_return(
         let returned = terminal_return_expression(body).unwrap_or(body);
         transparent_return_expression(returned).unwrap_or_else(|| returned.clone())
     });
+    // The caller normally performs the ordinary safety walk first.  For a
+    // postcondition, replay the return path from its entry facts as well:
+    // local accumulators such as `out` are meaningful while evaluating the
+    // function body, but deliberately do not escape into the surrounding
+    // scope afterwards.  This is what lets an initialized, grow-only loop
+    // establish a fact about the value it returns.
+    let mut return_facts = facts.clone();
+    let mut ignored = AnalysisSink {
+        suppress_output: true,
+        ..AnalysisSink::default()
+    };
+    validate_static_bounds_expr(body, &mut return_facts, &mut ignored);
     let mut substitutions = HashMap::new();
     substitutions.insert("result", &normalized_body);
     let predicate = substitute_predicate_body(ensures, &substitutions);
-    if predicate_truth(&predicate, facts, 0) == Some(true) {
+    if predicate_truth(&predicate, &return_facts, 0) == Some(true) {
         return true;
     }
 
     // The body may itself be a call with a verified postcondition. Carry that
     // fact into the enclosing function proof. This is contract composition,
     // not body expansion: the callee implementation remains opaque here.
-    let Some(callee_ensures) = verified_ensures_for_call(&normalized_body, &normalized_body, facts)
+    let Some(callee_ensures) =
+        verified_ensures_for_call(&normalized_body, &normalized_body, &return_facts)
     else {
         return false;
     };
@@ -7345,7 +7992,7 @@ fn postcondition_proven_for_return(
     }
     predicate_truth(
         &predicate,
-        &state_for_true_branch(&callee_ensures, facts),
+        &state_for_true_branch(&callee_ensures, &return_facts),
         0,
     ) == Some(true)
 }
@@ -7896,6 +8543,7 @@ fn validate_static_bounds_expr(
             }
             let mut ensures_proven = false;
             if let Some(body) = lambda.last() {
+                let contract_entry = scoped.clone();
                 validate_static_bounds_expr(body, &mut scoped, diagnostics);
                 if facts.call_summaries_enabled {
                     if let Some(contract) = contract.as_ref() {
@@ -7921,7 +8569,7 @@ fn validate_static_bounds_expr(
                                 ensures_proven = postcondition_proven_for_return(
                                     body,
                                     &normalized_ensures,
-                                    &scoped,
+                                    &contract_entry,
                                 );
                                 if !ensures_proven {
                                     record_diagnostic(
@@ -8108,6 +8756,16 @@ fn validate_static_bounds_expr(
             *facts = join_states(&consequent, &alternate);
         }
         "while" if items.len() >= 3 => {
+            // A known-false condition has no back edge. Keep the entry state
+            // intact instead of joining it with a speculative body, which
+            // would discard facts such as an empty accumulator's exact
+            // length. This is ordinary control-flow precision, useful to
+            // contracts and user code alike.
+            if predicate_truth(&items[1], facts, 0) == Some(false) {
+                validate_static_bounds_expr(&items[1], facts, diagnostics);
+                *facts = state_for_false_branch(&items[1], facts);
+                return;
+            }
             // Compute a loop-header fixed point.  The intersection join is the
             // widening for this finite fact domain, so convergence is quick;
             // the cap is only a defensive guard against future domains.
@@ -8152,6 +8810,8 @@ fn validate_static_bounds_expr(
             let mut exit = state_for_false_branch(&items[1], &header);
             apply_counted_append_postcondition(items, &entry, &mut exit);
             apply_symbolic_counted_append_relation(items, &entry, &mut exit);
+            apply_symbolic_append_count_relation(items, &entry, &mut exit);
+            apply_symbolic_bounded_append_relation(items, &entry, &mut exit);
             *facts = exit;
         }
         "loop" if items.len() >= 4 => {
@@ -8184,7 +8844,9 @@ fn validate_static_bounds_expr(
                 validate_static_bounds_expr(child, &mut scoped, diagnostics);
             }
         }
-        "map" | "every?" | "some?" | "filter" | "exclude" if items.len() == 3 => {
+        "map" | "map/i" | "every?" | "some?" | "filter" | "filter/i" | "exclude"
+            if items.len() == 3 =>
+        {
             // Each of these functions invokes its first argument once for an
             // element of the second.  Analyse named functions, aliases,
             // lambdas, and partial applications against that element.
@@ -8204,13 +8866,14 @@ fn validate_static_bounds_expr(
             if matches!(&items[1], Expression::Word(_)) {
                 diagnostics.pop_diagnostic_origin();
             }
-            // `map`/`filter`/etc. eagerly invoke their callback for every
-            // element. Propagate any known mutation of an enclosing captured
-            // vector to the caller state once the callback has been checked.
+            // These eager collection operations invoke their callback for
+            // every element. Propagate any known mutation of an enclosing
+            // captured vector to the caller state once the callback has been
+            // checked.
             // A statically empty input invokes no callback, so it preserves
             // existing facts.
             if vector_length_info(&items[2], facts).and_then(|info| info.exact) != Some(0) {
-                invalidate_captured_callback_mutations(&items[1], facts);
+                let _ = invalidate_captured_callback_mutations(&items[1], facts);
             }
         }
         _ => {
@@ -10205,6 +10868,333 @@ mod tests {
                 .any(|finding| finding.contains("postcondition not proven")),
             "{findings:?}"
         );
+    }
+
+    #[test]
+    fn conditional_append_loop_proves_a_symbolic_length_upper_bound() {
+        let source = r#"
+            (do
+              (sig filter-like
+                ((Int -> Bool) -> [Int] -> [Int])
+                (ensures (<= (length result) (length xs))))
+              (let filter-like
+                (lambda (keep? xs)
+                  (do
+                    (let out [])
+                    (mut i 0)
+                    (while (< i (length xs))
+                      (do
+                        (let x (get i xs))
+                        (if (keep? x) (set! (length out) x out))
+                        (alter! i (+ i 1))))
+                    out)))
+              (filter-like (lambda (x) (> x 0)) [1 -1 2]))
+        "#;
+        assert_eq!(analyze(source, 6), Ok(()));
+    }
+
+    #[test]
+    fn bounded_append_relation_rejects_a_loop_that_shrinks_its_source() {
+        let source = r#"
+            (do
+              (sig unsound-filter-like
+                ([Int] -> [Int])
+                (ensures (<= (length result) (length xs))))
+              (let unsound-filter-like
+                (lambda (xs)
+                  (do
+                    (let out [])
+                    (mut i 0)
+                    (while (< i (length xs))
+                      (do
+                        (set! (length out) (get i xs) out)
+                        (empty! xs)
+                        (alter! i (+ i 1))))
+                    out)))
+              (unsound-filter-like [7]))
+        "#;
+        assert!(
+            diagnostics(source, 5)
+                .iter()
+                .any(|finding| finding.contains("postcondition not proven")),
+            "a loop that mutates its source must not receive a length bound"
+        );
+    }
+
+    #[test]
+    fn affine_bounded_append_loop_proves_a_symbolic_length_upper_bound() {
+        let source = r#"
+            (do
+              (sig drop-last-like
+                (Int -> [Int] -> [Int])
+                (requires (>= end 0))
+                (ensures (<= (length result) (length xs))))
+              (let drop-last-like
+                (lambda (end xs)
+                  (do
+                    (let out [])
+                    (let bounds (- (length xs) end))
+                    (mut i 0)
+                    (while (< i bounds)
+                      (do
+                        (set! (length out) (get i xs) out)
+                        (alter! i (+ i 1))))
+                    out)))
+              (drop-last-like 1 [7 8 9]))
+        "#;
+        assert_eq!(analyze(source, 6), Ok(()));
+    }
+
+    #[test]
+    fn counted_indexed_append_loop_proves_length_equal_to_count() {
+        let source = r#"
+            (do
+              (sig take-like
+                (Int -> [Int] -> [Int])
+                (requires (and (>= end 0) (<= end (length xs))))
+                (ensures (= (length result) end)))
+              (let take-like
+                (lambda (end xs)
+                  (do
+                    (let out [])
+                    (mut i 0)
+                    (while (< i end)
+                      (do
+                        (set! (length out) (get i xs) out)
+                        (alter! i (+ i 1))))
+                    out)))
+              (take-like 2 [7 8 9]))
+        "#;
+        assert_eq!(analyze(source, 6), Ok(()));
+    }
+
+    #[test]
+    fn conditional_counted_append_loop_does_not_claim_length_equal_to_count() {
+        let source = r#"
+            (do
+              (sig select-prefix
+                (Int -> [Int] -> [Int])
+                (requires (and (>= end 0) (<= end (length xs))))
+                (ensures (= (length result) end)))
+              (let select-prefix
+                (lambda (end xs)
+                  (do
+                    (let out [])
+                    (mut i 0)
+                    (while (< i end)
+                      (do
+                        (if (> (get i xs) 0)
+                            (set! (length out) (get i xs) out))
+                        (alter! i (+ i 1))))
+                    out)))
+              (select-prefix 2 [7 -8]))
+        "#;
+        assert!(
+            diagnostics(source, 6)
+                .iter()
+                .any(|finding| finding.contains("postcondition not proven")),
+            "a conditional append must not receive an exact count relation"
+        );
+    }
+
+    #[test]
+    fn piecewise_counted_append_contract_proves_a_clipped_length() {
+        let source = r#"
+            (do
+              (sig clipped-drop
+                (Int -> [Int] -> [Int])
+                (requires (>= end 0))
+                (ensures
+                  (if (<= end (length xs))
+                      (= (length result) (- (length xs) end))
+                      (= (length result) 0))))
+              (let clipped-drop
+                (lambda (end xs)
+                  (do
+                    (let bounds (- (length xs) end))
+                    (let out [])
+                    (mut i 0)
+                    (while (< i bounds)
+                      (do
+                        (set! (length out) (get i xs) out)
+                        (alter! i (+ i 1))))
+                    out)))
+              (clipped-drop 1 [7 8]))
+        "#;
+        assert_eq!(analyze(source, 6), Ok(()));
+    }
+
+    #[test]
+    fn negative_index_contract_proves_at_implementation() {
+        let source = r#"
+            (do
+              (sig at
+                (Int -> [T] -> T)
+                (requires
+                  (and (>= i (- 0 (length xs)))
+                       (< i (length xs)))))
+              (let at
+                (lambda (i xs)
+                  (if (< i 0)
+                      (get (+ (length xs) i) xs)
+                      (get i xs))))
+              (at -1 [7 8]))
+        "#;
+        assert_eq!(analyze(source, 3), Ok(()));
+    }
+
+    #[test]
+    fn conditional_postcondition_uses_the_guard_fact() {
+        let source = r#"
+            (do
+              (sig choice
+                (Int -> Int -> [Int])
+                (ensures
+                  (or (> start end)
+                      (> (length result) 0))))
+              (let choice
+                (lambda (start end)
+                  (if (> start end) [] [start])))
+              (choice 1 3))
+        "#;
+        assert_eq!(analyze(source, 3), Ok(()));
+    }
+
+    #[test]
+    fn growing_loop_preserves_accumulator_minimum_length() {
+        let source = r#"
+            (do
+              (let out [0])
+              (mut i 0)
+              (while (< i 3)
+                (do
+                  (alter! i (+ i 1))
+                  (set! (length out) i out)))
+              (car out))
+        "#;
+        assert_eq!(analyze(source, 3), Ok(()));
+    }
+
+    #[test]
+    fn growing_loop_with_symbolic_bound_preserves_accumulator_minimum_length() {
+        let source = r#"
+            (do
+              (let build
+                (lambda (end)
+                  (do
+                    (let out [0])
+                    (mut i 0)
+                    (while (< i end)
+                      (do
+                        (alter! i (+ i 1))
+                        (set! (length out) i out)))
+                    (car out))))
+              (build 3))
+        "#;
+        assert_eq!(analyze(source, 2), Ok(()));
+    }
+
+    #[test]
+    fn growing_loop_proves_nonempty_return_contract() {
+        let source = r#"
+            (do
+              (sig build
+                (Int -> [Int])
+                (ensures (> (length result) 0)))
+              (let build
+                (lambda (end)
+                  (do
+                    (let out [0])
+                    (mut i 0)
+                    (while (< i end)
+                      (do
+                        (alter! i (+ i 1))
+                        (set! (length out) i out)))
+                    out)))
+              (build 3))
+        "#;
+        assert_eq!(analyze(source, 3), Ok(()));
+    }
+
+    #[test]
+    fn initialized_growing_loop_proves_range_style_contract() {
+        let source = r#"
+            (do
+              (sig range-like
+                (Int -> Int -> [Int])
+                (ensures
+                  (or (> start end)
+                      (> (length result) 0))))
+              (let range-like
+                (lambda (start end)
+                  (if (> start end)
+                      []
+                      (do
+                        (let out [start])
+                        (mut i start)
+                        (while (< i end)
+                          (do
+                            (alter! i (+ i 1))
+                            (set! (length out) i out)))
+                        out))))
+              (range-like 1 3))
+        "#;
+        assert_eq!(analyze(source, 3), Ok(()));
+    }
+
+    #[test]
+    fn conditional_ensures_refines_a_bound_result() {
+        let source = r#"
+            (do
+              (sig range-like
+                (Int -> Int -> [Int])
+                (ensures
+                  (or (> start end)
+                      (> (length result) 0))))
+              (let range-like
+                (lambda (start end)
+                  (if (> start end)
+                      []
+                      [start])))
+              (sig frst
+                ([T] -> T)
+                (requires (> (length xs) 0)))
+              (let frst (lambda (xs) (car xs)))
+              (let xs (range-like 1 3))
+              (frst xs))
+        "#;
+        assert_eq!(analyze(source, 6), Ok(()));
+    }
+
+    #[test]
+    fn loop_built_conditional_ensures_refine_a_bound_result() {
+        let source = r#"
+            (do
+              (sig range-like
+                (Int -> Int -> [Int])
+                (ensures (or (> start end) (> (length result) 0))))
+              (let range-like
+                (lambda (start end)
+                  (if (> start end) []
+                        (do (let out [start]) (mut i start)
+                      (while (< i end)
+                        (do (alter! i (+ i 1)) (set! (length out) i out))) out))))
+              (sig frst
+                ([T] -> T)
+                (requires (> (length xs) 0)))
+              (let frst (lambda (xs) (car xs)))
+              (let xs (range-like 1 3))
+              (frst xs))
+        "#;
+        assert_eq!(analyze(source, 6), Ok(()));
+    }
+
+    #[test]
+    fn branch_affine_fact_proves_its_own_comparison() {
+        let parsed = crate::parser::build("(> start end)").expect("condition parses");
+        let condition = single_built_expression(&parsed);
+        let facts = state_for_true_branch(condition, &AbstractState::default());
+        assert_eq!(predicate_truth(condition, &facts, 0), Some(true));
     }
 
     #[test]

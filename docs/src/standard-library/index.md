@@ -68,6 +68,19 @@ Public standard-library contracts live separately in `lisp/contracts.que`.
 They are bundled with the library, then typechecked and proved when Calque
 analyses a program that uses them; baking itself only packages the definitions.
 
+The current shape contracts are ordinary verified signatures: `copy`,
+`reverse`, `map`, and `map/i` preserve vector length; `filter`, `filter/i`,
+and `exclude` never increase it. `drop/last` returns exactly
+`length(xs) - end` for an in-range nonnegative count, otherwise an empty
+vector; `drop/first` has the same guarantee for a
+valid starting index and returns exactly `length(xs) - start` elements. Given
+a valid count, `take/first` and `take/last` return exactly that many elements;
+`slice` returns exactly `end - start` elements for valid bounds. `range`,
+`range/inclusive`, and `range/dec`
+are nonempty when `start <= end`; `range/exclusive` is nonempty when
+`start < end`. These facts can discharge compatible user contracts without
+special treatment for standard-library names.
+
 - Construction and shape: `range`, `range/inclusive`, `range/exclusive`,
   `range/dec`, `fill`, `replicate`, `copy`, `reverse`, `flat`, `flat-map`,
   `zip`, `unzip`, `zip-with`, `transpose`, `interleave`, `intersperse`,

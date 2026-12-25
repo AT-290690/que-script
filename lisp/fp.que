@@ -36,13 +36,15 @@
      arr)))
 
 (let Matrix/for/i (lambda fn matrix (do
-  (let width (length (first matrix)))
-  (let height (length matrix))
   (mut y 0)
-  (while (< y height) (do
+  ; Rows may be ragged, and callbacks may shrink either the matrix or its
+  ; current row. Read both lengths at the loop guards instead of assuming the
+  ; first row's width applies everywhere.
+  (while (< y (length matrix)) (do
+    (let row (get y matrix))
     (mut x 0)
-    (while (< x width) (do
-      (fn (get y x matrix) y x)
+    (while (< x (length row)) (do
+      (fn (get x row) y x)
       (alter! x (+ x 1))))
     (alter! y (+ y 1))))
    matrix)))
@@ -1011,8 +1013,11 @@ out)))
 (let take/last (lambda start xs (if (empty? xs) xs (do
      (let out [])
      (let len (length xs))
-     (mut i (- len start))
-     (while (< i len) (do (set! (length out) (get i xs) out) (alter! i (+ i 1))))
+     (let begin (- len start))
+     (mut i 0)
+     (while (< i start) (do
+       (set! (length out) (get (+ begin i) xs) out)
+       (alter! i (+ i 1))))
      out))))
 
 (let take/while

@@ -19,3 +19,107 @@
 (sig map/i
   ((T -> Int -> U) -> [T] -> [U])
   (ensures (= (length result) (length xs))))
+
+; Selection traverses its input once and appends at most one element for each
+; input element. It may shrink the vector, but can never make it longer.
+(sig filter
+  ((T -> Bool) -> [T] -> [T])
+  (ensures (<= (length result) (length xs))))
+
+(sig filter/i
+  ((T -> Int -> Bool) -> [T] -> [T])
+  (ensures (<= (length result) (length xs))))
+
+(sig exclude
+  ((T -> Bool) -> [T] -> [T])
+  (ensures (<= (length result) (length xs))))
+
+; Removing a nonnegative number of elements from the end is clipped at zero.
+; The piecewise contract reflects the public behavior without restricting an
+; oversized count.
+(sig drop/last
+  (Int -> [T] -> [T])
+  (requires (>= end 0))
+  (ensures
+    (if (<= end (length xs))
+        (= (length result) (- (length xs) end))
+        (= (length result) 0))))
+
+(sig drop/first
+  (Int -> [T] -> [T])
+  (requires
+    (and (>= start 0)
+         (<= start (length xs))))
+  (ensures (= (length result) (- (length xs) start))))
+
+(sig take/first
+  (Int -> [T] -> [T])
+  (requires
+    (and (>= end 0)
+         (<= end (length xs))))
+  (ensures (= (length result) end)))
+
+(sig slice
+  (Int -> Int -> [T] -> [T])
+  (requires
+    (and (>= start 0)
+         (<= start end)
+         (<= end (length xs))))
+  (ensures (= (length result) (- end start))))
+
+(sig take/last
+  (Int -> [T] -> [T])
+  (requires
+    (and (>= start 0)
+         (<= start (length xs))))
+  (ensures (= (length result) start)))
+
+; These accessors are defined in fp.que. Keep their conditions in core
+; arithmetic so this contract file stays independent of library predicate
+; ordering.
+(sig first
+  ([T] -> T)
+  (requires (> (length xs) 0)))
+
+(sig last
+  ([T] -> T)
+  (requires (> (length xs) 0)))
+
+; `at` accepts the usual non-negative index and Calque's negative indexing
+; from the end: -length(xs) <= i < length(xs).
+(sig at
+  (Int -> [T] -> T)
+  (requires
+    (and (>= i (- 0 (length xs)))
+         (< i (length xs)))))
+
+; A nonempty inclusive range is returned whenever the interval is not empty.
+; This is an ordinary branch-sensitive postcondition proved from `range`'s
+; initialized, grow-only accumulator.
+(sig range
+  (Int -> Int -> [Int])
+  (ensures
+    (or (> start end)
+        (> (length result) 0))))
+
+(sig range/dec
+  (Int -> Int -> [Dec])
+  (ensures
+    (or (> start end)
+        (> (length result) 0))))
+
+; Unlike `range`, the exclusive form has no element when the bounds meet.
+; Its nonempty branch delegates to `range` with a strictly smaller end.
+(sig range/exclusive
+  (Int -> Int -> [Int])
+  (ensures
+    (or (>= start end)
+        (> (length result) 0))))
+
+; Matrix/for/i traverses every row independently, so ragged matrices are
+; valid. It returns the matrix it receives; callers only retain this shape
+; equality when their callback cannot structurally mutate that matrix.
+(sig Matrix/for/i
+  ((T -> Int -> Int -> K) -> [[T]] -> [[T]])
+  (requires (> (length matrix) 0))
+  (ensures (= (length result) (length matrix))))

@@ -8659,7 +8659,18 @@ parse-value"#;
     #[test]
     fn test_wasm_lsp_checks_callable_references_partial_applications_and_wrappers() {
         let cases = [
-            ("; use-strict-warnings!\n(last [])", "index not proven safe"),
+            (
+                "; use-strict-warnings!\n(last [])",
+                "precondition definitely false for `last`",
+            ),
+            (
+                "; use-strict-warnings!\n(Matrix/for/i (lambda (cell y x) cell) [])",
+                "precondition definitely false for `Matrix/for/i`",
+            ),
+            (
+                "; use-strict-warnings!\n(at -4 [1 2 3])",
+                "precondition definitely false for `at`",
+            ),
             (
                 "; use-strict-warnings!\n(every? car [[true] [] [true]])",
                 "vector may be empty",
@@ -8690,6 +8701,310 @@ parse-value"#;
                 "missing `{expected}` for {source}: {diagnostics_json}"
             );
         }
+
+        let range_source = "; use-strict-warnings!\n(let xs (range 1 3))\n(first xs)";
+        let range_diagnostics = crate::wasm_api::lsp_diagnostics(range_source.to_string());
+        let range_diagnostics: serde_json::Value = serde_json::from_str(&range_diagnostics)
+            .expect("range diagnostics should be valid JSON");
+        assert!(
+            range_diagnostics
+                .as_array()
+                .expect("range diagnostics should be an array")
+                .is_empty(),
+            "a nonempty literal range should satisfy `first`: {range_diagnostics}"
+        );
+
+        let inclusive_source = "; use-strict-warnings!\n(let xs (range/inclusive 1 3))\n(first xs)";
+        let inclusive_diagnostics = crate::wasm_api::lsp_diagnostics(inclusive_source.to_string());
+        let inclusive_diagnostics: serde_json::Value = serde_json::from_str(&inclusive_diagnostics)
+            .expect("inclusive-range diagnostics should be valid JSON");
+        assert!(
+            inclusive_diagnostics
+                .as_array()
+                .expect("inclusive-range diagnostics should be an array")
+                .is_empty(),
+            "a nonempty inclusive range should satisfy `first`: {inclusive_diagnostics}"
+        );
+
+        let exclusive_source = "; use-strict-warnings!\n(let xs (range/exclusive 1 3))\n(first xs)";
+        let exclusive_diagnostics = crate::wasm_api::lsp_diagnostics(exclusive_source.to_string());
+        let exclusive_diagnostics: serde_json::Value = serde_json::from_str(&exclusive_diagnostics)
+            .expect("exclusive-range diagnostics should be valid JSON");
+        assert!(
+            exclusive_diagnostics
+                .as_array()
+                .expect("exclusive-range diagnostics should be an array")
+                .is_empty(),
+            "a nonempty exclusive range should satisfy `first`: {exclusive_diagnostics}"
+        );
+
+        let empty_exclusive_source =
+            "; use-strict-warnings!\n(let xs (range/exclusive 3 3))\n(first xs)";
+        let empty_exclusive_diagnostics =
+            crate::wasm_api::lsp_diagnostics(empty_exclusive_source.to_string());
+        let empty_exclusive_diagnostics: serde_json::Value =
+            serde_json::from_str(&empty_exclusive_diagnostics)
+                .expect("empty exclusive-range diagnostics should be valid JSON");
+        assert!(
+            empty_exclusive_diagnostics
+                .as_array()
+                .expect("empty exclusive-range diagnostics should be an array")
+                .iter()
+                .any(|diagnostic| diagnostic
+                    .get("message")
+                    .and_then(|message| message.as_str())
+                    .is_some_and(
+                        |message| message.contains("precondition definitely false for `first`")
+                    )),
+            "an empty exclusive range must not satisfy `first`: {empty_exclusive_diagnostics}"
+        );
+
+        let decimal_source = "; use-strict-warnings!\n(let xs (range/dec 1 3))\n(first xs)";
+        let decimal_diagnostics = crate::wasm_api::lsp_diagnostics(decimal_source.to_string());
+        let decimal_diagnostics: serde_json::Value = serde_json::from_str(&decimal_diagnostics)
+            .expect("decimal-range diagnostics should be valid JSON");
+        assert!(
+            decimal_diagnostics
+                .as_array()
+                .expect("decimal-range diagnostics should be an array")
+                .is_empty(),
+            "a nonempty decimal range should satisfy `first`: {decimal_diagnostics}"
+        );
+
+        let filter_contract_source = r#"; use-strict-warnings!
+(sig keep-positive
+  ([Int] -> [Int])
+  (ensures (<= (length result) (length xs))))
+(let keep-positive
+  (lambda (xs)
+    (filter (lambda (x) (> x 0)) xs)))
+(keep-positive [1 -1 2])"#;
+        let filter_contract_diagnostics =
+            crate::wasm_api::lsp_diagnostics(filter_contract_source.to_string());
+        let filter_contract_diagnostics: serde_json::Value =
+            serde_json::from_str(&filter_contract_diagnostics)
+                .expect("filter contract diagnostics should be valid JSON");
+        assert!(
+            filter_contract_diagnostics
+                .as_array()
+                .expect("filter contract diagnostics should be an array")
+                .is_empty(),
+            "filter's verified contract should compose: {filter_contract_diagnostics}"
+        );
+
+        let selection_contract_source = r#"; use-strict-warnings!
+(sig discard-positive
+  ([Int] -> [Int])
+  (ensures (<= (length result) (length xs))))
+(let discard-positive
+  (lambda (xs)
+    (exclude (lambda (x) (> x 0)) xs)))
+(sig keep-even-index
+  ([Int] -> [Int])
+  (ensures (<= (length result) (length xs))))
+(let keep-even-index
+  (lambda (xs)
+    (filter/i (lambda (x i) (= (% i 2) 0)) xs)))
+ (sig select-positive
+  ([Int] -> [Int])
+  (ensures (<= (length result) (length xs))))
+(let select-positive
+  (lambda (xs)
+    (select (lambda (x) (> x 0)) xs)))
+(sig without-last
+  ([Int] -> [Int])
+  (ensures (<= (length result) (length xs))))
+(let without-last
+  (lambda (xs)
+    (drop/last 1 xs)))
+(sig without-first
+  ([Int] -> [Int])
+  (requires (> (length xs) 0))
+  (ensures (= (length result) (- (length xs) 1))))
+(let without-first
+  (lambda (xs)
+    (drop/first 1 xs)))
+(sig prefix-one
+  ([Int] -> [Int])
+  (requires (> (length xs) 0))
+  (ensures (= (length result) 1)))
+(let prefix-one
+  (lambda (xs)
+    (take/first 1 xs)))
+(sig suffix-one
+  ([Int] -> [Int])
+  (requires (> (length xs) 0))
+  (ensures (= (length result) 1)))
+(let suffix-one
+  (lambda (xs)
+    (take/last 1 xs)))
+[(discard-positive [1 -1 2])
+ (keep-even-index [1 2 3])
+ (select-positive [1 -1 2])
+ (without-last [1 2 3])
+ (without-first [1 2 3])
+ (prefix-one [1 2 3])
+ (suffix-one [1 2 3])]"#;
+        let selection_contract_diagnostics =
+            crate::wasm_api::lsp_diagnostics(selection_contract_source.to_string());
+        let selection_contract_diagnostics: serde_json::Value =
+            serde_json::from_str(&selection_contract_diagnostics)
+                .expect("selection contract diagnostics should be valid JSON");
+        assert!(
+            selection_contract_diagnostics
+                .as_array()
+                .expect("selection contract diagnostics should be an array")
+                .is_empty(),
+            "selection contracts should compose: {selection_contract_diagnostics}"
+        );
+
+        let take_first_source = "; use-strict-warnings!\n(first (take/first 1 [7 8]))";
+        let take_first_diagnostics =
+            crate::wasm_api::lsp_diagnostics(take_first_source.to_string());
+        let take_first_diagnostics: serde_json::Value =
+            serde_json::from_str(&take_first_diagnostics)
+                .expect("take/first diagnostics should be valid JSON");
+        assert!(
+            take_first_diagnostics
+                .as_array()
+                .expect("take/first diagnostics should be an array")
+                .is_empty(),
+            "take/first's exact contract should satisfy `first`: {take_first_diagnostics}"
+        );
+
+        let slice_source = "; use-strict-warnings!\n(first (slice 1 3 [7 8 9]))";
+        let slice_diagnostics = crate::wasm_api::lsp_diagnostics(slice_source.to_string());
+        let slice_diagnostics: serde_json::Value = serde_json::from_str(&slice_diagnostics)
+            .expect("slice diagnostics should be valid JSON");
+        assert!(
+            slice_diagnostics
+                .as_array()
+                .expect("slice diagnostics should be an array")
+                .is_empty(),
+            "slice's exact contract should satisfy `first`: {slice_diagnostics}"
+        );
+
+        let take_last_source = "; use-strict-warnings!\n(first (take/last 1 [7 8]))";
+        let take_last_diagnostics = crate::wasm_api::lsp_diagnostics(take_last_source.to_string());
+        let take_last_diagnostics: serde_json::Value = serde_json::from_str(&take_last_diagnostics)
+            .expect("take/last diagnostics should be valid JSON");
+        assert!(
+            take_last_diagnostics
+                .as_array()
+                .expect("take/last diagnostics should be an array")
+                .is_empty(),
+            "take/last's exact contract should satisfy `first`: {take_last_diagnostics}"
+        );
+
+        let drop_first_source = "; use-strict-warnings!\n(first (drop/first 1 [7 8]))";
+        let drop_first_diagnostics =
+            crate::wasm_api::lsp_diagnostics(drop_first_source.to_string());
+        let drop_first_diagnostics: serde_json::Value =
+            serde_json::from_str(&drop_first_diagnostics)
+                .expect("drop/first diagnostics should be valid JSON");
+        assert!(
+            drop_first_diagnostics
+                .as_array()
+                .expect("drop/first diagnostics should be an array")
+                .is_empty(),
+            "drop/first's exact contract should satisfy `first`: {drop_first_diagnostics}"
+        );
+
+        let drop_last_source = "; use-strict-warnings!\n(first (drop/last 1 [7 8]))";
+        let drop_last_diagnostics = crate::wasm_api::lsp_diagnostics(drop_last_source.to_string());
+        let drop_last_diagnostics: serde_json::Value = serde_json::from_str(&drop_last_diagnostics)
+            .expect("drop/last diagnostics should be valid JSON");
+        assert!(
+            drop_last_diagnostics
+                .as_array()
+                .expect("drop/last diagnostics should be an array")
+                .is_empty(),
+            "drop/last's in-range branch should satisfy `first`: {drop_last_diagnostics}"
+        );
+
+        let empty_drop_last_source = "; use-strict-warnings!\n(first (drop/last 3 [7 8]))";
+        let empty_drop_last_diagnostics =
+            crate::wasm_api::lsp_diagnostics(empty_drop_last_source.to_string());
+        let empty_drop_last_diagnostics: serde_json::Value =
+            serde_json::from_str(&empty_drop_last_diagnostics)
+                .expect("empty drop/last diagnostics should be valid JSON");
+        assert!(
+            empty_drop_last_diagnostics
+                .as_array()
+                .expect("empty drop/last diagnostics should be an array")
+                .iter()
+                .any(|diagnostic| diagnostic
+                    .get("message")
+                    .and_then(|message| message.as_str())
+                    .is_some_and(
+                        |message| message.contains("precondition definitely false for `first`")
+                    )),
+            "drop/last's clipped branch must expose an empty result: {empty_drop_last_diagnostics}"
+        );
+    }
+
+    #[test]
+    fn test_higher_order_shape_contracts_require_nonmutating_callbacks() {
+        let mutating_callback = r#"; use-strict-warnings!
+(sig rv
+  ([Int] -> [Int])
+  (ensures (= (length result) (length xs))))
+(let rv
+  (lambda (xs)
+    (map
+      (lambda (x)
+        (when (= x 3)
+          (pop! xs))
+        x)
+      xs)))
+(rv [1 2 3])"#;
+        let diagnostics = crate::wasm_api::lsp_diagnostics(mutating_callback.to_string());
+        assert!(
+            diagnostics.contains("postcondition not proven"),
+            "a callback that mutates its traversed collection must not earn a length contract: {diagnostics}"
+        );
+
+        let pure_callback = r#"; use-strict-warnings!
+(sig rv
+  ([Int] -> [Int])
+  (ensures (= (length result) (length xs))))
+(let rv (lambda (xs) (map (lambda (x) x) xs)))
+(rv [1 2 3])"#;
+        let diagnostics = crate::wasm_api::lsp_diagnostics(pure_callback.to_string());
+        let diagnostics: serde_json::Value =
+            serde_json::from_str(&diagnostics).expect("diagnostics should be valid JSON");
+        assert!(
+            diagnostics
+                .as_array()
+                .expect("diagnostics should be an array")
+                .is_empty(),
+            "a pure callback should retain map's length relation: {diagnostics}"
+        );
+
+        let indexed_mutation = r#"; use-strict-warnings!
+(let xs [1 2])
+(map/i (lambda (x i) (pop! xs) x) xs)
+(get 1 xs)"#;
+        let diagnostics = crate::wasm_api::lsp_diagnostics(indexed_mutation.to_string());
+        assert!(
+            diagnostics.contains("index not proven safe"),
+            "an indexed callback mutation must invalidate later bounds facts: {diagnostics}"
+        );
+    }
+
+    #[test]
+    fn test_matrix_for_i_accepts_ragged_rows() {
+        let _lock = runtime_exec_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _wasi = ScopedEnvVar::set("QUE_WASI_HOST", "1");
+        let _result = ScopedEnvVar::set("QUE_WASI_NO_RESULT", "0");
+        let source = r#"(Matrix/for/i (lambda (cell row column) nil) [[1 2] [3]])"#;
+        let wat = compile_std_program_to_wat(source, true);
+        assert_eq!(
+            run_external_wat(&wat).expect("ragged matrix should run"),
+            "[[1 2] [3]]"
+        );
     }
 
     #[test]
