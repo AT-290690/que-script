@@ -1331,6 +1331,7 @@ fn current_source_std_definitions() -> Vec<Expression> {
         include_str!("../../lisp/types.que"),
         include_str!("../../lisp/fp.que"),
         include_str!("../../lisp/ds.que"),
+        include_str!("../../lisp/contracts.que"),
     );
     let ast =
         que::parser::build_library(&source_library).expect("current source library should parse");

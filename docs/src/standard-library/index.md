@@ -64,6 +64,10 @@ such as `++` and `+=`, and compile-time helpers such as `test`.
 
 The unnamespaced functional collection surface is in `lisp/fp.que`:
 
+Public standard-library contracts live separately in `lisp/contracts.que`.
+They are bundled with the library, then typechecked and proved when Calque
+analyses a program that uses them; baking itself only packages the definitions.
+
 - Construction and shape: `range`, `range/inclusive`, `range/exclusive`,
   `range/dec`, `fill`, `replicate`, `copy`, `reverse`, `flat`, `flat-map`,
   `zip`, `unzip`, `zip-with`, `transpose`, `interleave`, `intersperse`,

@@ -7997,6 +7997,11 @@ pub fn analyze_user_program_report(
         recursive_range_summaries,
         nonshrinking_vectors,
         contracts,
+        // Library contracts are ordinary Calque contracts.  Analyse their
+        // implementations while seeding the initial environment so only
+        // postconditions that really hold can become caller-visible facts.
+        // Diagnostics from that pass remain internal to the library.
+        call_summaries_enabled: true,
         ..AbstractState::default()
     };
     // Seed facts from bundled/project library forms so public immutable
@@ -8012,7 +8017,6 @@ pub fn analyze_user_program_report(
     // contract before any later use is analysed.
     facts.collection_refiners =
         HashMap::from([("filter".to_string(), true), ("exclude".to_string(), false)]);
-    facts.call_summaries_enabled = true;
     let mut report = StaticAnalysisReport::default();
     for (user_form_index, expression) in all_expressions[start..].iter().enumerate() {
         let mut diagnostics = AnalysisSink {

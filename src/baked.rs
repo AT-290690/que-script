@@ -133,12 +133,13 @@ fn load_from_external_paths() -> Result<Option<Expression>, String> {
 /// always compiles against the exact library version it was built with.
 pub fn load_embedded_ast() -> Result<Expression, String> {
     let combined = format!(
-        "{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}",
         include_str!("../lisp/const.que"),
         include_str!("../lisp/macros.que"),
         include_str!("../lisp/types.que"),
         include_str!("../lisp/fp.que"),
-        include_str!("../lisp/ds.que")
+        include_str!("../lisp/ds.que"),
+        include_str!("../lisp/contracts.que")
     );
     parse_ast_source(&combined, "embedded Calque library")
 }

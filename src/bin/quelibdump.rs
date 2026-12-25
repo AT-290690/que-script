@@ -242,6 +242,7 @@ fn build_final_symbol_defs(include_std: bool) -> io::Result<Vec<SymbolDef>> {
         ("./lisp/types.que", false),
         ("./lisp/fp.que", false),
         ("./lisp/ds.que", false),
+        ("./lisp/contracts.que", false),
     ];
     if include_std {
         files.insert(1, ("./lisp/macros.que", true));

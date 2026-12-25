@@ -1,0 +1,21 @@
+; use-syntax-only!
+; Public refinement contracts for standard-library definitions.
+;
+; Keep these as ordinary Calque `sig` declarations: the analyser must prove an
+; `ensures` clause from the implementation before callers may rely on it.
+
+(sig copy
+  ([T] -> [T])
+  (ensures (= (length result) (length xs))))
+
+(sig reverse
+  ([T] -> [T])
+  (ensures (= (length result) (length xs))))
+
+(sig map
+  ((T -> U) -> [T] -> [U])
+  (ensures (= (length result) (length xs))))
+
+(sig map/i
+  ((T -> Int -> U) -> [T] -> [U])
+  (ensures (= (length result) (length xs))))
