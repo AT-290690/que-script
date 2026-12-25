@@ -5810,14 +5810,16 @@ fn analyze_recursive_progress(
                 // measure, not movement from every name appearing in that
                 // comparison. Opposing movement is still rejected above by
                 // `recursive_calls_move_away_from_guard`.
-                let scalar_progress_proven = params.iter().enumerate().any(|(index, parameter)| {
+                let mut scalar_progress_proven = false;
+                let mut directional_call_lacks_progress = false;
+                for (index, parameter) in params.iter().enumerate() {
                     let Some(expected) =
                         guard_direction_for_parameter(&items[1], parameter, !recurse_when_true)
                     else {
-                        return false;
+                        continue;
                     };
                     let mut found = false;
-                    recursive_calls_all_move_toward_guard(
+                    let every_call_progresses = recursive_calls_all_move_toward_guard(
                         recursive_branch,
                         function,
                         params,
@@ -5826,13 +5828,20 @@ fn analyze_recursive_progress(
                         &recursive_facts,
                         &HashMap::new(),
                         &mut found,
-                    ) && found
-                });
-                if !scalar_progress_proven {
+                    );
+                    scalar_progress_proven |= found && every_call_progresses;
+                    directional_call_lacks_progress |= found && !every_call_progresses;
+                }
+                // An equality base case may still have a unit-step proof, and
+                // a vector base case may have a structural proof below. Those
+                // are unknown here, not evidence of nontermination. Emit a
+                // warning only when a directional measure exists and at least
+                // one recursive call demonstrably fails to advance it.
+                if !scalar_progress_proven && directional_call_lacks_progress {
                     record_diagnostic(
                         diagnostics,
                         format!(
-                            "termination: no recursive argument is guaranteed to move toward its base-case guard: `{}`",
+                            "termination: not every recursive call moves an argument toward its base-case guard: `{}`",
                             recursive_branch.to_lisp()
                         ),
                     );
