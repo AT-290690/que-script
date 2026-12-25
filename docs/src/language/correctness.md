@@ -178,9 +178,30 @@ The same model supports several analyses:
   resolved.
 
 For the boundary between the guarantees available now and planned work such as
-old-state contracts, declared loop invariants, explicit termination measures,
+declared loop invariants, explicit termination measures,
 and an optional solver fallback, see the [Checked Calque
 roadmap](../compiler/checked-calque-roadmap.md).
+
+## Entry values in postconditions
+
+An `ensures` clause may refer to a named parameter's call-entry value using
+`(old parameter)`. It is contract-only syntax: it does not produce a runtime
+copy or work as an ordinary expression.
+
+```que
+(sig ident
+  ([T] -> [T])
+  (ensures (= (length result) (length (old xs)))))
+
+(let ident (lambda (xs) xs))
+```
+
+Calque currently verifies `old` only for a body it can establish as
+non-mutating. This makes the snapshot relation sound without pretending that a
+mutated vector still names its earlier state. `old` is rejected in `requires`,
+accepts exactly one named function parameter, and a mutating body receives an
+explicit unsupported-snapshot diagnostic. Full old-state snapshots for
+verified mutating contracts are the next extension.
 
 Recognised helper predicates can carry proof information too. A conventional
 definition such as `in-bounds?` can establish a later `get` when its true
@@ -227,6 +248,30 @@ also produce `nil`. It is appropriate when the guarded operation is a mutation:
   (alter! total (+ total amount)))
 ```
 
+The analyser also keeps a small number of relational arithmetic facts when
+their shape is explicit. For example, an ordered, nonnegative interval proves
+that the overflow-safe midpoint remains inside that interval:
+
+```que
+(sig midpoint
+  (Int -> Int -> Int)
+  (requires (and (>= lo 0) (<= lo hi) (< hi 2147483647)))
+  (ensures (and (>= result lo) (<= result hi))))
+
+(let midpoint
+  (lambda (lo hi)
+    (+ lo (/ (- hi lo) 2))))
+```
+
+This is a deliberately narrow rule for the standard midpoint form, not a
+general theorem prover for arbitrary nonlinear arithmetic.
+
+When that midpoint is extracted into a helper, give the helper the same
+verified interval postcondition. Callers can then reuse that fact for an
+interval-termination proof without the analyser expanding the helper body.
+The call still has to establish the helper's precondition; an enclosing
+interval guard supplies facts such as `lo <= hi` at that boundary.
+
 Default execution (also available explicitly as `--checked`) optimizes the
 program while retaining runtime guards unless a static proof establishes that a
 particular bounds check is safe to remove. `--debug` uses that same checked
@@ -241,6 +286,82 @@ a counter initialized at zero, tested against a bound, and incremented toward
 that bound can be reported as proven terminating. Recursive code may be
 reported as `unknown` when the analyser cannot identify a decreasing measure.
 That result is intentionally conservative, not a claim of non-termination.
+
+The current automatic inference covers:
+
+- scalar loops whose counters move toward a fixed bound, including negated and
+  compound Boolean guards when every continuing path makes progress;
+- loops that structurally consume a vector, such as a nonempty loop with
+  `pop!`;
+- scalar recursion guarded by a base case, including symbolic steps with a
+  proven sign;
+- two-bound interval recursion, including ordinary binary-search shapes;
+- structural recursion over vectors (`cdr`) and recursive enum payloads; and
+- every recursive call and loop path: one unchanged or opposing path prevents
+  a proof.
+
+When a recursive proof uses a function's own `(requires ...)` clause, the
+termination report says that it is proven *assuming recursive preconditions
+hold*. Contract checking separately verifies every recursive call against that
+assumption. A reported precondition violation therefore prevents strict
+compilation even if the decreasing-measure argument itself is valid.
+
+For a symbolic loop step, its sign must also remain stable across the loop
+back edge. A mutation that can change the step, or a value used to calculate
+it, withdraws the monotonic-progress proof. Collection predicates are handled
+by their inferred definition rather than by a reserved spelling, so a
+predicate proven equivalent to emptiness can also establish a structural exit.
+
+The inference follows immutable local names for ordinary pure steps and
+structural descent, so these keep the same decreasing-measure proof as direct
+recursive calls:
+
+```clojure
+(letrec down
+  (lambda (n)
+    (if (<= n 0)
+        0
+        (block
+          (let next (- n 1))
+          (down next)))))
+```
+
+The same applies to a recursive symbolic step when the function contract
+establishes its sign and every recursive call preserves that precondition:
+
+```clojure
+(sig down
+  (Int -> Int -> Int)
+  (requires (and (>= n 0) (> step 0))))
+
+(letrec down
+  (lambda (n step)
+    (if (<= n 0)
+        0
+        (down (- n step) step))))
+```
+
+An invariant step may also appear in the base-case bound. In `(<= n step)`,
+the measure is still `n`: it is enough that `n` decreases while the positive
+`step` remains stable. Calque does not require both names in that comparison
+to move.
+
+```clojure
+(letrec drain
+  (lambda (xs)
+    (if (empty? xs)
+        0
+        (block
+          (let rest (cdr xs))
+          (drain rest)))))
+```
+
+It deliberately does not expand arbitrary helper calls or effectful
+expressions to manufacture a termination claim.
+
+Calque does not currently require user-written loop invariants or termination
+annotations. When it cannot establish a decreasing measure, it reports an
+unknown result rather than claiming that the program cannot terminate.
 
 Avoid writing a “fake” base case that does not actually guard the recursive
 call; the analyser follows control flow rather than just looking for a test.

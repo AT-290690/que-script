@@ -2317,6 +2317,10 @@ xs)"#,
             signatures.get("ensures").map(String::as_str),
             Some("signature postcondition clause")
         );
+        assert_eq!(
+            signatures.get("old").map(String::as_str),
+            Some("postcondition call-entry snapshot: (old parameter)")
+        );
     }
 
     #[test]

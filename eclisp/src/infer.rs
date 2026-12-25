@@ -4329,6 +4329,7 @@ fn check_contract_predicate_type(
     result_type: Option<&Type>,
     ctx: &InferenceContext,
 ) -> Result<(), String> {
+    let predicate = normalize_old_contract_expression(predicate, params, result_type.is_some())?;
     let mut contract_ctx = ctx.clone();
     contract_ctx.enter_lexical_scope();
     let checked = (|| -> Result<(), String> {
@@ -4342,7 +4343,7 @@ fn check_contract_predicate_type(
                 .env
                 .insert("result".to_string(), TypeScheme::monotype(result_type.clone()))?;
         }
-        let inferred = infer_expr(predicate, &mut contract_ctx)?;
+        let inferred = infer_expr(&predicate, &mut contract_ctx)?;
         contract_ctx.add_constraint(
             inferred,
             Type::Bool,
@@ -4354,6 +4355,39 @@ fn check_contract_predicate_type(
     })();
     contract_ctx.exit_lexical_scope();
     checked.map_err(|error| format!("sig contract must be a Bool expression: {error}"))
+}
+
+/// `old` belongs to a postcondition, not to the runtime language.  At the
+/// type layer its argument has exactly the declared parameter's type.  The
+/// static analyser later decides whether the body can safely establish the
+/// snapshot relation (the first implementation supports non-mutating bodies).
+fn normalize_old_contract_expression(
+    expression: &Expression,
+    params: &[String],
+    permits_old: bool,
+) -> Result<Expression, String> {
+    match expression {
+        Expression::Apply(items)
+            if matches!(items.first(), Some(Expression::Word(keyword)) if keyword == "old") =>
+        {
+            let Some(Expression::Word(parameter)) = items.get(1) else {
+                return Err("`old` expects exactly one named function parameter".to_string());
+            };
+            if items.len() != 2 || !params.iter().any(|name| name == parameter) {
+                return Err("`old` expects exactly one named function parameter".to_string());
+            }
+            if !permits_old {
+                return Err("`old` is only available in an (ensures ...) clause".to_string());
+            }
+            Ok(Expression::Word(parameter.clone()))
+        }
+        Expression::Apply(items) => items
+            .iter()
+            .map(|item| normalize_old_contract_expression(item, params, permits_old))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Expression::Apply),
+        _ => Ok(expression.clone()),
+    }
 }
 
 fn check_signature_contracts_for_binding(

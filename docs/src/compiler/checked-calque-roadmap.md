@@ -50,14 +50,15 @@ feature.
 ### 2. Extend contracts with old-state values
 
 `requires` describes a caller obligation and `ensures` describes a verified
-result property. The next contract feature is an explicit immutable snapshot
-for postconditions: the value before the call can be related to `result` after
-the call.
+result property. Calque now accepts `(old parameter)` in a non-mutating
+postcondition, meaning that parameter's call-entry value. This is a small,
+sound first slice; it lets pure wrappers state relationships such as length
+preservation.
 
-For example, a future spelling might let a mutating operation state that its
-result length is the old length plus one. The exact syntax is deliberately not
-committed yet. It must be pure, have unambiguous value identity, and respect
-Calque's aliasing and mutation model.
+The next extension is allowing verified mutating functions to relate `result`
+to a real old-state snapshot—for example, a result length equal to the old
+length plus one. That snapshot must be pure, have unambiguous value identity,
+and respect Calque's aliasing and mutation model.
 
 ### 3. Add optional loop invariants
 

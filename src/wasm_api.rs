@@ -429,6 +429,7 @@ fn lsp_completions_with_prefix(
             "sig",
             "requires",
             "ensures",
+            "old",
             "match",
             "&mut",
             "apply",

@@ -3,7 +3,7 @@ use crate::parser::{self, Expression};
 use crate::types::{create_builtin_environment, Type, TypeEnv};
 use std::collections::{HashMap, HashSet};
 
-pub const LSP_SPECIAL_KEYWORD_SIGNATURES: [(&str, &str); 34] = [
+pub const LSP_SPECIAL_KEYWORD_SIGNATURES: [(&str, &str); 35] = [
     ("sig", "name -> Type -> contract clauses... -> ()"),
     ("let", "name -> value -> () (immutable binding)"),
     (
@@ -40,6 +40,7 @@ pub const LSP_SPECIAL_KEYWORD_SIGNATURES: [(&str, &str); 34] = [
     ("match", "Enum -> Variant -> T ... -> T"),
     ("requires", "signature precondition clause"),
     ("ensures", "signature postcondition clause"),
+    ("old", "postcondition call-entry snapshot: (old parameter)"),
     ("=~", "Enum -> Enum -> Bool"),
 ];
 

@@ -1363,11 +1363,15 @@ fn integer_constant(expr: &Expression, state: &AbstractState) -> Option<i32> {
     }
 }
 
-fn safe_midpoint_interval(
-    base: &Expression,
-    offset: &Expression,
+/// Recognise `base + ((upper - base) / positive-constant)` only when the
+/// surrounding facts establish a real, nonnegative interval. Keeping this
+/// structural relation lets contracts prove bounds against the *same* upper
+/// expression rather than merely against its widest numeric interval.
+fn safe_midpoint_bounds<'a>(
+    base: &'a Expression,
+    offset: &'a Expression,
     state: &AbstractState,
-) -> Option<IntInterval> {
+) -> Option<(&'a Expression, &'a Expression)> {
     let Expression::Apply(div) = offset else {
         return None;
     };
@@ -1386,13 +1390,23 @@ fn safe_midpoint_interval(
         return None;
     }
     let base_range = integer_interval(base, state)?;
-    let upper_range = integer_interval(upper, state)?;
     // With base <= upper and a positive divisor, the offset lies between zero
     // and upper-base, so the result remains between base and upper. Requiring
     // a nonnegative base also proves upper-base itself cannot overflow Int.
     if base_range.min < 0 {
         return None;
     }
+    Some((base, upper))
+}
+
+fn safe_midpoint_interval(
+    base: &Expression,
+    offset: &Expression,
+    state: &AbstractState,
+) -> Option<IntInterval> {
+    let (base, upper) = safe_midpoint_bounds(base, offset, state)?;
+    let base_range = integer_interval(base, state)?;
+    let upper_range = integer_interval(upper, state)?;
     Some(IntInterval {
         min: base_range.min,
         max: upper_range.max,
@@ -2760,6 +2774,65 @@ fn known_integer_predicate(expr: &Expression, state: &AbstractState) -> Option<b
     };
     if !matches!(op.as_str(), "=" | ">" | ">=" | "<" | "<=") {
         return None;
+    }
+
+    // Keep symbolic ordering facts separate from numeric intervals.  A
+    // contract such as `left <= right` remains useful even when both values
+    // have the same wide interval.  This is especially important for calls
+    // made inside the non-empty branch of an interval recursion: interval
+    // bounds establish that both values are valid Ints, while the branch
+    // establishes their relative order.
+    match op.as_str() {
+        "<=" if relation_is_known_leq(left, right, state) => return Some(true),
+        ">=" if relation_is_known_leq(right, left, state) => return Some(true),
+        "=" if relation_is_known_leq(left, right, state)
+            && relation_is_known_leq(right, left, state) =>
+        {
+            return Some(true)
+        }
+        _ => {}
+    }
+
+    // Interval arithmetic alone only knows an upper bound's *range*, not its
+    // identity. Preserve the relational fact carried by the overflow-safe
+    // midpoint form: `lo + ((hi - lo) / k)` is between `lo` and `hi` when
+    // `lo <= hi`, `lo >= 0`, and `k > 0` have already been established.
+    let midpoint_relation = |midpoint: &Expression, bound: &Expression| {
+        let Expression::Apply(items) = midpoint else {
+            return None;
+        };
+        let [Expression::Word(add), base, offset] = items.as_slice() else {
+            return None;
+        };
+        (add == "+")
+            .then(|| safe_midpoint_bounds(base, offset, state))
+            .flatten()
+            .and_then(|(base, upper)| {
+                if canonical_scalar(bound, state) == canonical_scalar(base, state) {
+                    Some((true, false)) // midpoint >= base
+                } else if canonical_scalar(bound, state) == canonical_scalar(upper, state) {
+                    Some((false, true)) // midpoint <= upper
+                } else {
+                    None
+                }
+            })
+    };
+    match op.as_str() {
+        ">=" => {
+            if midpoint_relation(left, right).is_some_and(|(lower, _)| lower)
+                || midpoint_relation(right, left).is_some_and(|(_, upper)| upper)
+            {
+                return Some(true);
+            }
+        }
+        "<=" => {
+            if midpoint_relation(left, right).is_some_and(|(_, upper)| upper)
+                || midpoint_relation(right, left).is_some_and(|(lower, _)| lower)
+            {
+                return Some(true);
+            }
+        }
+        _ => {}
     }
     let (Some(left), Some(right)) = (
         integer_interval(left, state),
@@ -4174,10 +4247,31 @@ fn length_operand(expr: &Expression) -> Option<&str> {
     }
 }
 
-fn size_guard_exit_direction(condition: &Expression) -> Option<(&str, SizeStep)> {
+fn size_guard_exit_direction<'a>(
+    condition: &'a Expression,
+    predicate_summaries: &HashMap<String, PredicateSummary>,
+) -> Option<(&'a str, SizeStep)> {
     let Expression::Apply(items) = condition else {
         return None;
     };
+    // Do not identify `empty?` by spelling: user code can shadow it.  A
+    // predicate can serve as a nonempty loop guard only when its inferred
+    // definition proves that a false result means the vector is empty.
+    fn unary_predicate_argument(expr: &Expression) -> Option<&str> {
+        let Expression::Apply(items) = expr else {
+            return None;
+        };
+        match items.as_slice() {
+            [Expression::Word(op), inner] if op == "not" => unary_predicate_argument(inner),
+            [_, Expression::Word(name)] => Some(name),
+            _ => None,
+        }
+    }
+    if let Some(name) = unary_predicate_argument(condition) {
+        if condition_proves_empty(condition, name, false, predicate_summaries, 0) {
+            return Some((name, SizeStep::Shrink));
+        }
+    }
     let [Expression::Word(op), left, right] = items.as_slice() else {
         return None;
     };
@@ -4265,6 +4359,64 @@ fn counter_progress_sequence<'a>(
             )
         },
     )
+}
+
+/// A symbolic counter step is an invariant only when its dependencies survive
+/// the loop back edge.  Facts at loop entry, such as `step > 0`, cannot prove
+/// monotonic progress after the body changes `step` itself (or a value used to
+/// calculate it).
+fn counter_updates_have_stable_dependencies<'a>(
+    expressions: impl IntoIterator<Item = &'a Expression>,
+    counter: &str,
+    updates: &HashMap<String, Vec<Expression>>,
+) -> bool {
+    fn mutation_can_change(name: &str, updates: &HashMap<String, Vec<Expression>>) -> bool {
+        updates.get(name).is_some_and(|values| {
+            !values
+                .iter()
+                .all(|value| matches!(value, Expression::Word(value_name) if value_name == name))
+        })
+    }
+
+    fn mentions_unstable_dependency(
+        expr: &Expression,
+        counter: &str,
+        updates: &HashMap<String, Vec<Expression>>,
+    ) -> bool {
+        match expr {
+            Expression::Word(name) => name != counter && mutation_can_change(name, updates),
+            Expression::Apply(items) => items
+                .iter()
+                .skip(1)
+                .any(|child| mentions_unstable_dependency(child, counter, updates)),
+            _ => false,
+        }
+    }
+
+    fn check(expr: &Expression, counter: &str, updates: &HashMap<String, Vec<Expression>>) -> bool {
+        let Expression::Apply(items) = expr else {
+            return true;
+        };
+        if matches!(items.first(), Some(Expression::Word(op)) if op == "lambda" || op == "letrec") {
+            return true;
+        }
+        if let [Expression::Word(op), Expression::Word(target), value] = items.as_slice() {
+            if op == "alter!"
+                && target == counter
+                && mentions_unstable_dependency(value, counter, updates)
+            {
+                return false;
+            }
+        }
+        items
+            .iter()
+            .skip(1)
+            .all(|child| check(child, counter, updates))
+    }
+
+    expressions
+        .into_iter()
+        .all(|expression| check(expression, counter, updates))
 }
 
 /// A monotone update is only a termination measure while it remains ordinary
@@ -4638,10 +4790,15 @@ fn analyze_while_termination(
         if comparisons.is_empty() {
             continue;
         }
-        let progress = counter_progress_sequence(items.iter().skip(2), name, &loop_facts);
+        let mut progress = counter_progress_sequence(items.iter().skip(2), name, &loop_facts);
+        let stable_dependencies =
+            counter_updates_have_stable_dependencies(items.iter().skip(2), name, &updates);
+        if !stable_dependencies {
+            progress.direction = CounterStep::Unknown;
+        }
         let step = progress.direction;
-        let updates_are_i32_safe =
-            counter_updates_are_i32_safe(items.iter().skip(2), name, &loop_facts);
+        let updates_are_i32_safe = stable_dependencies
+            && counter_updates_are_i32_safe(items.iter().skip(2), name, &loop_facts);
         let progresses = progress.must_update
             && updates_are_i32_safe
             && counter_drives_condition_to(condition, name, step, false, &altered_names);
@@ -4668,7 +4825,8 @@ fn analyze_while_termination(
             );
         }
     }
-    if let Some((name, expected)) = size_guard_exit_direction(condition) {
+    if let Some((name, expected)) = size_guard_exit_direction(condition, &facts.predicate_summaries)
+    {
         let progress = size_progress_sequence(
             items.iter().skip(2),
             name,
@@ -4963,8 +5121,46 @@ fn recursive_argument_step(
     arg: &Expression,
     parameter: &str,
     facts: &AbstractState,
+    aliases: &HashMap<String, Expression>,
 ) -> CounterStep {
-    counter_step(parameter, std::slice::from_ref(arg), facts)
+    let mut resolved = arg;
+    // A recursive step is commonly named before the call.  Preserve that
+    // lexical fact for termination without expanding arbitrary helpers or
+    // effectful expressions.
+    for _ in 0..8 {
+        let Expression::Word(name) = resolved else {
+            break;
+        };
+        let Some(value) = aliases.get(name) else {
+            break;
+        };
+        resolved = value;
+    }
+    counter_step(parameter, std::slice::from_ref(resolved), facts)
+}
+
+fn termination_pure_alias(expr: &Expression) -> bool {
+    match expr {
+        Expression::Word(_) | Expression::Int(_) | Expression::Dec(_) => true,
+        Expression::Apply(items) => {
+            matches!(
+                items.first().and_then(word),
+                Some(
+                    "+" | "-" | "*" | "/" | "%" | "length" | "cdr" | "car" | "fst" | "snd" | "cons"
+                )
+            ) && items.iter().skip(1).all(termination_pure_alias)
+        }
+    }
+}
+
+fn termination_let_alias(expr: &Expression) -> Option<(String, Expression)> {
+    let Expression::Apply(items) = expr else {
+        return None;
+    };
+    let [Expression::Word(keyword), Expression::Word(name), value] = items.as_slice() else {
+        return None;
+    };
+    (keyword == "let" && termination_pure_alias(value)).then(|| (name.clone(), value.clone()))
 }
 
 /// A binary-search exit condition has two coordinated bounds.  Neither one
@@ -4989,6 +5185,78 @@ fn positive_integer(expr: &Expression, facts: &AbstractState) -> bool {
     integer_interval(expr, facts).is_some_and(|interval| interval.min > 0)
 }
 
+/// A helper can participate in an interval termination proof through its
+/// *verified* contract. We deliberately do not inspect its implementation:
+/// that would make termination depend on arbitrary body expansion. This uses
+/// the same contract-summary boundary as ordinary caller-side postcondition
+/// propagation; a violated precondition is still diagnosed independently.
+fn verified_call_proves_interval_midpoint(
+    value: &Expression,
+    lower: &str,
+    upper: &str,
+    facts: &AbstractState,
+) -> bool {
+    let Expression::Apply(items) = value else {
+        return false;
+    };
+    let Some(callee) = items.first() else {
+        return false;
+    };
+    let Some((function, arguments)) = contract_call_parts(callee, &items[1..], facts) else {
+        return false;
+    };
+    let function = resolved_callable_name(&function, facts);
+    let Some(contract) = facts.contracts.get(&function) else {
+        return false;
+    };
+    if !facts.verified_ensures.contains(&function) || contract.params.len() != arguments.len() {
+        return false;
+    }
+    let substitutions: HashMap<&str, &Expression> = contract
+        .params
+        .iter()
+        .map(String::as_str)
+        .zip(arguments.iter())
+        .collect();
+    let Some(ensures) = contract.ensures.as_ref() else {
+        return false;
+    };
+    let mut substitutions = substitutions;
+    substitutions.insert("result", value);
+    let ensures = substitute_predicate_body(ensures, &substitutions);
+    let result_key = canonical_scalar(value, facts);
+    let lower_key = canonical_scalar(&Expression::Word(lower.to_string()), facts);
+    let upper_key = canonical_scalar(&Expression::Word(upper.to_string()), facts);
+
+    fn contains_relation(
+        expr: &Expression,
+        op: &str,
+        left: &str,
+        right: &str,
+        facts: &AbstractState,
+    ) -> bool {
+        let Expression::Apply(items) = expr else {
+            return false;
+        };
+        match items.as_slice() {
+            [Expression::Word(kind), lhs, rhs]
+                if kind == op
+                    && canonical_scalar(lhs, facts) == left
+                    && canonical_scalar(rhs, facts) == right =>
+            {
+                true
+            }
+            [Expression::Word(kind), terms @ ..] if kind == "and" => terms
+                .iter()
+                .any(|term| contains_relation(term, op, left, right, facts)),
+            _ => false,
+        }
+    }
+
+    contains_relation(&ensures, ">=", &result_key, &lower_key, facts)
+        && contains_relation(&ensures, "<=", &result_key, &upper_key, facts)
+}
+
 fn midpoint_of_bounds(
     expr: &Expression,
     lower: &str,
@@ -5004,6 +5272,9 @@ fn midpoint_of_bounds(
         if let Some(value) = bindings.get(name) {
             return midpoint_of_bounds(value, lower, upper, bindings, facts, depth + 1);
         }
+    }
+    if verified_call_proves_interval_midpoint(expr, lower, upper, facts) {
+        return true;
     }
     let Expression::Apply(items) = expr else {
         return false;
@@ -5080,10 +5351,11 @@ fn recursive_call_shrinks_interval(
     let upper_unchanged = matches!(upper_arg, Expression::Word(name) if name == upper);
     let lower_unchanged = matches!(lower_arg, Expression::Word(name) if name == lower);
     (upper_unchanged
-        && (recursive_argument_step(lower_arg, lower, facts) == CounterStep::Increase
+        && (recursive_argument_step(lower_arg, lower, facts, bindings) == CounterStep::Increase
             || midpoint_plus_positive(lower_arg, lower, upper, bindings, facts)))
         || (lower_unchanged
-            && (recursive_argument_step(upper_arg, upper, facts) == CounterStep::Decrease
+            && (recursive_argument_step(upper_arg, upper, facts, bindings)
+                == CounterStep::Decrease
                 || midpoint_minus_positive(upper_arg, lower, upper, bindings, facts)))
 }
 
@@ -5168,8 +5440,19 @@ fn recursive_argument_size_step(
     arg: &Expression,
     parameter: &str,
     summaries: &HashMap<String, StructuralSummary>,
+    aliases: &HashMap<String, Expression>,
 ) -> SizeStep {
-    match arg {
+    let mut resolved = arg;
+    for _ in 0..8 {
+        let Expression::Word(name) = resolved else {
+            break;
+        };
+        let Some(value) = aliases.get(name) else {
+            break;
+        };
+        resolved = value;
+    }
+    match resolved {
         Expression::Word(name) if name == parameter => SizeStep::Unchanged,
         Expression::Apply(items) => match items.as_slice() {
             [Expression::Word(op), Expression::Word(name)] if op == "cdr" && name == parameter => {
@@ -5213,27 +5496,13 @@ fn recursive_argument_size_step(
     }
 }
 
-fn length_base_case(condition: &Expression, parameter: &str) -> bool {
-    let Expression::Apply(items) = condition else {
-        return false;
-    };
-    match items.as_slice() {
-        [Expression::Word(op), left, Expression::Int(bound)]
-            if matches!(op.as_str(), "=" | "<=" | "<")
-                && *bound <= 1
-                && length_operand(left) == Some(parameter) =>
-        {
-            true
-        }
-        [Expression::Word(op), Expression::Int(bound), right]
-            if matches!(op.as_str(), "=" | ">=" | ">")
-                && *bound <= 1
-                && length_operand(right) == Some(parameter) =>
-        {
-            true
-        }
-        _ => false,
-    }
+fn length_base_case(
+    condition: &Expression,
+    parameter: &str,
+    base_when_true: bool,
+    predicate_summaries: &HashMap<String, PredicateSummary>,
+) -> bool {
+    condition_proves_empty(condition, parameter, base_when_true, predicate_summaries, 0)
 }
 
 fn recursive_calls_fail_to_shrink(
@@ -5242,6 +5511,7 @@ fn recursive_calls_fail_to_shrink(
     params: &[String],
     shrinking_param: usize,
     summaries: &HashMap<String, StructuralSummary>,
+    aliases: &HashMap<String, Expression>,
 ) -> bool {
     let Expression::Apply(items) = expr else {
         return false;
@@ -5256,10 +5526,31 @@ fn recursive_calls_fail_to_shrink(
             &items[shrinking_param + 1],
             &params[shrinking_param],
             summaries,
+            aliases,
         ) != SizeStep::Shrink;
     }
+    if matches!(items.first(), Some(Expression::Word(op)) if matches!(op.as_str(), "do" | "block"))
+    {
+        let mut scoped = aliases.clone();
+        for child in items.iter().skip(1) {
+            if recursive_calls_fail_to_shrink(
+                child,
+                function,
+                params,
+                shrinking_param,
+                summaries,
+                &scoped,
+            ) {
+                return true;
+            }
+            if let Some((name, value)) = termination_let_alias(child) {
+                scoped.insert(name, value);
+            }
+        }
+        return false;
+    }
     items.iter().skip(1).any(|child| {
-        recursive_calls_fail_to_shrink(child, function, params, shrinking_param, summaries)
+        recursive_calls_fail_to_shrink(child, function, params, shrinking_param, summaries, aliases)
     })
 }
 
@@ -5309,6 +5600,7 @@ fn recursive_calls_move_away_from_guard(
     condition: &Expression,
     recurse_when_true: bool,
     facts: &AbstractState,
+    aliases: &HashMap<String, Expression>,
 ) -> bool {
     let Expression::Apply(items) = expr else {
         return false;
@@ -5327,13 +5619,34 @@ fn recursive_calls_move_away_from_guard(
             else {
                 return false;
             };
-            let actual = recursive_argument_step(&items[index + 1], parameter, facts);
+            let actual = recursive_argument_step(&items[index + 1], parameter, facts, aliases);
             matches!(
                 (expected, actual),
                 (CounterStep::Increase, CounterStep::Decrease)
                     | (CounterStep::Decrease, CounterStep::Increase)
             )
         });
+    }
+    if matches!(items.first(), Some(Expression::Word(op)) if matches!(op.as_str(), "do" | "block"))
+    {
+        let mut scoped = aliases.clone();
+        for child in items.iter().skip(1) {
+            if recursive_calls_move_away_from_guard(
+                child,
+                function,
+                params,
+                condition,
+                recurse_when_true,
+                facts,
+                &scoped,
+            ) {
+                return true;
+            }
+            if let Some((name, value)) = termination_let_alias(child) {
+                scoped.insert(name, value);
+            }
+        }
+        return false;
     }
     items.iter().skip(1).any(|child| {
         recursive_calls_move_away_from_guard(
@@ -5343,6 +5656,7 @@ fn recursive_calls_move_away_from_guard(
             condition,
             recurse_when_true,
             facts,
+            aliases,
         )
     })
 }
@@ -5354,6 +5668,7 @@ fn recursive_calls_all_move_toward_guard(
     parameter_index: usize,
     expected: CounterStep,
     facts: &AbstractState,
+    aliases: &HashMap<String, Expression>,
     found: &mut bool,
 ) -> bool {
     let Expression::Apply(items) = expr else {
@@ -5370,7 +5685,29 @@ fn recursive_calls_all_move_toward_guard(
             &items[parameter_index + 1],
             &params[parameter_index],
             facts,
+            aliases,
         ) == expected;
+    }
+    if matches!(items.first(), Some(Expression::Word(op)) if matches!(op.as_str(), "do" | "block"))
+    {
+        let mut scoped = aliases.clone();
+        let mut all_progress = true;
+        for child in items.iter().skip(1) {
+            all_progress &= recursive_calls_all_move_toward_guard(
+                child,
+                function,
+                params,
+                parameter_index,
+                expected,
+                facts,
+                &scoped,
+                found,
+            );
+            if let Some((name, value)) = termination_let_alias(child) {
+                scoped.insert(name, value);
+            }
+        }
+        return all_progress;
     }
     items.iter().skip(1).all(|child| {
         recursive_calls_all_move_toward_guard(
@@ -5380,6 +5717,7 @@ fn recursive_calls_all_move_toward_guard(
             parameter_index,
             expected,
             facts,
+            aliases,
             found,
         )
     })
@@ -5455,6 +5793,7 @@ fn analyze_recursive_progress(
                 &items[1],
                 recurse_when_true,
                 &recursive_facts,
+                &HashMap::new(),
             ) {
                 record_diagnostic(
                     diagnostics,
@@ -5466,55 +5805,62 @@ fn analyze_recursive_progress(
                 );
             }
             if !interval_progress_proven {
-                for (index, parameter) in params.iter().enumerate() {
+                // A relational base case such as `(<= n step)` may mention
+                // an invariant threshold.  Termination needs one decreasing
+                // measure, not movement from every name appearing in that
+                // comparison. Opposing movement is still rejected above by
+                // `recursive_calls_move_away_from_guard`.
+                let scalar_progress_proven = params.iter().enumerate().any(|(index, parameter)| {
                     let Some(expected) =
                         guard_direction_for_parameter(&items[1], parameter, !recurse_when_true)
                     else {
-                        continue;
+                        return false;
                     };
                     let mut found = false;
-                    if !recursive_calls_all_move_toward_guard(
+                    recursive_calls_all_move_toward_guard(
                         recursive_branch,
                         function,
                         params,
                         index,
                         expected,
                         &recursive_facts,
+                        &HashMap::new(),
                         &mut found,
-                    ) {
-                        record_diagnostic(
-                            diagnostics,
-                            format!(
-                                "termination: not every recursive call to '{}' moves '{}' toward its base-case guard: `{}`",
-                                function,
-                                parameter,
-                                recursive_branch.to_lisp()
-                            ),
-                        );
-                    }
+                    ) && found
+                });
+                if !scalar_progress_proven {
+                    record_diagnostic(
+                        diagnostics,
+                        format!(
+                            "termination: no recursive argument is guaranteed to move toward its base-case guard: `{}`",
+                            recursive_branch.to_lisp()
+                        ),
+                    );
                 }
             }
-            if !recurse_when_true {
-                for (index, parameter) in params.iter().enumerate() {
-                    if length_base_case(&items[1], parameter)
-                        && recursive_calls_fail_to_shrink(
-                            recursive_branch,
+            for (index, parameter) in params.iter().enumerate() {
+                if length_base_case(
+                    &items[1],
+                    parameter,
+                    !recurse_when_true,
+                    &facts.predicate_summaries,
+                ) && recursive_calls_fail_to_shrink(
+                    recursive_branch,
+                    function,
+                    params,
+                    index,
+                    structural_summaries,
+                    &HashMap::new(),
+                ) {
+                    record_diagnostic(
+                        diagnostics,
+                        format!(
+                            "termination: recursive call to '{}' does not shrink '{}': `{}`",
                             function,
-                            params,
-                            index,
-                            structural_summaries,
-                        )
-                    {
-                        record_diagnostic(
-                            diagnostics,
-                            format!(
-                                "termination: recursive call to '{}' does not shrink '{}': `{}`",
-                                function,
-                                parameter,
-                                recursive_branch.to_lisp()
-                            ),
-                        );
-                    }
+                            parameter,
+                            recursive_branch.to_lisp()
+                        ),
+                    );
                 }
             }
             return;
@@ -6332,16 +6678,38 @@ fn validate_lambda_with_contract(
         validate_static_bounds_expr(body, &mut scoped, diagnostics);
         if facts.call_summaries_enabled {
             if let Some(ensures) = contract.and_then(|contract| contract.ensures.as_ref()) {
-                let mut substitutions = HashMap::new();
-                substitutions.insert("result", body);
-                let predicate = substitute_predicate_body(ensures, &substitutions);
-                ensures_proven = postcondition_proven_for_return(body, ensures, &scoped);
-                if !ensures_proven {
+                let uses_old = contains_old_postcondition(ensures);
+                let normalized_ensures = contract
+                    .and_then(|contract| normalize_old_postcondition(ensures, &contract.params));
+                let can_snapshot_old = !uses_old || !contains_mutation(body);
+                if uses_old && !can_snapshot_old {
+                    record_diagnostic(
+                        diagnostics,
+                        "static contract: `old` snapshots for mutating function bodies are not supported yet"
+                            .to_string(),
+                    );
+                }
+                if let Some(normalized_ensures) = normalized_ensures.filter(|_| can_snapshot_old) {
+                    let mut substitutions = HashMap::new();
+                    substitutions.insert("result", body);
+                    let predicate = substitute_predicate_body(&normalized_ensures, &substitutions);
+                    ensures_proven =
+                        postcondition_proven_for_return(body, &normalized_ensures, &scoped);
+                    if !ensures_proven {
+                        record_diagnostic(
+                            diagnostics,
+                            format!(
+                                "static contract: postcondition not proven: `{}`\nhelp: return a value that establishes this condition",
+                                predicate.to_lisp()
+                            ),
+                        );
+                    }
+                } else if !uses_old {
                     record_diagnostic(
                         diagnostics,
                         format!(
-                            "static contract: postcondition not proven: `{}`\nhelp: return a value that establishes this condition",
-                            predicate.to_lisp()
+                            "static contract: postcondition could not be normalized: `{}`",
+                            ensures.to_lisp()
                         ),
                     );
                 }
@@ -6362,7 +6730,13 @@ fn validate_contract_predicate(
     permits_result: bool,
     diagnostics: &mut AnalysisSink,
 ) {
-    fn walk(expression: &Expression, allowed: &HashSet<&str>, diagnostics: &mut AnalysisSink) {
+    fn walk(
+        expression: &Expression,
+        allowed: &HashSet<&str>,
+        parameters: &HashSet<&str>,
+        permits_result: bool,
+        diagnostics: &mut AnalysisSink,
+    ) {
         let Expression::Apply(items) = expression else {
             return;
         };
@@ -6383,6 +6757,23 @@ fn validate_contract_predicate(
             );
             return;
         }
+        if op == "old" {
+            let valid_parameter = matches!(items.as_slice(), [_, Expression::Word(name)] if parameters.contains(name.as_str()));
+            if !permits_result {
+                record_diagnostic(
+                    diagnostics,
+                    "static contract: `old` is only available in an (ensures ...) clause"
+                        .to_string(),
+                );
+            } else if !valid_parameter {
+                record_diagnostic(
+                    diagnostics,
+                    "static contract: `old` expects exactly one named function parameter"
+                        .to_string(),
+                );
+            }
+            return;
+        }
         for item in items.iter().skip(1) {
             if let Expression::Word(name) = item {
                 // A bare word can be a parameter, a literal Boolean, or a
@@ -6396,7 +6787,7 @@ fn validate_contract_predicate(
                     );
                 }
             }
-            walk(item, allowed, diagnostics);
+            walk(item, allowed, parameters, permits_result, diagnostics);
         }
     }
 
@@ -6404,10 +6795,51 @@ fn validate_contract_predicate(
         return;
     };
     let mut allowed = params.iter().map(String::as_str).collect::<HashSet<_>>();
+    let parameters = params.iter().map(String::as_str).collect::<HashSet<_>>();
     if permits_result {
         allowed.insert("result");
     }
-    walk(predicate, &allowed, diagnostics);
+    walk(
+        predicate,
+        &allowed,
+        &parameters,
+        permits_result,
+        diagnostics,
+    );
+}
+
+/// Replace the contract-only `(old parameter)` form with the parameter's
+/// call-entry value. This is sound only after the lambda verification has
+/// established that its body does not mutate. The first `old` slice makes that
+/// boundary explicit instead of silently treating a changed vector as its
+/// entry snapshot.
+fn normalize_old_postcondition(expression: &Expression, params: &[String]) -> Option<Expression> {
+    match expression {
+        Expression::Apply(items) if matches!(items.first(), Some(Expression::Word(keyword)) if keyword == "old") => {
+            match items.as_slice() {
+                [_, Expression::Word(parameter)] if params.iter().any(|name| name == parameter) => {
+                    Some(Expression::Word(parameter.clone()))
+                }
+                _ => None,
+            }
+        }
+        Expression::Apply(items) => items
+            .iter()
+            .map(|item| normalize_old_postcondition(item, params))
+            .collect::<Option<Vec<_>>>()
+            .map(Expression::Apply),
+        _ => Some(expression.clone()),
+    }
+}
+
+fn contains_old_postcondition(expression: &Expression) -> bool {
+    match expression {
+        Expression::Apply(items) => {
+            matches!(items.first(), Some(Expression::Word(keyword)) if keyword == "old")
+                || items.iter().skip(1).any(contains_old_postcondition)
+        }
+        _ => false,
+    }
 }
 
 fn validate_requires_contract_call(
@@ -6566,6 +6998,7 @@ fn verified_ensures_for_call(
     if contract.params.len() != arguments.len() {
         return None;
     }
+    let ensures = normalize_old_postcondition(ensures, &contract.params)?;
     let mut substitutions: HashMap<&str, &Expression> = contract
         .params
         .iter()
@@ -6573,7 +7006,7 @@ fn verified_ensures_for_call(
         .zip(arguments.iter())
         .collect();
     substitutions.insert("result", result);
-    Some(substitute_predicate_body(ensures, &substitutions))
+    Some(substitute_predicate_body(&ensures, &substitutions))
 }
 
 fn postcondition_proven_for_return(
@@ -7146,19 +7579,38 @@ fn validate_static_bounds_expr(
                 if facts.call_summaries_enabled {
                     if let Some(contract) = contract.as_ref() {
                         if let Some(ensures) = contract.ensures.as_ref() {
-                            let mut substitutions = HashMap::new();
-                            substitutions.insert("result", body);
-                            let predicate = substitute_predicate_body(ensures, &substitutions);
-                            ensures_proven =
-                                postcondition_proven_for_return(body, ensures, &scoped);
-                            if !ensures_proven {
+                            let uses_old = contains_old_postcondition(ensures);
+                            let normalized_ensures =
+                                normalize_old_postcondition(ensures, &contract.params);
+                            let can_snapshot_old = !uses_old || !contains_mutation(body);
+                            if uses_old && !can_snapshot_old {
                                 record_diagnostic(
-                                diagnostics,
-                                format!(
-                                    "static contract: postcondition not proven: `{}`\nhelp: return a value that establishes this condition",
-                                    predicate.to_lisp()
-                                ),
-                            );
+                                    diagnostics,
+                                    "static contract: `old` snapshots for mutating function bodies are not supported yet"
+                                        .to_string(),
+                                );
+                            }
+                            if let Some(normalized_ensures) =
+                                normalized_ensures.filter(|_| can_snapshot_old)
+                            {
+                                let mut substitutions = HashMap::new();
+                                substitutions.insert("result", body);
+                                let predicate =
+                                    substitute_predicate_body(&normalized_ensures, &substitutions);
+                                ensures_proven = postcondition_proven_for_return(
+                                    body,
+                                    &normalized_ensures,
+                                    &scoped,
+                                );
+                                if !ensures_proven {
+                                    record_diagnostic(
+                                        diagnostics,
+                                        format!(
+                                            "static contract: postcondition not proven: `{}`\nhelp: return a value that establishes this condition",
+                                            predicate.to_lisp()
+                                        ),
+                                    );
+                                }
                             }
                         }
                     }
@@ -7760,6 +8212,27 @@ fn first_recursive_call<'a>(expr: &'a Expression, function: &str) -> Option<&'a 
         .find_map(|child| first_recursive_call(child, function))
 }
 
+/// Termination may rely on the recursive function's declared precondition.
+/// Keep that assumption visible in `explain`: a separate contract diagnostic
+/// still reports any recursive call that fails to preserve it.
+fn conditional_recursive_termination_proof(
+    reason: String,
+    mut proof: Vec<String>,
+    requires: Option<&Expression>,
+) -> (String, Vec<String>) {
+    let Some(requires) = requires else {
+        return (reason, proof);
+    };
+    proof.push(format!(
+        "assumption: recursive calls satisfy `{}`",
+        requires.to_lisp()
+    ));
+    (
+        format!("{reason}; assuming recursive preconditions hold"),
+        proof,
+    )
+}
+
 fn collect_termination_findings(
     expr: &Expression,
     structural_summaries: &HashMap<String, StructuralSummary>,
@@ -7802,9 +8275,16 @@ fn collect_termination_findings(
             let loop_facts = state_for_true_branch(condition, facts);
             let altered_names: HashSet<&str> = updates.keys().map(String::as_str).collect();
             let scalar_proof = updates.keys().find_map(|name| {
-                let progress = counter_progress_sequence(items.iter().skip(2), name, &loop_facts);
+                let mut progress =
+                    counter_progress_sequence(items.iter().skip(2), name, &loop_facts);
+                let stable_dependencies =
+                    counter_updates_have_stable_dependencies(items.iter().skip(2), name, &updates);
+                if !stable_dependencies {
+                    progress.direction = CounterStep::Unknown;
+                }
                 let step = progress.direction;
                 (progress.must_update
+                    && stable_dependencies
                     && counter_updates_are_i32_safe(items.iter().skip(2), name, &loop_facts)
                     && counter_drives_condition_to(condition, name, step, false, &altered_names))
                 .then(|| {
@@ -7819,8 +8299,8 @@ fn collect_termination_findings(
                     )
                 })
             });
-            let competing_bound =
-                size_guard_exit_direction(condition).is_some_and(|(name, expected)| {
+            let competing_bound = size_guard_exit_direction(condition, &facts.predicate_summaries)
+                .is_some_and(|(name, expected)| {
                     let progress = size_progress_sequence(
                         items.iter().skip(2),
                         name,
@@ -7832,8 +8312,8 @@ fn collect_termination_findings(
                         (SizeStep::Shrink, SizeStep::Grow) | (SizeStep::Grow, SizeStep::Shrink)
                     )
                 });
-            let structural_proof =
-                size_guard_exit_direction(condition).and_then(|(name, expected)| {
+            let structural_proof = size_guard_exit_direction(condition, &facts.predicate_summaries)
+                .and_then(|(name, expected)| {
                     let progress = size_progress_sequence(
                         items.iter().skip(2),
                         name,
@@ -7954,6 +8434,19 @@ fn collect_termination_findings(
                     .filter_map(|param| word(param).map(str::to_string))
                     .collect::<Vec<_>>();
                 let body = lambda.last().expect("lambda body exists");
+                // A recursive function's own verified precondition is part of
+                // every recursive invocation. Carry it into termination
+                // analysis so a contract-verified helper can be used to
+                // express a decreasing interval without expanding its body.
+                let recursive_requires = facts
+                    .contracts
+                    .get(name)
+                    .and_then(|contract| contract.requires.as_ref())
+                    .cloned();
+                let recursive_facts = recursive_requires
+                    .as_ref()
+                    .map(|requires| state_for_true_branch(requires, facts))
+                    .unwrap_or_else(|| facts.clone());
                 let enum_proof = enum_match_structural_recursion_proof(
                     body,
                     name,
@@ -7978,7 +8471,7 @@ fn collect_termination_findings(
                             name,
                             &params,
                             structural_summaries,
-                            facts,
+                            &recursive_facts,
                             &mut diagnostics,
                         );
                     }
@@ -8002,12 +8495,18 @@ fn collect_termination_findings(
                         proof: Vec::new(),
                     }));
                 } else if let Some(proof) = enum_proof {
+                    let measure = proof.measure;
+                    let (reason, proof) = conditional_recursive_termination_proof(
+                        proof.reason,
+                        vec![format!("recursive call: {}", proof.call)],
+                        recursive_requires.as_ref(),
+                    );
                     findings.push(TerminationFinding {
                         subject: name.clone(),
                         status: "proven".to_string(),
-                        measure: Some(proof.measure),
-                        reason: proof.reason,
-                        proof: vec![format!("recursive call: {}", proof.call)],
+                        measure: Some(measure),
+                        reason,
+                        proof,
                     });
                 } else if let Expression::Apply(branch) = body {
                     if matches!(branch.first(), Some(Expression::Word(head)) if head == "if")
@@ -8031,8 +8530,11 @@ fn collect_termination_findings(
                                 if let Some((lower, upper)) =
                                     strict_interval_bounds(&branch[1], &params)
                                 {
-                                    let recursive_facts =
-                                        state_for_branch(&branch[1], facts, false);
+                                    let recursive_facts = state_for_branch(
+                                        &branch[1],
+                                        &recursive_facts,
+                                        false,
+                                    );
                                     let (found, every_call_shrinks) =
                                         recursive_calls_all_shrink_interval(
                                             recursive_branch,
@@ -8056,7 +8558,7 @@ fn collect_termination_findings(
                                 }
                             }
                             params.iter().enumerate().find_map(|(index, parameter)| {
-                                if facts
+                                if recursive_facts
                                     .recursive_range_summaries
                                     .get(name)
                                     .and_then(|summary| summary.parameter_ranges.get(index))
@@ -8069,7 +8571,7 @@ fn collect_termination_findings(
                                         name,
                                         &params,
                                         index,
-                                        facts,
+                                        &recursive_facts,
                                         &mut found,
                                         &mut direction,
                                     ) && found
@@ -8088,13 +8590,19 @@ fn collect_termination_findings(
                                         ));
                                     }
                                 }
-                                if length_base_case(&branch[1], parameter)
+                                if length_base_case(
+                                    &branch[1],
+                                    parameter,
+                                    !then_recurses,
+                                    &recursive_facts.predicate_summaries,
+                                )
                                     && !recursive_calls_fail_to_shrink(
                                         recursive_branch,
                                         name,
                                         &params,
                                         index,
                                         structural_summaries,
+                                        &HashMap::new(),
                                     )
                                 {
                                     return Some((
@@ -8110,8 +8618,11 @@ fn collect_termination_findings(
                                     parameter,
                                     !recurse_when_true,
                                 )?;
-                                let recursive_facts =
-                                    state_for_branch(&branch[1], facts, then_recurses);
+                                let recursive_facts = state_for_branch(
+                                    &branch[1],
+                                    &recursive_facts,
+                                    then_recurses,
+                                );
                                 let mut found = false;
                                 let all_progress = recursive_calls_all_move_toward_guard(
                                     recursive_branch,
@@ -8120,6 +8631,7 @@ fn collect_termination_findings(
                                     index,
                                     expected,
                                     &recursive_facts,
+                                    &HashMap::new(),
                                     &mut found,
                                 );
                                 (found && all_progress).then(|| {
@@ -8139,12 +8651,9 @@ fn collect_termination_findings(
                             })
                         });
                         if let Some((measure, reason)) = proof {
-                            findings.push(TerminationFinding {
-                                subject: name.clone(),
-                                status: "proven".to_string(),
-                                measure: Some(measure),
+                            let (reason, proof) = conditional_recursive_termination_proof(
                                 reason,
-                                proof: vec![
+                                vec![
                                     format!("base case: {}", branch[1].to_lisp()),
                                     format!(
                                         "recursive call: {}",
@@ -8156,6 +8665,14 @@ fn collect_termination_findings(
                                         .unwrap_or_else(|| name.clone())
                                     ),
                                 ],
+                                recursive_requires.as_ref(),
+                            );
+                            findings.push(TerminationFinding {
+                                subject: name.clone(),
+                                status: "proven".to_string(),
+                                measure: Some(measure),
+                                reason,
+                                proof,
                             });
                         } else if contains_recursive_call(body, name) {
                             findings.push(TerminationFinding {
@@ -8222,6 +8739,7 @@ pub fn explain_termination(
     let predicate_summaries = infer_predicate_summaries(&all_expressions);
     let value_summaries = infer_value_summaries(&all_expressions);
     let callback_effect_summaries = infer_callback_effect_summaries(&all_expressions);
+    let contracts = infer_contracts(&all_expressions);
     let recursive_range_summaries = infer_recursive_range_summaries(&all_expressions);
     let nonshrinking_vectors =
         infer_nonshrinking_vectors(&all_expressions, &value_summaries, &predicate_summaries);
@@ -8236,12 +8754,16 @@ pub fn explain_termination(
         structural_summaries: structural_summaries.clone(),
         recursive_range_summaries,
         nonshrinking_vectors,
+        contracts,
         ..AbstractState::default()
     };
     let mut ignored_diagnostics = AnalysisSink::default();
     for expression in &all_expressions[..start] {
         validate_static_bounds_expr(expression, &mut facts, &mut ignored_diagnostics);
     }
+    facts.collection_refiners =
+        HashMap::from([("filter".to_string(), true), ("exclude".to_string(), false)]);
+    facts.call_summaries_enabled = true;
     let mut findings = Vec::new();
     for expression in &all_expressions[start..] {
         collect_termination_findings(
@@ -9133,6 +9655,107 @@ mod tests {
     }
 
     #[test]
+    fn midpoint_postcondition_is_proved_from_a_safe_interval_shape() {
+        let source = r#"
+            (do
+              (sig midpoint
+                (Int -> Int -> Int)
+                (requires
+                  (and (>= lo 0)
+                       (<= lo hi)
+                       (< hi 2147483647)))
+                (ensures
+                  (and (>= result lo)
+                       (<= result hi))))
+              (let midpoint
+                (lambda (lo hi)
+                  (+ lo (/ (- hi lo) 2))))
+              (midpoint 3 9))
+        "#;
+        assert_eq!(analyze(source, 3), Ok(()));
+    }
+
+    #[test]
+    fn midpoint_postcondition_requires_a_proven_interval() {
+        let source = r#"
+            (do
+              (sig midpoint
+                (Int -> Int -> Int)
+                (ensures
+                  (and (>= result lo)
+                       (<= result hi))))
+              (let midpoint
+                (lambda (lo hi)
+                  (+ lo (/ (- hi lo) 2))))
+              (midpoint 3 9))
+        "#;
+        let findings = diagnostics(source, 3);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.contains("postcondition not proven")),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn old_postconditions_prove_pure_entry_value_relations() {
+        let source = r#"
+            (do
+              (sig ident
+                ([T] -> [T])
+                (ensures (= (length result) (length (old xs)))))
+              (let ident (lambda (xs) xs))
+              (sig wrap
+                ([T] -> [T])
+                (ensures (= (length result) (length xs))))
+              (let wrap (lambda (xs) (ident xs)))
+              (wrap [7 8]))
+        "#;
+        assert_eq!(analyze(source, 5), Ok(()));
+    }
+
+    #[test]
+    fn old_is_rejected_in_requires_and_not_trusted_after_mutation() {
+        let invalid_scope = r#"
+            (do
+              (sig ident
+                ([T] -> [T])
+                (requires (= (length xs) (length (old xs)))))
+              (let ident (lambda (xs) xs)))
+        "#;
+        let error = crate::parser::build(invalid_scope)
+            .and_then(|expression| {
+                crate::infer::infer_with_builtins_typed(
+                    &expression,
+                    crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+                )
+                .map(|_| ())
+            })
+            .expect_err("old must not be accepted in requires");
+        assert!(error.contains("old` is only available"), "{error}");
+
+        let mutating_body = r#"
+            (do
+              (sig clear
+                ([Int] -> [Int])
+                (ensures (= (length result) (length (old xs)))))
+              (let clear
+                (lambda (xs)
+                  (empty! xs)
+                  xs))
+              (clear [7]))
+        "#;
+        let findings = diagnostics(mutating_body, 3);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.contains("old` snapshots for mutating")),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
     fn verified_user_postconditions_compose_through_wrappers() {
         let source = r#"
             (do
@@ -9689,6 +10312,26 @@ mod tests {
                 .any(|message| message.starts_with("termination:")),
             "{both_branches:?}"
         );
+
+        let predicate_guard = diagnostics(
+            "(let empty? (lambda (xs) (= (length xs) 0))) (let xs [1 2 3]) (while (not (empty? xs)) (pop! xs))",
+            3,
+        );
+        assert!(
+            !predicate_guard
+                .iter()
+                .any(|message| message.starts_with("termination:")),
+            "{predicate_guard:?}"
+        );
+        let predicate_guard_report = report(
+            "(let empty? (lambda (xs) (= (length xs) 0))) (let xs [1 2 3]) (while (not (empty? xs)) (pop! xs))",
+            3,
+        );
+        assert!(predicate_guard_report.proofs.iter().any(|proof| {
+            proof.kind == ProofKind::Termination
+                && proof.status == ProofStatus::ProvenSafe
+                && proof.expression.contains("(not (empty? xs))")
+        }));
     }
 
     #[test]
@@ -9724,6 +10367,138 @@ mod tests {
         assert!(!recursive
             .iter()
             .any(|message| message.starts_with("termination:")));
+
+        let mutable_step = diagnostics(
+            "(mut i 0) (mut step 1) (while (< i 10) (do (alter! i (+ i step)) (alter! step 0)))",
+            3,
+        );
+        assert!(
+            mutable_step
+                .iter()
+                .any(|message| message.contains("not guaranteed to move")),
+            "{mutable_step:?}"
+        );
+
+        // A mutable step does not by itself invalidate its sign fact.  An
+        // explicit self-assignment leaves its value unchanged.
+        let unchanged_mutable_step = diagnostics(
+            "(mut i 0) (mut step 1) (while (< i 10) (do (alter! i (+ i step)) (alter! step step)))",
+            3,
+        );
+        assert!(
+            !unchanged_mutable_step
+                .iter()
+                .any(|message| message.starts_with("termination:")),
+            "{unchanged_mutable_step:?}"
+        );
+    }
+
+    #[test]
+    fn termination_tracks_immutable_recursive_step_aliases() {
+        let findings = diagnostics(
+            "(letrec down (lambda (n) (if (<= n 0) 0 (block (let next (- n 1)) (down next)))))",
+            1,
+        );
+        assert!(
+            !findings
+                .iter()
+                .any(|message| message.starts_with("termination:")),
+            "{findings:?}"
+        );
+
+        let growing = diagnostics(
+            "(letrec grow (lambda (n) (if (<= n 0) 0 (block (let next (+ n 1)) (grow next)))))",
+            1,
+        );
+        assert!(
+            growing
+                .iter()
+                .any(|message| message.contains("moves away from its base-case guard")),
+            "{growing:?}"
+        );
+    }
+
+    #[test]
+    fn termination_proves_recursive_symbolic_steps_with_stable_signs() {
+        let source = r#"
+            (sig down
+              (Int -> Int -> Int)
+              (requires (> step 0)))
+            (letrec down
+              (lambda (n step)
+                (if (<= n 0)
+                    0
+                    (down (- n step) step))))
+            (down 10 2)
+        "#;
+        let findings = diagnostics(source, 3);
+        assert!(
+            !findings
+                .iter()
+                .any(|finding| finding.starts_with("termination:")),
+            "{findings:?}"
+        );
+
+        let unstable_step = r#"
+            (sig down
+              (Int -> Int -> Int)
+              (requires (and (>= n 0) (> step 0))))
+            (letrec down
+              (lambda (n step)
+                (if (<= n 0)
+                    0
+                    (down (- n step) (- step 1)))))
+            (down 10 2)
+        "#;
+        let unstable_findings = diagnostics(unstable_step, 3);
+        assert!(
+            unstable_findings
+                .iter()
+                .any(|finding| finding.contains("precondition not proven")),
+            "{unstable_findings:?}"
+        );
+    }
+
+    #[test]
+    fn termination_uses_an_invariant_step_in_a_relational_base_case() {
+        let source = r#"
+            (sig down
+              (Int -> Int -> Int)
+              (requires (> step 0)))
+            (letrec down
+              (lambda (n step)
+                (if (<= n step)
+                    0
+                    (down (- n step) step))))
+            (down 10 3)
+        "#;
+        let findings = diagnostics(source, 3);
+        assert!(
+            !findings
+                .iter()
+                .any(|finding| finding.starts_with("termination:")),
+            "{findings:?}"
+        );
+
+        let expression = crate::parser::build(source).expect("source should parse");
+        let (_typ, typed) = crate::infer::infer_with_builtins_typed(
+            &expression,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .expect("source should infer");
+        let explanation = explain_termination(&typed, 3);
+        assert!(
+            explanation
+                .iter()
+                .any(|finding| finding.subject == "down" && finding.status == "proven"),
+            "{explanation:?}"
+        );
+        assert!(
+            explanation
+                .iter()
+                .all(|finding| !(finding.subject == "down" && finding.status == "warning")),
+            "{explanation:?}"
+        );
     }
 
     #[test]
@@ -10030,6 +10805,112 @@ mod tests {
     }
 
     #[test]
+    fn termination_uses_a_verified_midpoint_helper_contract() {
+        let source = r#"
+              (sig midpoint
+                (Int -> Int -> Int)
+                (requires (and (>= lo 0) (<= lo hi)))
+                (ensures (and (>= result lo) (<= result hi))))
+              (let midpoint
+                (lambda (lo hi)
+                  (+ lo (/ (- hi lo) 2))))
+              (sig search
+                (Int -> Int -> Int)
+                (requires (and (>= left 0) (< right 2147483647))))
+              (letrec search
+                (lambda (left right)
+                  (if (> left right)
+                      0
+                      (if (= left right)
+                          0
+                          (search (+ (midpoint left right) 1) right)))))
+              (search 0 10)
+        "#;
+        let findings = diagnostics(source, 5);
+        assert!(
+            !findings
+                .iter()
+                .any(|finding| finding.starts_with("termination:")),
+            "{findings:?}"
+        );
+        assert!(
+            !findings
+                .iter()
+                .any(|finding| finding.contains("precondition not proven for `midpoint`")),
+            "{findings:?}"
+        );
+
+        let unverified_helper = r#"
+              (sig midpoint
+                (Int -> Int -> Int)
+                (ensures (and (>= result lo) (<= result hi))))
+              (let midpoint
+                (lambda (lo hi)
+                  (+ hi 1)))
+              (letrec search
+                (lambda (left right)
+                  (if (> left right)
+                      0
+                      (if (= left right)
+                          0
+                          (search (+ (midpoint left right) 1) right)))))
+              (search 0 10)
+        "#;
+        let unverified_findings = diagnostics(unverified_helper, 4);
+        assert!(
+            unverified_findings
+                .iter()
+                .any(|finding| finding.starts_with("termination:")),
+            "{unverified_findings:?}"
+        );
+    }
+
+    #[test]
+    fn termination_explains_recursive_contract_assumptions() {
+        let source = r#"
+            (sig down
+              (Int -> Int -> Int)
+              (requires (> step 0)))
+            (letrec down
+              (lambda (n step)
+                (if (<= n 0)
+                    0
+                    (down (- n step) 0))))
+            (down 3 1)
+        "#;
+        let expression = crate::parser::build(source).expect("source should parse");
+        let (_typ, typed) = crate::infer::infer_with_builtins_typed(
+            &expression,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .expect("source should infer");
+        let finding = explain_termination(&typed, 3)
+            .into_iter()
+            .find(|finding| finding.subject == "down")
+            .expect("recursive function should have a termination finding");
+        assert_eq!(finding.status, "proven");
+        assert!(
+            finding
+                .reason
+                .contains("assuming recursive preconditions hold"),
+            "{finding:?}"
+        );
+        assert!(
+            finding.proof.iter().any(|line| line
+                .contains("assumption: recursive calls satisfy ` (> step 0)`")
+                || line.contains("assumption: recursive calls satisfy `(> step 0)`")),
+            "{finding:?}"
+        );
+        let findings = diagnostics(source, 3);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.contains("precondition definitely false")),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
     fn recursive_termination_requires_every_recursive_call_to_progress() {
         let mixed = diagnostics(
             "(letrec walk (lambda (n m) (if (<= n 0) 0 (do (walk (- n 1) m) (walk n (+ m 1))))))",
@@ -10109,6 +10990,62 @@ mod tests {
         assert!(growing
             .iter()
             .any(|message| message.contains("does not shrink 'xs'")));
+
+        let aliased_shrink = diagnostics(
+            "(letrec drain (lambda (xs) (if (= (length xs) 0) 0 (block (let rest (cdr xs)) (drain rest)))))",
+            1,
+        );
+        assert!(
+            !aliased_shrink
+                .iter()
+                .any(|message| message.starts_with("termination:")),
+            "{aliased_shrink:?}"
+        );
+
+        let aliased_growth = diagnostics(
+            "(letrec grow (lambda (xs) (if (= (length xs) 0) 0 (block (let next (cons [1] xs)) (grow next)))))",
+            1,
+        );
+        assert!(
+            aliased_growth
+                .iter()
+                .any(|message| message.contains("does not shrink 'xs'")),
+            "{aliased_growth:?}"
+        );
+
+        let empty_predicate_base = diagnostics(
+            "(let empty? (lambda (xs) (= (length xs) 0))) (letrec drain (lambda (xs) (if (empty? xs) 0 (drain (cdr xs)))))",
+            2,
+        );
+        assert!(
+            !empty_predicate_base
+                .iter()
+                .any(|message| message.starts_with("termination:")),
+            "{empty_predicate_base:?}"
+        );
+
+        let reverse_predicate_base = diagnostics(
+            "(let not-empty? (lambda (xs) (> (length xs) 0))) (letrec drain (lambda (xs) (if (not-empty? xs) (drain (cdr xs)) 0)))",
+            2,
+        );
+        assert!(
+            !reverse_predicate_base
+                .iter()
+                .any(|message| message.starts_with("termination:")),
+            "{reverse_predicate_base:?}"
+        );
+        let reverse_predicate_report = report(
+            "(let not-empty? (lambda (xs) (> (length xs) 0))) (letrec drain (lambda (xs) (if (not-empty? xs) (drain (cdr xs)) 0)))",
+            2,
+        );
+        assert!(reverse_predicate_report.proofs.iter().any(|proof| {
+            proof.kind == ProofKind::Termination
+                && proof.status == ProofStatus::ProvenSafe
+                && proof
+                    .details
+                    .iter()
+                    .any(|detail| detail.contains("length(xs) decreases"))
+        }));
     }
 
     #[test]
