@@ -112,6 +112,39 @@ Contracts also follow an immutable function alias, so `(let f singleton)`
 retains the same `requires` and verified `ensures` facts at a direct `(f ...)`
 call.
 
+The verifier can also prove affine output lengths from an ordinary counted,
+unconditional append loop. This is a loop-shape proof, not a special rule for
+`range`, so the same contract works for user-defined sequence builders:
+
+```que
+(sig inclusive-like
+  (Int -> Int -> [Int])
+  (ensures
+    (if (> start end)
+        (= (length result) 0)
+        (= (length result) (+ (- end start) 1)))))
+
+(let inclusive-like
+  (lambda (start end)
+    (if (> start end)
+        []
+        (do
+          (let out [start])
+          (mut i start)
+          (while (< i end)
+            (do
+              (++ i)
+              (set! (length out) i out)))
+          out))))
+
+(let xs (inclusive-like 1 10))
+(get 5 xs) ; proven safe
+```
+
+The proof requires one unconditional append and an exact unit counter update
+per iteration. A conditional append, or a step other than one, deliberately
+does not receive this exact-length guarantee.
+
 The type above is the physical representation of a `Table` in the current
 library: a vector of buckets, each containing `{key value}` entries. Programs
 normally use `Table/new`, `Table/set!`, and `Table/get`; the representation only

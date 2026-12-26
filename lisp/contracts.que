@@ -93,14 +93,15 @@
     (and (>= i (- 0 (length xs)))
          (< i (length xs)))))
 
-; A nonempty inclusive range is returned whenever the interval is not empty.
-; This is an ordinary branch-sensitive postcondition proved from `range`'s
-; initialized, grow-only accumulator.
+; `range` is inclusive. Its exact branch-sensitive length is proved from its
+; initialized accumulator and unit counted append loop, rather than by a
+; compiler rule for this particular library function.
 (sig range
   (Int -> Int -> [Int])
   (ensures
-    (or (> start end)
-        (> (length result) 0))))
+    (if (> start end)
+        (= (length result) 0)
+        (= (length result) (+ (- end start) 1)))))
 
 (sig range/dec
   (Int -> Int -> [Dec])

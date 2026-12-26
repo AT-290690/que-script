@@ -8714,6 +8714,20 @@ parse-value"#;
             "a nonempty literal range should satisfy `first`: {range_diagnostics}"
         );
 
+        let indexed_range_source = "; use-strict-warnings!\n(let xs (range 1 10))\n(get 5 xs)";
+        let indexed_range_diagnostics =
+            crate::wasm_api::lsp_diagnostics(indexed_range_source.to_string());
+        let indexed_range_diagnostics: serde_json::Value =
+            serde_json::from_str(&indexed_range_diagnostics)
+                .expect("indexed range diagnostics should be valid JSON");
+        assert!(
+            indexed_range_diagnostics
+                .as_array()
+                .expect("indexed range diagnostics should be an array")
+                .is_empty(),
+            "an exact literal range length should prove an indexed access: {indexed_range_diagnostics}"
+        );
+
         let inclusive_source = "; use-strict-warnings!\n(let xs (range/inclusive 1 3))\n(first xs)";
         let inclusive_diagnostics = crate::wasm_api::lsp_diagnostics(inclusive_source.to_string());
         let inclusive_diagnostics: serde_json::Value = serde_json::from_str(&inclusive_diagnostics)

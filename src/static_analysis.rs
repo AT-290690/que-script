@@ -404,6 +404,11 @@ struct AbstractState {
     /// Symbolic values for immutable scalar bindings. This lets a guard on an
     /// expression prove an access through a later `let` bound to that expression.
     scalar_aliases: HashMap<String, String>,
+    /// The entry value of a mutable scalar until its first update. This is
+    /// intentionally separate from `scalar_aliases`: a mutable binding is not
+    /// an alias after an `alter!`, but a counted loop can still use the value
+    /// it had when the loop began to establish an affine iteration count.
+    counter_entry_values: HashMap<String, String>,
     /// A compile-time-known Boolean stored in an immutable binding.  This is
     /// intentionally a value, not an alias: `(let saved flag)` snapshots the
     /// value of `flag` at that point, just as it does for an Int.
@@ -522,6 +527,12 @@ fn join_states(left: &AbstractState, right: &AbstractState) -> AbstractState {
         .filter(|(name, value)| right.scalar_aliases.get(*name) == Some(*value))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
+    let counter_entry_values = left
+        .counter_entry_values
+        .iter()
+        .filter(|(name, value)| right.counter_entry_values.get(*name) == Some(*value))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
     let boolean_constants = left
         .boolean_constants
         .iter()
@@ -627,6 +638,7 @@ fn join_states(left: &AbstractState, right: &AbstractState) -> AbstractState {
         length_sources,
         aliases,
         scalar_aliases,
+        counter_entry_values,
         boolean_constants,
         boolean_conditions,
         boolean_condition_dependencies,
@@ -973,6 +985,122 @@ fn apply_symbolic_append_count_relation(
     propagate_relational_ranges(exit);
 }
 
+/// Establish an affine result length for a counted, unconditional append
+/// loop whose counter starts at an immutable entry value. For example:
+///
+/// ```text
+/// out = [start]
+/// i = start
+/// while i < end { i += 1; append i to out }
+/// ```
+///
+/// earns `length(out) = (end - start) + 1`. This is deliberately a loop
+/// shape, not a `range` rule, so ordinary user-defined builders receive the
+/// same proof. Exact unit progress is required; a merely-positive step could
+/// skip values and would not establish this relation.
+fn apply_affine_counted_append_relation(
+    items: &[Expression],
+    entry: &AbstractState,
+    exit: &mut AbstractState,
+) {
+    let Some(Expression::Apply(comparison)) = items.get(1) else {
+        return;
+    };
+    let [Expression::Word(op), Expression::Word(counter), bound] = comparison.as_slice() else {
+        return;
+    };
+    if op != "<" {
+        return;
+    }
+    let Some(initial_counter) = entry.counter_entry_values.get(counter) else {
+        return;
+    };
+    let Ok(parsed_initial_counter) = crate::parser::build(initial_counter) else {
+        return;
+    };
+    let initial_counter = single_built_expression(&parsed_initial_counter).clone();
+    if !affine_comparison_is_proven(&initial_counter, bound, "<=", entry) {
+        return;
+    }
+
+    let mut updates = HashMap::new();
+    for body in items.iter().skip(2) {
+        collect_altered_values(body, &mut updates);
+    }
+    let Some(counter_updates) = updates.get(counter) else {
+        return;
+    };
+    let unit_increase = |value: &Expression| match value {
+        Expression::Apply(parts) => {
+            matches!(
+                parts.as_slice(),
+                [Expression::Word(op), Expression::Word(variable), step]
+                    if op == "+" && variable == counter && integer_constant(step, entry) == Some(1)
+            ) || matches!(
+                parts.as_slice(),
+                [Expression::Word(op), step, Expression::Word(variable)]
+                    if op == "+" && variable == counter && integer_constant(step, entry) == Some(1)
+            )
+        }
+        _ => false,
+    };
+    if counter_updates.is_empty() || !counter_updates.iter().all(unit_increase) {
+        return;
+    }
+
+    let mut mutations = HashMap::new();
+    for body in items.iter().skip(2) {
+        if has_conditional_size_mutation(body) {
+            return;
+        }
+        collect_size_mutations(body, &entry.structural_summaries, &mut mutations);
+    }
+    let outputs: Vec<(String, usize)> = mutations
+        .iter()
+        .filter_map(|(vector, effects)| {
+            (effects.len() == 1 && effects[0] == SizeStep::Grow)
+                .then(|| {
+                    entry
+                        .fixed_lengths
+                        .get(vector)
+                        .copied()
+                        .map(|length| (vector, length))
+                })
+                .flatten()
+        })
+        .filter(|(vector, _)| *vector != counter)
+        .map(|(vector, length)| (vector.clone(), length))
+        .collect();
+    if outputs.len() != 1 {
+        return;
+    }
+    let (output, initial_length) = outputs.into_iter().next().expect("one checked output");
+    let Some(initial_length) = i32::try_from(initial_length).ok() else {
+        return;
+    };
+    let output_length = Expression::Apply(vec![
+        Expression::Word("length".to_string()),
+        Expression::Word(output),
+    ]);
+    let iteration_count = Expression::Apply(vec![
+        Expression::Word("-".to_string()),
+        bound.clone(),
+        initial_counter,
+    ]);
+    let final_length = Expression::Apply(vec![
+        Expression::Word("+".to_string()),
+        iteration_count,
+        Expression::Int(initial_length),
+    ]);
+    record_effective_affine_comparison(&output_length, &final_length, "=", exit);
+    let output_key = canonical_scalar(&output_length, exit);
+    let final_key = canonical_scalar(&final_length, exit);
+    exit.leq_pairs
+        .insert((output_key.clone(), final_key.clone()));
+    exit.leq_pairs.insert((final_key, output_key));
+    propagate_relational_ranges(exit);
+}
+
 /// Establish `length(out) <= length(xs)` for a bounded append loop. This is
 /// the shape used by `filter`: `out` begins empty, the counter traverses `xs`
 /// once, and any iteration may append at most one value. Unlike the exact
@@ -1149,30 +1277,59 @@ fn refine_bounded_loop_updates(
     items: &[Expression],
     entry: &AbstractState,
     header: &mut AbstractState,
-) {
+) -> HashMap<String, IntInterval> {
+    let mut final_ranges = HashMap::new();
+    let mut header_ranges = HashMap::new();
     let Some(Expression::Apply(comparison)) = items.get(1) else {
-        return;
+        return final_ranges;
     };
     let [Expression::Word(op), Expression::Word(counter), bound] = comparison.as_slice() else {
-        return;
+        return final_ranges;
     };
     if !matches!(op.as_str(), "<" | "<=") {
-        return;
+        return final_ranges;
     }
     let Some(start) = integer_constant(&Expression::Word(counter.clone()), entry) else {
-        return;
+        return final_ranges;
     };
     let Some(end) = integer_constant(bound, entry) else {
-        return;
+        return final_ranges;
     };
     let iterations = i64::from(end) - i64::from(start) + i64::from(op == "<=");
     if iterations < 0 {
-        return;
+        return final_ranges;
     }
 
     let mut updates = HashMap::new();
     for body in items.iter().skip(2) {
         collect_altered_values(body, &mut updates);
+    }
+    // The arithmetic summary below relies on an *exact* iteration count.
+    // That is valid only when the controlling counter advances by one on
+    // every back edge.  A reset hidden in a conditional can otherwise create
+    // additional executions and make a seemingly safe accumulator overflow.
+    let progress = counter_progress_sequence(items.iter().skip(2), counter, entry);
+    let unit_increment = |value: &Expression| match value {
+        Expression::Apply(parts) => {
+            matches!(
+                parts.as_slice(),
+                [Expression::Word(op), Expression::Word(variable), step]
+                    if op == "+" && variable == counter && integer_constant(step, entry) == Some(1)
+            ) || matches!(
+                parts.as_slice(),
+                [Expression::Word(op), step, Expression::Word(variable)]
+                    if op == "+" && variable == counter && integer_constant(step, entry) == Some(1)
+            )
+        }
+        _ => false,
+    };
+    if progress.direction != CounterStep::Increase
+        || !progress.must_update
+        || !updates
+            .get(counter)
+            .is_some_and(|values| values.len() == 1 && unit_increment(&values[0]))
+    {
+        return final_ranges;
     }
     for (name, values) in updates {
         let Some(initial) = integer_interval(&Expression::Word(name.clone()), entry) else {
@@ -1211,11 +1368,29 @@ fn refine_bounded_loop_updates(
                         min: initial.min,
                         max: maximum,
                     };
-                    header.integer_ranges.insert(name.clone(), range);
-                    header
-                        .integer_alternatives
-                        .insert(name.clone(), vec![range]);
-                    header.integer_constants.remove(&name);
+                    if range.fits_i32() {
+                        final_ranges.insert(name.clone(), range);
+                        // The body executes with the accumulator before its
+                        // final contribution. Keep that pre-final range at
+                        // the header so a safe small triangular sum is not
+                        // mistaken for one more addition.
+                        let pre_last = last.saturating_sub(1);
+                        let pre_increment = sum_to(pre_last).and_then(|total| {
+                            sum_to(i64::from(start) - 1)
+                                .and_then(|before| total.checked_sub(before))
+                        });
+                        if let Some(pre_maximum) =
+                            pre_increment.and_then(|value| initial.max.checked_add(value))
+                        {
+                            let pre_range = IntInterval {
+                                min: initial.min,
+                                max: initial.max.max(pre_maximum),
+                            };
+                            if pre_range.fits_i32() {
+                                header_ranges.insert(name.clone(), pre_range);
+                            }
+                        }
+                    }
                 }
                 continue;
             }
@@ -1274,15 +1449,44 @@ fn refine_bounded_loop_updates(
             max: maximum,
         };
         if range.fits_i32() {
-            header.integer_ranges.insert(name.clone(), range);
-            header
-                .integer_alternatives
-                .insert(name.clone(), vec![range]);
-            if range.min != range.max {
-                header.integer_constants.remove(&name);
+            final_ranges.insert(name.clone(), range);
+
+            let pre_iterations = iterations.saturating_sub(1);
+            let Some(pre_minimum) = delta_min
+                .checked_mul(pre_iterations)
+                .and_then(|delta| initial.min.checked_add(delta))
+            else {
+                continue;
+            };
+            let Some(pre_maximum) = delta_max
+                .checked_mul(pre_iterations)
+                .and_then(|delta| initial.max.checked_add(delta))
+            else {
+                continue;
+            };
+            let pre_range = IntInterval {
+                min: initial.min.min(pre_minimum).min(pre_maximum),
+                max: initial.max.max(pre_minimum).max(pre_maximum),
+            };
+            if pre_range.fits_i32() {
+                header_ranges.insert(name, pre_range);
             }
         }
     }
+
+    // A header describes the value *before* a body execution.  The final
+    // range belongs to the loop exit, not here: using it while checking the
+    // body invents one extra iteration at an exact numeric boundary.
+    for (name, range) in header_ranges {
+        header.integer_ranges.insert(name.clone(), range);
+        header
+            .integer_alternatives
+            .insert(name.clone(), vec![range]);
+        if range.min != range.max {
+            header.integer_constants.remove(&name);
+        }
+    }
+    final_ranges
 }
 
 fn canonical_scalar(expr: &Expression, state: &AbstractState) -> String {
@@ -2992,7 +3196,8 @@ fn collect_static_bound_guard_facts(
     };
     match items.as_slice() {
         [Expression::Word(op), vector]
-            if (op == "not-empty?" && is_true) || (op == "empty?" && !is_true) =>
+            if ((op == "not-empty?" && is_true) || (op == "empty?" && !is_true))
+                && is_canonical_collection_predicate(op, facts) =>
         {
             minimum_lengths.push((canonical_access(vector, facts), 1));
         }
@@ -4063,7 +4268,7 @@ fn state_for_branch(expr: &Expression, facts: &AbstractState, is_true: bool) -> 
     if is_true {
         if let Expression::Apply(items) = expr {
             if let [Expression::Word(op), vector] = items.as_slice() {
-                if op == "empty?" {
+                if op == "empty?" && is_canonical_collection_predicate(op, facts) {
                     let key = canonical_access(vector, &next);
                     next.fixed_lengths.insert(key.clone(), 0);
                     next.minimum_lengths.insert(key, 0);
@@ -4117,6 +4322,39 @@ fn predicate_truth(
     let Expression::Apply(items) = expr else {
         return None;
     };
+    // A user binding may shadow a predicate supplied by the library. Expand
+    // an inferred definition before applying any spelling-based refinement:
+    // `(let empty? (lambda (xs) false))` must not be treated as Calque's
+    // standard emptiness predicate merely because it has the same name.
+    if expansion_depth < 16 {
+        if let Some(op) = items.first().and_then(word) {
+            if let Some(summary) = facts.predicate_summaries.get(op) {
+                if summary.params.len() == items.len().saturating_sub(1) {
+                    // Keep the precise length shortcut for the canonical
+                    // definitions shipped by the library. Any other
+                    // definition with the same name is expanded below, so a
+                    // user can never manufacture a proof by shadowing one.
+                    let canonical_collection_predicate = (op == "empty?"
+                        && is_canonical_empty_predicate(summary))
+                        || (op == "not-empty?" && is_canonical_not_empty_predicate(summary));
+                    if !canonical_collection_predicate {
+                        let parsed_body = crate::parser::build(&summary.body).ok()?;
+                        let substitutions: HashMap<&str, &Expression> = summary
+                            .params
+                            .iter()
+                            .map(String::as_str)
+                            .zip(items.iter().skip(1))
+                            .collect();
+                        let expanded = substitute_predicate_body(
+                            single_built_expression(&parsed_body),
+                            &substitutions,
+                        );
+                        return predicate_truth(&expanded, facts, expansion_depth + 1);
+                    }
+                }
+            }
+        }
+    }
     match items.as_slice() {
         // A loop or verified postcondition may establish equality between two
         // collection lengths without knowing either concrete length.
@@ -4215,24 +4453,68 @@ fn predicate_truth(
                 }
             }
         }
-        _ if expansion_depth < 16 => {
-            let op = items.first().and_then(word)?;
-            let summary = facts.predicate_summaries.get(op)?;
-            if summary.params.len() != items.len().saturating_sub(1) {
-                return None;
-            }
-            let parsed_body = crate::parser::build(&summary.body).ok()?;
-            let substitutions: HashMap<&str, &Expression> = summary
-                .params
-                .iter()
-                .map(String::as_str)
-                .zip(items.iter().skip(1))
-                .collect();
-            let expanded =
-                substitute_predicate_body(single_built_expression(&parsed_body), &substitutions);
-            predicate_truth(&expanded, facts, expansion_depth + 1)
-        }
         _ => None,
+    }
+}
+
+fn is_canonical_empty_predicate(summary: &PredicateSummary) -> bool {
+    let [parameter] = summary.params.as_slice() else {
+        return false;
+    };
+    let Ok(parsed) = crate::parser::build(&summary.body) else {
+        return false;
+    };
+    matches!(
+        single_built_expression(&parsed),
+        Expression::Apply(items)
+            if matches!(
+                items.as_slice(),
+                [Expression::Word(op), Expression::Apply(length), Expression::Int(0)]
+                    if op == "="
+                        && matches!(length.as_slice(), [Expression::Word(length), Expression::Word(name)] if length == "length" && name == parameter)
+            )
+    )
+}
+
+fn is_canonical_not_empty_predicate(summary: &PredicateSummary) -> bool {
+    let [parameter] = summary.params.as_slice() else {
+        return false;
+    };
+    let Ok(parsed) = crate::parser::build(&summary.body) else {
+        return false;
+    };
+    matches!(
+        single_built_expression(&parsed),
+        Expression::Apply(items)
+            if matches!(
+                items.as_slice(),
+                [Expression::Word(not), Expression::Apply(equals)]
+                    if not == "not"
+                        && matches!(
+                            equals.as_slice(),
+                            [Expression::Word(op), Expression::Apply(length), Expression::Int(0)]
+                                if op == "="
+                                    && matches!(length.as_slice(), [Expression::Word(length), Expression::Word(name)] if length == "length" && name == parameter)
+                        )
+            )
+    )
+}
+
+fn is_canonical_collection_predicate(op: &str, facts: &AbstractState) -> bool {
+    match op {
+        "empty?" => facts
+            .predicate_summaries
+            .get(op)
+            .map(is_canonical_empty_predicate)
+            // The small compiler core may be analysed without the library;
+            // retain its intrinsic predicate semantics in that case.
+            .unwrap_or(true),
+        "not-empty?" => facts
+            .predicate_summaries
+            .get(op)
+            .map(is_canonical_not_empty_predicate)
+            .unwrap_or(true),
+        _ => false,
     }
 }
 
@@ -4604,6 +4886,15 @@ fn assign_abstract_scalar(name: &str, value: &Expression, facts: &mut AbstractSt
     facts.length_sources.remove(name);
     facts.aliases.remove(name);
     facts.scalar_aliases.remove(name);
+    facts.counter_entry_values.remove(name);
+    // An entry snapshot is only meaningful while every name it mentions still
+    // denotes the same value. A later `alter! start` must therefore invalidate
+    // the saved initial value of `(mut i start)`.
+    facts.counter_entry_values.retain(|_, snapshot| {
+        crate::parser::build(snapshot)
+            .ok()
+            .is_none_or(|parsed| !expression_mentions_name(single_built_expression(&parsed), name))
+    });
     facts.boolean_constants.remove(name);
     facts.boolean_conditions.remove(name);
     facts.boolean_condition_dependencies.remove(name);
@@ -4651,6 +4942,16 @@ fn assign_abstract_scalar(name: &str, value: &Expression, facts: &mut AbstractSt
                 .insert(name.to_string(), canonical_access(&length[1], facts));
             facts.nonnegative.insert(name.to_string());
         }
+    }
+}
+
+fn expression_mentions_name(expression: &Expression, name: &str) -> bool {
+    match expression {
+        Expression::Word(word) => word == name,
+        Expression::Apply(items) => items
+            .iter()
+            .any(|item| expression_mentions_name(item, name)),
+        Expression::Int(_) | Expression::Dec(_) => false,
     }
 }
 
@@ -4825,6 +5126,41 @@ fn collect_altered_values(expr: &Expression, out: &mut HashMap<String, Vec<Expre
     for child in items.iter().skip(1) {
         collect_altered_values(child, out);
     }
+}
+
+/// Does a write to `name` occur beneath a conditional branch?  At a loop
+/// header, such a branch may become reachable on a later iteration even if an
+/// entry-time constant makes it look false initially.
+fn has_conditional_alteration_of(expr: &Expression, name: &str) -> bool {
+    fn contains_alteration_of(expr: &Expression, name: &str) -> bool {
+        let Expression::Apply(items) = expr else {
+            return false;
+        };
+        if matches!(items.as_slice(), [Expression::Word(op), Expression::Word(target), _] if op == "alter!" && target == name)
+        {
+            return true;
+        }
+        items
+            .iter()
+            .skip(1)
+            .any(|child| contains_alteration_of(child, name))
+    }
+
+    let Expression::Apply(items) = expr else {
+        return false;
+    };
+    if matches!(items.first(), Some(Expression::Word(op)) if op == "if")
+        && items
+            .iter()
+            .skip(2)
+            .any(|branch| contains_alteration_of(branch, name))
+    {
+        return true;
+    }
+    items
+        .iter()
+        .skip(1)
+        .any(|child| has_conditional_alteration_of(child, name))
 }
 
 fn simple_guard_words(expr: &Expression, out: &mut HashSet<String>) -> bool {
@@ -5307,6 +5643,98 @@ fn size_progress_sequence<'a>(
     )
 }
 
+fn same_collection_target(argument: &Expression, name: &str, facts: &AbstractState) -> bool {
+    canonical_access(argument, facts)
+        == canonical_access(&Expression::Word(name.to_string()), facts)
+}
+
+/// A size update guarded by a branch must be considered on an arbitrary loop
+/// back edge, even if the branch happens to be false in the entry facts.  A
+/// preceding `pop!` can make `(when (empty? xs) (push! ... xs))` true later in
+/// the same iteration.  Looking only at entry facts incorrectly proves that
+/// loop terminating.
+fn contains_size_step_of(
+    expr: &Expression,
+    name: &str,
+    wanted: SizeStep,
+    summaries: &HashMap<String, StructuralSummary>,
+    facts: &AbstractState,
+) -> bool {
+    let Expression::Apply(items) = expr else {
+        return false;
+    };
+    if matches!(items.first(), Some(Expression::Word(op)) if op == "lambda" || op == "letrec") {
+        return false;
+    }
+    let direct_step = match items.as_slice() {
+        [Expression::Word(op), target]
+            if matches!(op.as_str(), "pop!" | "pop-val!" | "empty!")
+                && same_collection_target(target, name, facts) =>
+        {
+            Some(SizeStep::Shrink)
+        }
+        [Expression::Word(op), _, target]
+            if op == "push!" && same_collection_target(target, name, facts) =>
+        {
+            Some(SizeStep::Grow)
+        }
+        _ => None,
+    };
+    if matches!(direct_step, Some(step) if step == wanted) {
+        return true;
+    }
+    if let Some(op) = items.first().and_then(word) {
+        if let Some(summary) = summaries.get(op) {
+            if summary.params.len() == items.len().saturating_sub(1)
+                && items
+                    .iter()
+                    .skip(1)
+                    .zip(summary.parameter_effects.iter().copied())
+                    .any(|(argument, effect)| {
+                        effect == wanted && same_collection_target(argument, name, facts)
+                    })
+            {
+                return true;
+            }
+        }
+    }
+    match items.first().and_then(word) {
+        Some("if") if items.len() >= 3 => items
+            .iter()
+            .skip(2)
+            .any(|branch| contains_size_step_of(branch, name, wanted, summaries, facts)),
+        _ => items
+            .iter()
+            .skip(1)
+            .any(|child| contains_size_step_of(child, name, wanted, summaries, facts)),
+    }
+}
+
+fn has_conditional_size_step_of(
+    expr: &Expression,
+    name: &str,
+    wanted: SizeStep,
+    summaries: &HashMap<String, StructuralSummary>,
+    facts: &AbstractState,
+) -> bool {
+    let Expression::Apply(items) = expr else {
+        return false;
+    };
+    if matches!(items.first(), Some(Expression::Word(op)) if op == "lambda" || op == "letrec") {
+        return false;
+    }
+    match items.first().and_then(word) {
+        Some("if") if items.len() >= 3 => items.iter().skip(2).any(|branch| {
+            contains_size_step_of(branch, name, wanted, summaries, facts)
+                || has_conditional_size_step_of(branch, name, wanted, summaries, facts)
+        }),
+        _ => items
+            .iter()
+            .skip(1)
+            .any(|child| has_conditional_size_step_of(child, name, wanted, summaries, facts)),
+    }
+}
+
 fn size_path_progress(
     expr: &Expression,
     name: &str,
@@ -5321,12 +5749,15 @@ fn size_path_progress(
     }
 
     match items.as_slice() {
-        [Expression::Word(op), Expression::Word(target)]
-            if target == name && matches!(op.as_str(), "pop!" | "pop-val!") =>
+        [Expression::Word(op), target]
+            if same_collection_target(target, name, facts)
+                && matches!(op.as_str(), "pop!" | "pop-val!") =>
         {
             return PathProgress::update(SizeStep::Shrink);
         }
-        [Expression::Word(op), _, Expression::Word(target)] if target == name && op == "push!" => {
+        [Expression::Word(op), _, target]
+            if same_collection_target(target, name, facts) && op == "push!" =>
+        {
             return PathProgress::update(SizeStep::Grow);
         }
         _ => {}
@@ -5378,7 +5809,7 @@ fn size_path_progress(
                         .skip(1)
                         .zip(summary.parameter_effects.iter().copied())
                     {
-                        if matches!(argument, Expression::Word(target) if target == name)
+                        if same_collection_target(argument, name, facts)
                             && effect != SizeStep::Unchanged
                         {
                             progress =
@@ -5532,7 +5963,6 @@ fn analyze_while_termination(
         return;
     }
     let condition = &items[1];
-    let loop_facts = state_for_true_branch(condition, facts);
     if matches!(condition, Expression::Word(value) if value == "true") {
         record_diagnostic(
             diagnostics,
@@ -5547,6 +5977,22 @@ fn analyze_while_termination(
     for body in items.iter().skip(2) {
         collect_altered_values(body, &mut updates);
     }
+    // Termination is about an arbitrary back edge, not just the first
+    // iteration.  In particular, an entry-time fact such as `i = 0` must
+    // not make a later conditional `(if (= i 9) (alter! i 0) ...)` look
+    // unreachable.  Plain unconditional affine updates retain their entry
+    // facts: that precision is needed for symbolic, sign-guarded steps.
+    let mut header_facts = facts.clone();
+    for name in updates.keys() {
+        if items
+            .iter()
+            .skip(2)
+            .any(|body| has_conditional_alteration_of(body, name))
+        {
+            forget_local_name(name, &mut header_facts);
+        }
+    }
+    let loop_facts = state_for_true_branch(condition, &header_facts);
     let mut guard_words = HashSet::new();
     if simple_guard_words(condition, &mut guard_words)
         && guard_words.iter().all(|name| !updates.contains_key(name))
@@ -5605,12 +6051,34 @@ fn analyze_while_termination(
     }
     if let Some((name, expected)) = size_guard_exit_direction(condition, &facts.predicate_summaries)
     {
-        let progress = size_progress_sequence(
+        let mut progress = size_progress_sequence(
             items.iter().skip(2),
             name,
             structural_summaries,
             &loop_facts,
         );
+        // Do not let entry facts erase a later, opposing structural update.
+        // In `pop! xs; (when (empty? xs) (push! 1 xs))`, the `empty?` guard
+        // is false at the header yet becomes true after `pop!`.
+        let opposing = match expected {
+            SizeStep::Shrink => SizeStep::Grow,
+            SizeStep::Grow => SizeStep::Shrink,
+            _ => SizeStep::Unknown,
+        };
+        if opposing != SizeStep::Unknown
+            && items.iter().skip(2).any(|body| {
+                has_conditional_size_step_of(
+                    body,
+                    name,
+                    opposing,
+                    structural_summaries,
+                    &loop_facts,
+                )
+            })
+        {
+            progress.direction = SizeStep::Unknown;
+            progress.must_update = false;
+        }
         let actual = progress.direction;
         let moves_away = matches!(
             (expected, actual),
@@ -5950,13 +6418,26 @@ fn strict_interval_bounds(condition: &Expression, params: &[String]) -> Option<(
     let Expression::Apply(items) = condition else {
         return None;
     };
-    let [Expression::Word(op), Expression::Word(left), Expression::Word(right)] = items.as_slice()
-    else {
-        return None;
-    };
-    let lower = params.iter().position(|param| param == left)?;
-    let upper = params.iter().position(|param| param == right)?;
-    (op == ">" && lower != upper).then_some((lower, upper))
+    if let [Expression::Word(op), Expression::Word(left), Expression::Word(right)] =
+        items.as_slice()
+    {
+        let lower = params.iter().position(|param| param == left)?;
+        let upper = params.iter().position(|param| param == right)?;
+        return (op == ">" && lower != upper).then_some((lower, upper));
+    }
+
+    // When recursion is the false branch of an `or`, every member of the
+    // disjunction is false.  Thus a guard such as
+    // `(or (< left 0) (> left right))` still establishes `left <= right`
+    // on the recursive path.  Do not make the same inference for `and`: a
+    // false conjunction says nothing about which member was false.
+    if matches!(items.first(), Some(Expression::Word(op)) if op == "or") {
+        return items
+            .iter()
+            .skip(1)
+            .find_map(|part| strict_interval_bounds(part, params));
+    }
+    None
 }
 
 fn positive_integer(expr: &Expression, facts: &AbstractState) -> bool {
@@ -7704,6 +8185,76 @@ fn contract_call_parts(
     None
 }
 
+/// Recover a callable identity from an immutable value expression.  Besides a
+/// direct function word, a non-recursive value summary may return a function
+/// value after its parameters have been supplied.  Keeping that identity is
+/// essential: otherwise a precondition disappears through the perfectly
+/// ordinary `(let f (choose))` form.
+///
+/// This deliberately handles only a fully saturated, side-effect-free value
+/// summary.  Unknown returned values remain unknown rather than acquiring a
+/// contract they may not actually carry.
+fn callable_alias_from_value(value: &Expression, facts: &AbstractState) -> Option<String> {
+    match value {
+        Expression::Word(_) => Some(value.to_lisp()),
+        Expression::Apply(items) if !items.is_empty() => {
+            let (function, arguments) = contract_call_parts(&items[0], &items[1..], facts)?;
+            let function = resolved_callable_name(&function, facts);
+            let summary = facts.value_summaries.get(&function)?;
+            if summary.params.len() != arguments.len() {
+                return None;
+            }
+            let substitutions: HashMap<&str, &Expression> = summary
+                .params
+                .iter()
+                .map(String::as_str)
+                .zip(arguments.iter())
+                .collect();
+            let result = substitute_predicate_body(&summary.body, &substitutions);
+            callable_alias_from_value(&result, facts)
+        }
+        _ => None,
+    }
+}
+
+/// Recover the canonical reference identity of an immutable value.  This is
+/// intentionally limited to transparent, mutation-free summaries and known
+/// branches: `ident xs` and `(if true xs other)` are aliases of `xs`, while an
+/// opaque call is not.  Losing this provenance permits a mutation through the
+/// returned value to leave stale bounds facts on its source collection.
+fn reference_alias_from_value(value: &Expression, facts: &AbstractState) -> Option<String> {
+    match value {
+        Expression::Word(_) => Some(canonical_access(value, facts)),
+        Expression::Apply(items) if !items.is_empty() => {
+            if matches!(items.first(), Some(Expression::Word(op)) if op == "if") && items.len() >= 3
+            {
+                return match predicate_truth(&items[1], facts, 0) {
+                    Some(true) => reference_alias_from_value(&items[2], facts),
+                    Some(false) => items
+                        .get(3)
+                        .and_then(|otherwise| reference_alias_from_value(otherwise, facts)),
+                    None => None,
+                };
+            }
+            let (function, arguments) = contract_call_parts(&items[0], &items[1..], facts)?;
+            let function = resolved_callable_name(&function, facts);
+            let summary = facts.value_summaries.get(&function)?;
+            if summary.params.len() != arguments.len() {
+                return None;
+            }
+            let substitutions: HashMap<&str, &Expression> = summary
+                .params
+                .iter()
+                .map(String::as_str)
+                .zip(arguments.iter())
+                .collect();
+            let result = substitute_predicate_body(&summary.body, &substitutions);
+            reference_alias_from_value(&result, facts)
+        }
+        _ => None,
+    }
+}
+
 fn is_partial_contract_application(value: &Expression, facts: &AbstractState) -> bool {
     let Expression::Apply(items) = value else {
         return false;
@@ -7939,16 +8490,26 @@ fn postcondition_proven_for_return(
     if let Expression::Apply(items) = branch_body {
         if let [Expression::Word(op), condition, consequent, alternate] = items.as_slice() {
             if op == "if" {
+                let known = predicate_truth(condition, facts, 0);
                 let mut true_facts = state_for_true_branch(condition, facts);
                 let mut false_facts = state_for_false_branch(condition, facts);
                 let mut ignored = AnalysisSink {
                     suppress_output: true,
                     ..AnalysisSink::default()
                 };
-                validate_static_bounds_expr(consequent, &mut true_facts, &mut ignored);
-                validate_static_bounds_expr(alternate, &mut false_facts, &mut ignored);
-                return postcondition_proven_for_return(consequent, ensures, &true_facts)
-                    && postcondition_proven_for_return(alternate, ensures, &false_facts);
+                let consequent_proven = if known == Some(false) {
+                    true
+                } else {
+                    validate_static_bounds_expr(consequent, &mut true_facts, &mut ignored);
+                    postcondition_proven_for_return(consequent, ensures, &true_facts)
+                };
+                let alternate_proven = if known == Some(true) {
+                    true
+                } else {
+                    validate_static_bounds_expr(alternate, &mut false_facts, &mut ignored);
+                    postcondition_proven_for_return(alternate, ensures, &false_facts)
+                };
+                return consequent_proven && alternate_proven;
             }
         }
     }
@@ -8653,21 +9214,18 @@ fn validate_static_bounds_expr(
                 // through `(let clear empty!)` must invalidate bounds facts
                 // even in the proof-only lowering pass.
                 let callable_alias = (op == "let")
-                    .then(|| match &items[2] {
-                        Expression::Word(_) => Some(items[2].to_lisp()),
-                        _ => None,
-                    })
+                    .then(|| callable_alias_from_value(&items[2], facts))
                     .flatten();
                 let partial_contract_alias = (op == "let"
                     && is_partial_contract_application(&items[2], facts))
                 .then(|| items[2].to_lisp());
-                let alias = match &items[2] {
+                let alias = reference_alias_from_value(&items[2], facts).or_else(|| match &items[2] {
                     Expression::Word(_) => Some(canonical_access(&items[2], facts)),
                     Expression::Apply(rhs) if matches!(rhs.first(), Some(Expression::Word(op)) if op == "get") => {
                         Some(canonical_access(&items[2], facts))
                     }
                     _ => None,
-                };
+                });
                 let length_info = vector_length_info(&items[2], facts);
                 assign_abstract_scalar(name, &items[2], facts);
                 apply_verified_ensures_to_binding(&items[2], name, facts);
@@ -8722,6 +9280,14 @@ fn validate_static_bounds_expr(
                     }
                 }
                 if op == "mut" {
+                    // Keep the initialization as a one-shot snapshot for
+                    // counted-loop summaries. It is cleared by the first
+                    // update of this binding or of a mutable dependency.
+                    if !expression_mentions_mutable_binding(&items[2], facts) {
+                        facts
+                            .counter_entry_values
+                            .insert(name.clone(), items[2].to_lisp());
+                    }
                     facts.mutable_bindings.insert(name.clone());
                 }
             }
@@ -8797,7 +9363,7 @@ fn validate_static_bounds_expr(
                 }
                 header = next;
             }
-            refine_bounded_loop_updates(items, &entry, &mut header);
+            let final_ranges = refine_bounded_loop_updates(items, &entry, &mut header);
             // Check the loop once using the stabilized invariant.
             validate_static_bounds_expr(&items[1], &mut header, diagnostics);
             let mut checked_body = state_for_true_branch(&items[1], &header);
@@ -8808,9 +9374,17 @@ fn validate_static_bounds_expr(
             // entry, but code following it is reached only through the false
             // condition edge.
             let mut exit = state_for_false_branch(&items[1], &header);
+            for (name, range) in final_ranges {
+                exit.integer_ranges.insert(name.clone(), range);
+                exit.integer_alternatives.insert(name.clone(), vec![range]);
+                if range.min != range.max {
+                    exit.integer_constants.remove(&name);
+                }
+            }
             apply_counted_append_postcondition(items, &entry, &mut exit);
             apply_symbolic_counted_append_relation(items, &entry, &mut exit);
             apply_symbolic_append_count_relation(items, &entry, &mut exit);
+            apply_affine_counted_append_relation(items, &entry, &mut exit);
             apply_symbolic_bounded_append_relation(items, &entry, &mut exit);
             *facts = exit;
         }
@@ -9261,7 +9835,17 @@ fn collect_termination_findings(
             for body in items.iter().skip(2) {
                 collect_altered_values(body, &mut updates);
             }
-            let loop_facts = state_for_true_branch(condition, facts);
+            let mut header_facts = facts.clone();
+            for name in updates.keys() {
+                if items
+                    .iter()
+                    .skip(2)
+                    .any(|body| has_conditional_alteration_of(body, name))
+                {
+                    forget_local_name(name, &mut header_facts);
+                }
+            }
+            let loop_facts = state_for_true_branch(condition, &header_facts);
             let altered_names: HashSet<&str> = updates.keys().map(String::as_str).collect();
             let scalar_proof = updates.keys().find_map(|name| {
                 let mut progress =
@@ -10554,6 +11138,42 @@ mod tests {
     }
 
     #[test]
+    fn shadowing_empty_predicate_cannot_create_bounds_or_postcondition_proofs() {
+        let false_bounds_guard = r#"
+            (do
+              (let empty? (lambda (xs) false))
+              (let rd
+                (lambda (xs)
+                  (if (empty? xs) 0 (get 0 xs))))
+              (rd []))
+        "#;
+        let findings = diagnostics(false_bounds_guard, 3);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.contains("index not proven safe")),
+            "{findings:?}"
+        );
+
+        let false_postcondition = r#"
+            (do
+              (let empty? (lambda (xs) false))
+              (sig f
+                ([Int] -> [Int])
+                (ensures (> (length result) 0)))
+              (let f (lambda (xs) (if (empty? xs) [7] xs)))
+              (f []))
+        "#;
+        let findings = diagnostics(false_postcondition, 4);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.contains("postcondition not proven")),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
     fn effectful_vector_builders_do_not_produce_false_empty_result_summaries() {
         let source = r#"
             (do
@@ -10969,6 +11589,34 @@ mod tests {
     }
 
     #[test]
+    fn affine_counted_append_loop_proves_shifted_exact_length() {
+        let source = r#"
+            (do
+              (sig inclusive-like
+                (Int -> Int -> [Int])
+                (ensures
+                  (if (> start end)
+                      (= (length result) 0)
+                      (= (length result) (+ (- end start) 1)))))
+              (let inclusive-like
+                (lambda (start end)
+                  (if (> start end)
+                      []
+                      (do
+                        (let out [start])
+                        (mut i start)
+                        (while (< i end)
+                          (do
+                            (alter! i (+ i 1))
+                            (set! (length out) i out)))
+                        out))))
+              (let xs (inclusive-like 1 10))
+              (get 5 xs))
+        "#;
+        assert_eq!(analyze(source, 5), Ok(()));
+    }
+
+    #[test]
     fn conditional_counted_append_loop_does_not_claim_length_equal_to_count() {
         let source = r#"
             (do
@@ -11295,6 +11943,55 @@ mod tests {
     }
 
     #[test]
+    fn contracts_follow_function_values_returned_by_a_pure_factory() {
+        let source = r#"
+            (do
+              (sig positive
+                (Int -> Int)
+                (requires (> x 0)))
+              (let positive (lambda (x) x))
+              (let choose (lambda () positive))
+              (let f (choose))
+              (f 0))
+        "#;
+        let findings = analyze(source, 5).expect_err("returned function must retain its contract");
+        assert!(
+            findings.contains("precondition definitely false"),
+            "returned-function contract was lost: {findings}"
+        );
+    }
+
+    #[test]
+    fn pure_identity_returns_and_known_branches_retain_vector_aliases() {
+        let identity_source = r#"
+            (do
+              (sig head ([Int] -> Int) (requires (> (length xs) 0)))
+              (let head (lambda (xs) (get 0 xs)))
+              (let identity (lambda (xs) xs))
+              (let xs [7])
+              (let ys (identity xs))
+              (empty! ys)
+              (head xs))
+        "#;
+        assert!(analyze(identity_source, 7)
+            .expect_err("mutation through an identity return must invalidate xs")
+            .contains("precondition definitely false"));
+
+        let branch_source = r#"
+            (do
+              (sig head ([Int] -> Int) (requires (> (length xs) 0)))
+              (let head (lambda (xs) (get 0 xs)))
+              (let xs [7])
+              (let ys (if true xs [1]))
+              (empty! ys)
+              (head xs))
+        "#;
+        assert!(analyze(branch_source, 6)
+            .expect_err("a known branch alias must invalidate xs")
+            .contains("precondition definitely false"));
+    }
+
+    #[test]
     fn proof_facts_are_conservative_across_repeated_proof_keys() {
         let expression = crate::parser::build("(get i xs)").expect("expression should build");
         let safe = StaticProof {
@@ -11600,6 +12297,33 @@ mod tests {
                 .iter()
                 .any(|message| message.contains("not guaranteed to move")),
             "{wrapping:?}"
+        );
+
+        // The reset is only reachable on a later iteration. Termination must
+        // reason from the loop header, rather than treating the entry fact
+        // `i = 0` as though it held for every trip around the loop.
+        let conditional_reset = diagnostics(
+            "(mut i 0) (while (< i 10) (do (alter! i (+ i 1)) (if (= i 9) (alter! i 0) nil)))",
+            2,
+        );
+        assert!(
+            conditional_reset
+                .iter()
+                .any(|message| message.contains("not guaranteed to move")),
+            "{conditional_reset:?}"
+        );
+
+        // A conditional decrement can cancel an otherwise unconditional
+        // increment and leave the loop at the same counter value forever.
+        let conditional_decrement = diagnostics(
+            "(mut i 0) (while (< i 10) (do (alter! i (+ i 1)) (if (= i 5) (alter! i (- i 1)) nil)))",
+            2,
+        );
+        assert!(
+            conditional_decrement
+                .iter()
+                .any(|message| message.contains("not guaranteed to move")),
+            "{conditional_decrement:?}"
         );
     }
 
@@ -12524,6 +13248,28 @@ mod tests {
         assert!(growing
             .iter()
             .any(|message| message.contains("length of 'xs' does not move")));
+
+        let conditional_replenish = diagnostics(
+            "(let xs [1]) (while (> (length xs) 0) (pop! xs) (if (= (length xs) 0) (push! 1 xs)))",
+            2,
+        );
+        assert!(
+            conditional_replenish
+                .iter()
+                .any(|message| message.contains("not guaranteed to move")),
+            "{conditional_replenish:?}"
+        );
+
+        let replenish_through_alias = diagnostics(
+            "(let xs [1]) (let ys xs) (while (> (length xs) 0) (pop! xs) (if (= (length ys) 0) (push! 1 ys)))",
+            3,
+        );
+        assert!(
+            replenish_through_alias
+                .iter()
+                .any(|message| message.contains("not guaranteed to move")),
+            "{replenish_through_alias:?}"
+        );
     }
 
     #[test]
@@ -13283,6 +14029,52 @@ mod tests {
             .expect_err("literal multiplication overflow should fail")
             .contains("overflow"));
         assert_eq!(analyze("(+ 20 22)", 1), Ok(()));
+    }
+
+    #[test]
+    fn counted_loop_proves_an_increment_that_reaches_but_does_not_cross_int_max() {
+        let safe = r#"
+            (let infinity 2147483647)
+            (let end 10)
+            (mut x (- infinity (* end 1)))
+            (mut i 0)
+            (while (< i end)
+              (alter! x (+ x 1))
+              (alter! i (+ i 1)))
+            x
+        "#;
+        assert_eq!(analyze(safe, 5), Ok(()));
+
+        let unsafe_source = r#"
+            (let infinity 2147483647)
+            (let end 10)
+            (mut x (- infinity 9))
+            (mut i 0)
+            (while (< i end)
+              (alter! x (+ x 1))
+              (alter! i (+ i 1)))
+            x
+        "#;
+        assert!(analyze(unsafe_source, 5)
+            .expect_err("the tenth increment must overflow")
+            .contains("overflow"));
+
+        let reset_counter = r#"
+            (let infinity 2147483647)
+            (let end 10)
+            (mut i 0)
+            (mut x (- infinity end))
+            (while (< i end)
+              (alter! x (+ x 1))
+              (alter! i (+ i 1))
+              (if (= x (- infinity 1))
+                  (alter! i 0)
+                  nil))
+            x
+        "#;
+        assert!(analyze(reset_counter, 5)
+            .expect_err("a conditional counter reset invalidates an exact iteration count")
+            .contains("overflow"));
     }
 
     #[test]

@@ -75,11 +75,12 @@ and `exclude` never increase it. `drop/last` returns exactly
 vector; `drop/first` has the same guarantee for a
 valid starting index and returns exactly `length(xs) - start` elements. Given
 a valid count, `take/first` and `take/last` return exactly that many elements;
-`slice` returns exactly `end - start` elements for valid bounds. `range`,
-`range/inclusive`, and `range/dec`
-are nonempty when `start <= end`; `range/exclusive` is nonempty when
-`start < end`. These facts can discharge compatible user contracts without
-special treatment for standard-library names.
+`slice` returns exactly `end - start` elements for valid bounds. `range`
+and `range/inclusive` return exactly `end - start + 1` elements when
+`start <= end` and an empty vector otherwise. `range/dec` is nonempty when
+`start <= end`; `range/exclusive` is nonempty when `start < end`. These facts
+can discharge compatible user contracts without special treatment for
+standard-library names.
 
 - Construction and shape: `range`, `range/inclusive`, `range/exclusive`,
   `range/dec`, `fill`, `replicate`, `copy`, `reverse`, `flat`, `flat-map`,

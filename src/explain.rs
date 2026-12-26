@@ -1276,6 +1276,30 @@ mod tests {
     }
 
     #[test]
+    fn explain_proves_binary_search_interval_hidden_in_or_exit_guard() {
+        let source = r#"
+(letrec bs?
+  (lambda (left right target)
+    (if (or (< left 0) (> left right)) false
+      (block
+        (let index (+ left (/ (- right left) 2)))
+        (if (= target index) true
+          (if (> target index)
+            (bs? (+ index 1) right target)
+            (bs? left (- index 1) target)))))))
+"#;
+        let report = explain_source(source);
+        assert!(
+            report.termination.iter().any(|finding| {
+                finding.subject == "bs?"
+                    && finding.status == "proven"
+                    && finding.measure.as_deref() == Some("right - left")
+            }),
+            "{report:#?}"
+        );
+    }
+
+    #[test]
     fn explain_proves_nested_positive_step_loop_and_restores_source_names() {
         assert_eq!(
             crate::lsp_native_core::restore_generated_source_names(
