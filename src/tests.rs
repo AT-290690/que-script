@@ -5445,6 +5445,22 @@ out"#,
     }
 
     #[test]
+    fn test_infer_generalizes_nonexpansive_letrec_after_solving_its_body() {
+        let expr = crate::parser::build(
+            "(do
+                (letrec f (lambda (b x) (if b x (f true x))))
+                {(f true 7) (f false true)})",
+        )
+        .expect("input should build");
+        let (typ, _) = crate::infer::infer_with_builtins_typed(
+            &expr,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .expect("a completed recursive identity should be generalized");
+        assert_eq!(typ.to_string(), "{Int Bool}");
+    }
+
+    #[test]
     fn test_infer_rejects_recursive_function_with_inconsistent_result_shape() {
         let err = crate::parser::build(
             r#"(letrec gray

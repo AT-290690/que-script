@@ -4257,10 +4257,14 @@ fn infer_rec(exprs: &[Expression], ctx: &mut InferenceContext) -> Result<Type, S
         let solved_type = apply_subst_map_to_type(&subst_map, &value_type);
         ctx.env.apply_substitution_map(&subst_map);
 
-        // generalize only if nonexpansive
-        if is_nonexpansive(value_expr) {
-            generalize(&ctx.env, solved_type.clone());
-        } else {
+        // Recursive uses above deliberately share one monotype while the
+        // body is inferred.  Once that fixed point has been solved, a
+        // non-expansive recursive value may be generalized exactly like an
+        // ordinary `let`, against the *outer* environment.  Calling
+        // `generalize` while the temporary recursive placeholder is still in
+        // the environment makes all of its variables appear captured, and
+        // silently leaves valid rank-1 recursive functions monomorphic.
+        if !is_nonexpansive(value_expr) {
             return Err("Only recursive functions allowed for letrec optimization".to_string());
         }
 
@@ -4299,6 +4303,20 @@ fn infer_rec(exprs: &[Expression], ctx: &mut InferenceContext) -> Result<Type, S
                 signature_contract,
                 ctx,
             )?;
+        } else {
+            let mut outer_env = ctx.env.clone();
+            outer_env
+                .scopes
+                .last_mut()
+                .expect("type environment has a current scope")
+                .remove(&name);
+            let scheme = generalize(&outer_env, solved_type);
+            ctx.env
+                .scopes
+                .last_mut()
+                .expect("type environment has a current scope")
+                .remove(&name);
+            ctx.env.insert(name.clone(), scheme)?;
         }
         ctx.signature_contracts.remove(&name);
         Ok(Type::Unit)
