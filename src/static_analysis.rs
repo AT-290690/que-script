@@ -401,6 +401,12 @@ struct AbstractState {
     /// Value-numbering table for immutable aliases and projected vectors.
     /// The canonical expression is the symbolic identity used by proofs.
     aliases: HashMap<String, String>,
+    /// Conservative reference provenance for immutable values that can refer
+    /// to one of several collections. Unlike `aliases`, this is not a proof
+    /// that the binding *is* any particular source: it exists solely so a
+    /// mutation through `(let ys (if flag xs [1]))` invalidates facts for
+    /// `xs`, which `ys` may alias on some runtime path.
+    may_aliases: HashMap<String, HashSet<String>>,
     /// Symbolic values for immutable scalar bindings. This lets a guard on an
     /// expression prove an access through a later `let` bound to that expression.
     scalar_aliases: HashMap<String, String>,
@@ -521,6 +527,16 @@ fn join_states(left: &AbstractState, right: &AbstractState) -> AbstractState {
         .filter(|(name, value)| right.aliases.get(*name) == Some(*value))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
+    // A possible alias on either incoming path remains possible after the
+    // join. This is intentionally a union: omitting a path here could leave
+    // stale collection facts after a later mutation through the binding.
+    let mut may_aliases = left.may_aliases.clone();
+    for (name, sources) in &right.may_aliases {
+        may_aliases
+            .entry(name.clone())
+            .or_default()
+            .extend(sources.iter().cloned());
+    }
     let scalar_aliases = left
         .scalar_aliases
         .iter()
@@ -637,6 +653,7 @@ fn join_states(left: &AbstractState, right: &AbstractState) -> AbstractState {
         length_equalities,
         length_sources,
         aliases,
+        may_aliases,
         scalar_aliases,
         counter_entry_values,
         boolean_constants,
@@ -2650,10 +2667,16 @@ fn invalidate_captured_callback_mutations(
         facts: &mut AbstractState,
         mutated: &mut HashSet<String>,
     ) {
-        mutated.insert(canonical_access(
-            &Expression::Word(vector.to_string()),
-            facts,
-        ));
+        let receiver = Expression::Word(vector.to_string());
+        let canonical = canonical_access(&receiver, facts);
+        for source in possible_reference_aliases_from_value(&receiver, facts) {
+            if source != canonical {
+                invalidate_possible_collection_mutation(&source, facts);
+                mutated.insert(source);
+            }
+        }
+        mutated.insert(canonical.clone());
+        let vector = canonical.as_str();
         let nested_prefix = "(get ".to_string();
         forget_length_equalities_for(vector, facts);
         facts
@@ -2763,6 +2786,23 @@ fn invalidate_captured_callback_mutations(
             Some("let" | "mut" | "letrec") => {
                 if let Some(rhs) = items.get(2) {
                     visit_expression(rhs, bound, facts, visited_functions, mutated);
+                    // Local values inside a callback can still carry an
+                    // alias of a captured collection. Retain that provenance
+                    // for the rest of the callback body so `(let saved xs)
+                    // (empty! saved)` invalidates `xs` at the call site.
+                    if matches!(items.first(), Some(Expression::Word(op)) if op == "let") {
+                        if let Some(Expression::Word(name)) = items.get(1) {
+                            facts.aliases.remove(name);
+                            if let Some(alias) = reference_alias_from_value(rhs, facts) {
+                                facts.aliases.insert(name.clone(), alias);
+                            }
+                            facts.may_aliases.remove(name);
+                            let sources = possible_reference_aliases_from_value(rhs, facts);
+                            if !sources.is_empty() {
+                                facts.may_aliases.insert(name.clone(), sources);
+                            }
+                        }
+                    }
                 }
             }
             _ => {
@@ -4629,6 +4669,79 @@ fn apply_table_mutation(items: &[Expression], facts: &mut AbstractState) {
     }
 }
 
+/// A mutation through a value that may alias this collection cannot establish
+/// a precise new length: the aliasing branch may not have been selected. Drop
+/// every collection fact instead. This is the counterpart to the exact
+/// updates in `apply_vector_mutation` for a definitely-known receiver.
+fn invalidate_collection_length_relations(vector: &str, facts: &mut AbstractState) {
+    let length = format!("(length {vector})");
+    facts.integer_constants.remove(&length);
+    facts.integer_ranges.remove(&length);
+    facts.integer_alternatives.remove(&length);
+    facts.nonzero.remove(&length);
+    facts.scalar_aliases.retain(|_, value| value != &length);
+    facts
+        .leq_pairs
+        .retain(|(left, right)| left != &length && right != &length);
+    facts
+        .affine_upper_bounds
+        .retain(|terms, _| !terms.0.iter().any(|(atom, _)| atom == &length));
+    facts
+        .product_upper_safe
+        .retain(|(left, right)| left != &length && right != &length);
+    facts
+        .product_lower_safe
+        .retain(|(left, right)| left != &length && right != &length);
+    facts
+        .division_overflow_safe
+        .retain(|(left, right)| left != &length && right != &length);
+    facts
+        .arithmetic_safe
+        .retain(|expression| !expression.contains(&length));
+}
+
+fn invalidate_possible_collection_mutation(vector: &str, facts: &mut AbstractState) {
+    forget_length_equalities_for(vector, facts);
+    let nested_prefix = "(get ".to_string();
+
+    let stale_length_aliases: Vec<String> = facts
+        .length_sources
+        .iter()
+        .filter(|(_, source)| *source == vector)
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in stale_length_aliases {
+        facts.scalar_aliases.remove(&name);
+    }
+
+    facts.known_table_keys.clear();
+    let invalid_conditions: Vec<String> = facts
+        .boolean_condition_dependencies
+        .iter()
+        .filter(|(_, dependencies)| dependencies.contains(vector))
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in invalid_conditions {
+        facts.boolean_constants.remove(&name);
+        facts.boolean_conditions.remove(&name);
+        facts.boolean_condition_dependencies.remove(&name);
+    }
+
+    facts
+        .safe_pairs
+        .retain(|(name, _)| name != vector && !name.starts_with(&nested_prefix));
+    facts
+        .fixed_lengths
+        .retain(|name, _| name != vector && !name.starts_with(&nested_prefix));
+    facts
+        .minimum_lengths
+        .retain(|name, _| name != vector && !name.starts_with(&nested_prefix));
+    facts
+        .length_sources
+        .retain(|_, source| source != vector && !source.starts_with(&nested_prefix));
+    invalidate_collection_length_relations(vector, facts);
+}
+
 fn apply_vector_mutation(items: &[Expression], facts: &mut AbstractState) {
     let Some(head) = items.first().and_then(word) else {
         return;
@@ -4643,6 +4756,18 @@ fn apply_vector_mutation(items: &[Expression], facts: &mut AbstractState) {
         return;
     };
     let xs = canonical_access(xs_expr, facts);
+    // `xs` itself is the definite receiver, so primitive mutations below can
+    // update it precisely. Any *other* candidate came from an unresolved
+    // conditional or transparent returned value and must only be invalidated.
+    let possible_aliases = possible_reference_aliases_from_value(xs_expr, facts);
+    for source in possible_aliases.into_iter().filter(|source| source != &xs) {
+        invalidate_possible_collection_mutation(&source, facts);
+    }
+    // Keep the precise update path below for the definite receiver.  In
+    // particular, library loops build length relations for their `out`
+    // vector one mutation at a time; discarding every relation here would
+    // erase those invariants on each `push!`.  The stronger invalidation is
+    // required only for *other* collections that this receiver may alias.
     forget_length_equalities_for(&xs, facts);
     // A cached `(length xs)` is a scalar snapshot, not a live view. Remove
     // only its expansion alias before resizing `xs`, so later affine
@@ -4885,6 +5010,7 @@ fn assign_abstract_scalar(name: &str, value: &Expression, facts: &mut AbstractSt
     forget_length_equalities_for(name, facts);
     facts.length_sources.remove(name);
     facts.aliases.remove(name);
+    facts.may_aliases.remove(name);
     facts.scalar_aliases.remove(name);
     facts.counter_entry_values.remove(name);
     // An entry snapshot is only meaningful while every name it mentions still
@@ -4965,6 +5091,7 @@ fn forget_lambda_parameter(expr: &Expression, facts: &mut AbstractState) {
             facts.integer_ranges.remove(name);
             facts.integer_alternatives.remove(name);
             facts.scalar_aliases.remove(name);
+            facts.may_aliases.remove(name);
             facts.boolean_constants.remove(name);
             facts.boolean_conditions.remove(name);
             facts.boolean_condition_dependencies.remove(name);
@@ -5010,6 +5137,7 @@ fn forget_local_name(name: &str, facts: &mut AbstractState) {
     forget_length_equalities_for(name, facts);
     facts.length_sources.remove(name);
     facts.aliases.remove(name);
+    facts.may_aliases.remove(name);
     facts.scalar_aliases.remove(name);
     facts.boolean_constants.remove(name);
     facts.boolean_conditions.remove(name);
@@ -7032,9 +7160,11 @@ fn analyze_recursive_progress(
             // A strict two-bound interval is a single measure.  Binary-search
             // style recursion legitimately moves only one endpoint per branch,
             // so do not require every parameter independently to progress.
-            let interval_progress_proven = !recurse_when_true
-                && strict_interval_bounds(&items[1], params).is_some_and(|(lower, upper)| {
-                    let (found, every_call_shrinks) = recursive_calls_all_shrink_interval(
+            let interval_progress = (!recurse_when_true)
+                .then(|| strict_interval_bounds(&items[1], params))
+                .flatten()
+                .map(|(lower, upper)| {
+                    recursive_calls_all_shrink_interval(
                         recursive_branch,
                         function,
                         params,
@@ -7042,9 +7172,10 @@ fn analyze_recursive_progress(
                         upper,
                         &HashMap::new(),
                         &recursive_facts,
-                    );
-                    found && every_call_shrinks
+                    )
                 });
+            let interval_progress_proven = interval_progress
+                .is_some_and(|(found, every_call_shrinks)| found && every_call_shrinks);
             if recursive_calls_move_away_from_guard(
                 recursive_branch,
                 function,
@@ -7064,6 +7195,22 @@ fn analyze_recursive_progress(
                 );
             }
             if !interval_progress_proven {
+                // A disjunctive exit guard can establish a strict interval on
+                // its false path: `(or (< left 0) (> left right))`.  The
+                // scalar guard below intentionally does not choose one arm of
+                // that disjunction, but an interval call that fails to shrink
+                // is still a concrete termination error, not merely unknown.
+                if interval_progress
+                    .is_some_and(|(found, every_call_shrinks)| found && !every_call_shrinks)
+                {
+                    record_diagnostic(
+                        diagnostics,
+                        format!(
+                            "termination: not every recursive call shrinks its strict interval: `{}`",
+                            recursive_branch.to_lisp()
+                        ),
+                    );
+                }
                 // A relational base case such as `(<= n step)` may mention
                 // an invariant threshold.  Termination needs one decreasing
                 // measure, not movement from every name appearing in that
@@ -8255,6 +8402,70 @@ fn reference_alias_from_value(value: &Expression, facts: &AbstractState) -> Opti
     }
 }
 
+/// Collect every collection an immutable value may reference. This is only
+/// used to *discard* facts after mutation, never to prove a property. Keeping
+/// it separate from `reference_alias_from_value` lets exact aliases retain
+/// their useful precision while an unknown conditional remains safe:
+///
+/// `(let ys (if flag xs [1])) (empty! ys)` may clear `xs`.
+fn possible_reference_aliases_from_value(
+    value: &Expression,
+    facts: &AbstractState,
+) -> HashSet<String> {
+    match value {
+        Expression::Word(name) => {
+            let mut sources = HashSet::from([canonical_access(value, facts)]);
+            if let Some(known_sources) = facts.may_aliases.get(name) {
+                sources.extend(known_sources.iter().cloned());
+            }
+            sources
+        }
+        Expression::Apply(items) if !items.is_empty() => {
+            if matches!(items.first(), Some(Expression::Word(op)) if op == "if")
+                && items.len() >= 3
+            {
+                let mut sources = HashSet::new();
+                match predicate_truth(&items[1], facts, 0) {
+                    Some(true) => sources.extend(possible_reference_aliases_from_value(&items[2], facts)),
+                    Some(false) => {
+                        if let Some(otherwise) = items.get(3) {
+                            sources.extend(possible_reference_aliases_from_value(otherwise, facts));
+                        }
+                    }
+                    None => {
+                        sources.extend(possible_reference_aliases_from_value(&items[2], facts));
+                        if let Some(otherwise) = items.get(3) {
+                            sources.extend(possible_reference_aliases_from_value(otherwise, facts));
+                        }
+                    }
+                }
+                return sources;
+            }
+
+            let Some((function, arguments)) = contract_call_parts(&items[0], &items[1..], facts)
+            else {
+                return HashSet::new();
+            };
+            let function = resolved_callable_name(&function, facts);
+            let Some(summary) = facts.value_summaries.get(&function) else {
+                return HashSet::new();
+            };
+            if summary.params.len() != arguments.len() {
+                return HashSet::new();
+            }
+            let substitutions: HashMap<&str, &Expression> = summary
+                .params
+                .iter()
+                .map(String::as_str)
+                .zip(arguments.iter())
+                .collect();
+            let result = substitute_predicate_body(&summary.body, &substitutions);
+            possible_reference_aliases_from_value(&result, facts)
+        }
+        Expression::Apply(_) | Expression::Int(_) | Expression::Dec(_) => HashSet::new(),
+    }
+}
+
 fn is_partial_contract_application(value: &Expression, facts: &AbstractState) -> bool {
     let Expression::Apply(items) = value else {
         return false;
@@ -9226,6 +9437,7 @@ fn validate_static_bounds_expr(
                     }
                     _ => None,
                 });
+                let may_aliases = possible_reference_aliases_from_value(&items[2], facts);
                 let length_info = vector_length_info(&items[2], facts);
                 assign_abstract_scalar(name, &items[2], facts);
                 apply_verified_ensures_to_binding(&items[2], name, facts);
@@ -9237,6 +9449,10 @@ fn validate_static_bounds_expr(
                 }
                 if let Some(alias) = alias {
                     facts.aliases.insert(name.clone(), alias);
+                }
+                facts.may_aliases.remove(name);
+                if !may_aliases.is_empty() {
+                    facts.may_aliases.insert(name.clone(), may_aliases);
                 }
                 if let Some(boolean_constant) = boolean_constant {
                     facts
@@ -11992,6 +12208,51 @@ mod tests {
     }
 
     #[test]
+    fn mutation_through_an_unknown_conditional_may_alias_invalidates_source_facts() {
+        let direct_mutation = r#"
+            (do (let xs [7]) (empty! xs) (get 0 xs))
+        "#;
+        assert!(
+            analyze(direct_mutation, 3)
+                .expect_err("direct empty! must invalidate xs")
+                .contains("index not proven safe")
+        );
+
+        let source = r#"
+            (do
+              (let f
+                (lambda (flag xs)
+                  (if (> (length xs) 0)
+                      (block
+                        (let ys (if flag xs [1]))
+                        (empty! ys)
+                        (get 0 xs))
+                      0)))
+              (f true [7]))
+        "#;
+        let error = analyze(source, 2)
+            .expect_err("a mutation through a possible alias must invalidate xs");
+        assert!(
+            error.contains("index not proven safe"),
+            "unknown conditional alias retained a stale proof: {error}"
+        );
+
+        let safe_source = r#"
+            (do
+              (let f
+                (lambda (flag xs)
+                  (if (> (length xs) 0)
+                      (block
+                        (let ys (if flag [1] [2]))
+                        (empty! ys)
+                        (get 0 xs))
+                      0)))
+              (f true [7]))
+        "#;
+        assert_eq!(analyze(safe_source, 2), Ok(()));
+    }
+
+    #[test]
     fn proof_facts_are_conservative_across_repeated_proof_keys() {
         let expression = crate::parser::build("(get i xs)").expect("expression should build");
         let safe = StaticProof {
@@ -12931,6 +13192,61 @@ mod tests {
                     && proof.details.first() == Some(&warning.reason)
             }));
         }
+    }
+
+    #[test]
+    fn termination_rejects_nonshrinking_interval_under_combined_exit_guard() {
+        // The false branch of this `or` establishes `left <= right`, just as
+        // the nested equivalent does.  Do not silently downgrade a recursive
+        // call that expands the interval to "unknown" merely because the
+        // exit conditions were written as one combined guard.
+        let source = r#"
+            (letrec search
+              (lambda (left right)
+                (if (or (< left 0) (> left right))
+                    false
+                    (search left (+ right 1)))))
+        "#;
+        let findings = diagnostics(source, 1);
+        assert!(
+            findings.iter().any(|message| {
+                message.contains("not every recursive call shrinks its strict interval")
+            }),
+            "{findings:?}"
+        );
+
+        let valid = diagnostics(
+            "(letrec search (lambda (left right) (if (or (< left 0) (> left right)) false (search (+ left 1) right))))",
+            1,
+        );
+        assert!(
+            !valid
+                .iter()
+                .any(|message| message.starts_with("termination:")),
+            "{valid:?}"
+        );
+
+        let local = diagnostics(
+            r#"
+                (let search
+                  (lambda ()
+                    (block
+                      (letrec inner
+                        (lambda (left right)
+                          (if (or (< left 0) (> left right))
+                              false
+                              (inner left (+ right 1)))))
+                      (inner 0 4))))
+                (search)
+            "#,
+            2,
+        );
+        assert!(
+            local.iter().any(|message| {
+                message.contains("not every recursive call shrinks its strict interval")
+            }),
+            "{local:?}"
+        );
     }
 
     #[test]
