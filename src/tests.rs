@@ -8664,6 +8664,27 @@ parse-value"#;
             "removing a known key must invalidate its lookup proof: {removed_json}"
         );
 
+        let equivalent_guard = "; use-strict-warnings!\n(let table (Table/new))\n(let key \"answer\")\n(if (Table/has? key table)\n  (Table/get-unsafe \"answer\" table)\n  0)";
+        let equivalent_guard_json = crate::wasm_api::lsp_diagnostics(equivalent_guard.to_string());
+        assert!(
+            !equivalent_guard_json.contains("key may be absent"),
+            "immutable key aliases should match their value in a membership guard: {equivalent_guard_json}"
+        );
+
+        let equivalent_removal = "; use-strict-warnings!\n(let table (Table/new))\n(Table/set! \"answer\" 42 table)\n(let key \"answer\")\n(Table/remove! key table)\n(Table/get-unsafe \"answer\" table)";
+        let equivalent_removal_json = crate::wasm_api::lsp_diagnostics(equivalent_removal.to_string());
+        assert!(
+            equivalent_removal_json.contains("key may be absent"),
+            "equivalent key removal must invalidate its lookup proof: {equivalent_removal_json}"
+        );
+
+        let captured_removal = "; use-strict-warnings!\n(let table (Table/new))\n(Table/set! \"answer\" 42 table)\n(let erase (lambda () (Table/remove! \"answer\" table)))\n(erase)\n(Table/get-unsafe \"answer\" table)";
+        let captured_removal_json = crate::wasm_api::lsp_diagnostics(captured_removal.to_string());
+        assert!(
+            captured_removal_json.contains("key may be absent"),
+            "a captured table mutation must invalidate caller membership facts: {captured_removal_json}"
+        );
+
         let stale_boolean = "; use-strict-warnings!\n(let table (Table/new))\n(Table/set! \"answer\" 42 table)\n(let exists (Table/has? \"answer\" table))\n(Table/remove! \"answer\" table)\n(if exists (Table/get-unsafe \"answer\" table) 0)";
         let stale_boolean_json = crate::wasm_api::lsp_diagnostics(stale_boolean.to_string());
         assert!(

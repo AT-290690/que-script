@@ -3544,7 +3544,12 @@ fn table_membership_key(
     table: &Expression,
     facts: &AbstractState,
 ) -> (String, String) {
-    (canonical_access(table, facts), canonical_access(key, facts))
+    // A table key is compared by its value, not by the spelling used at a
+    // particular call site.  Preserve immutable value aliases here so a
+    // guard such as `(Table/has? key table)` also protects a later lookup
+    // with the value bound to `key`.  Mutating collection operations already
+    // clear table-membership facts, so this does not retain stale key values.
+    (canonical_access(table, facts), canonical_scalar(key, facts))
 }
 
 /// Carry the narrow, path-local implication of `Table/has?` into the branch
@@ -4712,6 +4717,23 @@ fn resolved_callable_name(name: &str, facts: &AbstractState) -> String {
         current = next;
     }
     current.to_string()
+}
+
+/// A call through a closure may mutate a value it captured rather than one of
+/// its explicit arguments.  Such a call is not visible to the ordinary
+/// argument-effect summaries.  Until we have a precise captured-state summary
+/// for every effect, discard path-local table membership facts when the known
+/// callee has an effectful body.  This is deliberately based on a user
+/// function's body, not on the name of any library operation.
+fn known_callable_may_mutate_captured_state(callee: &Expression, facts: &AbstractState) -> bool {
+    let Some(name) = word(callee) else {
+        return false;
+    };
+    let name = resolved_callable_name(name, facts);
+    facts
+        .callback_effect_summaries
+        .get(&name)
+        .is_some_and(|summary| contains_mutation(&summary.body))
 }
 
 fn apply_table_mutation(items: &[Expression], facts: &mut AbstractState) {
@@ -6378,6 +6400,12 @@ fn contains_mutation(expr: &Expression) -> bool {
                 | "capacity!"
                 | "Table/set!"
                 | "Table/delete!"
+                | "Table/remove!"
+                | "Table/drop!"
+                | "Table/merge!"
+                | "Table/update!"
+                | "Table/update-or!"
+                | "Table/push-or!"
         )
     ) || items.iter().skip(1).any(contains_mutation)
 }
@@ -9759,6 +9787,18 @@ fn validate_static_bounds_expr(
         _ => {
             for child in items.iter().skip(1) {
                 validate_static_bounds_expr(child, facts, diagnostics);
+            }
+            if items
+                .first()
+                .is_some_and(|callee| known_callable_may_mutate_captured_state(callee, facts))
+            {
+                // The mutation may target a table captured by the closure,
+                // rather than an explicit argument at this call site.  A
+                // stale membership fact would make `Table/get-unsafe`
+                // incorrectly look safe, so forget the path-local facts.
+                facts.known_table_keys.clear();
+                facts.boolean_conditions.clear();
+                facts.boolean_condition_dependencies.clear();
             }
             if !items.is_empty() {
                 // A contract is the function's complete safety boundary: its

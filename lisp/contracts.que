@@ -20,6 +20,19 @@
   ((T -> Int -> U) -> [T] -> [U])
   (ensures (= (length result) (length xs))))
 
+; Sorting rearranges a copy of the input without adding or removing elements.
+(sig sort
+  ((T -> T -> Bool) -> [T] -> [T])
+  (ensures (= (length result) (length xs))))
+
+; `zip` traverses the first vector and reads the same index from the second.
+; Keep that precondition explicit instead of allowing a shorter right-hand
+; vector to reach an unchecked access in the library implementation.
+(sig zip
+  ({[T] [U]} -> [{T U}])
+  (requires (<= (length (fst xs)) (length (snd xs))))
+  (ensures (= (length result) (length (fst xs)))))
+
 ; Selection traverses its input once and appends at most one element for each
 ; input element. It may shrink the vector, but can never make it longer.
 (sig filter
