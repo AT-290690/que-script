@@ -410,6 +410,10 @@ struct AbstractState {
     /// Symbolic values for immutable scalar bindings. This lets a guard on an
     /// expression prove an access through a later `let` bound to that expression.
     scalar_aliases: HashMap<String, String>,
+    /// Raw fields of immutable tuples. Unlike `scalar_aliases`, this retains
+    /// reference identity: `{xs 0}` must remember `xs`, not an expanded vector
+    /// literal, so mutation through `(fst pair)` can invalidate `xs` facts.
+    tuple_fields: HashMap<String, Vec<String>>,
     /// The entry value of a mutable scalar until its first update. This is
     /// intentionally separate from `scalar_aliases`: a mutable binding is not
     /// an alias after an `alter!`, but a counted loop can still use the value
@@ -543,6 +547,12 @@ fn join_states(left: &AbstractState, right: &AbstractState) -> AbstractState {
         .filter(|(name, value)| right.scalar_aliases.get(*name) == Some(*value))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
+    let tuple_fields = left
+        .tuple_fields
+        .iter()
+        .filter(|(name, fields)| right.tuple_fields.get(*name) == Some(*fields))
+        .map(|(name, fields)| (name.clone(), fields.clone()))
+        .collect();
     let counter_entry_values = left
         .counter_entry_values
         .iter()
@@ -655,6 +665,7 @@ fn join_states(left: &AbstractState, right: &AbstractState) -> AbstractState {
         aliases,
         may_aliases,
         scalar_aliases,
+        tuple_fields,
         counter_entry_values,
         boolean_constants,
         boolean_conditions,
@@ -5110,6 +5121,7 @@ fn assign_abstract_scalar(name: &str, value: &Expression, facts: &mut AbstractSt
     facts.aliases.remove(name);
     facts.may_aliases.remove(name);
     facts.scalar_aliases.remove(name);
+    facts.tuple_fields.remove(name);
     facts.counter_entry_values.remove(name);
     // An entry snapshot is only meaningful while every name it mentions still
     // denotes the same value. A later `alter! start` must therefore invalidate
@@ -5189,6 +5201,7 @@ fn forget_lambda_parameter(expr: &Expression, facts: &mut AbstractState) {
             facts.integer_ranges.remove(name);
             facts.integer_alternatives.remove(name);
             facts.scalar_aliases.remove(name);
+            facts.tuple_fields.remove(name);
             facts.may_aliases.remove(name);
             facts.boolean_constants.remove(name);
             facts.boolean_conditions.remove(name);
@@ -8468,6 +8481,39 @@ fn callable_alias_from_value(value: &Expression, facts: &AbstractState) -> Optio
     }
 }
 
+/// Recover an immutable tuple field when the tuple value is written directly
+/// or retained through an immutable local.  This is value provenance, not a
+/// fact about `fst` or `snd`: the same helper is used before deciding whether
+/// a projected value aliases a mutable collection.
+fn immutable_tuple_field(
+    value: &Expression,
+    field: usize,
+    facts: &AbstractState,
+    depth: usize,
+) -> Option<Expression> {
+    if depth >= 16 {
+        return None;
+    }
+    match value {
+        Expression::Word(name) => {
+            if let Some(fields) = facts.tuple_fields.get(name) {
+                let encoded = fields.get(field)?;
+                let parsed = crate::parser::build(encoded).ok()?;
+                return Some(single_built_expression(&parsed).clone());
+            }
+            let encoded = facts.scalar_aliases.get(name)?;
+            let parsed = crate::parser::build(encoded).ok()?;
+            immutable_tuple_field(single_built_expression(&parsed), field, facts, depth + 1)
+        }
+        Expression::Apply(items)
+            if matches!(items.first(), Some(Expression::Word(op)) if op == "tuple") =>
+        {
+            items.get(field + 1).cloned()
+        }
+        _ => None,
+    }
+}
+
 /// Recover the canonical reference identity of an immutable value.  This is
 /// intentionally limited to transparent, mutation-free summaries and known
 /// branches: `ident xs` and `(if true xs other)` are aliases of `xs`, while an
@@ -8477,6 +8523,15 @@ fn reference_alias_from_value(value: &Expression, facts: &AbstractState) -> Opti
     match value {
         Expression::Word(_) => Some(canonical_access(value, facts)),
         Expression::Apply(items) if !items.is_empty() => {
+            if let [Expression::Word(projection), tuple] = items.as_slice() {
+                let field = match projection.as_str() {
+                    "fst" => Some(0),
+                    "snd" => Some(1),
+                    _ => None,
+                }?;
+                let value = immutable_tuple_field(tuple, field, facts, 0)?;
+                return reference_alias_from_value(&value, facts);
+            }
             if matches!(items.first(), Some(Expression::Word(op)) if op == "if") && items.len() >= 3
             {
                 return match predicate_truth(&items[1], facts, 0) {
@@ -9535,6 +9590,15 @@ fn validate_static_bounds_expr(
                 let scalar_alias = (op == "let"
                     && !expression_mentions_mutable_binding(&items[2], facts))
                 .then(|| canonical_scalar(&items[2], facts));
+                let tuple_fields = (op == "let").then(|| match &items[2] {
+                    Expression::Apply(fields)
+                        if matches!(fields.first(), Some(Expression::Word(head)) if head == "tuple") =>
+                    {
+                        Some(fields[1..].iter().map(Expression::to_lisp).collect())
+                    }
+                    Expression::Word(source) => facts.tuple_fields.get(source).cloned(),
+                    _ => None,
+                }).flatten();
                 // Keep only simple function aliases. Storing every lambda or
                 // data-producing application from the standard library would
                 // make each path-state clone carry the whole library.
@@ -9585,6 +9649,9 @@ fn validate_static_bounds_expr(
                 }
                 if let Some(scalar_alias) = scalar_alias {
                     facts.scalar_aliases.insert(name.clone(), scalar_alias);
+                }
+                if let Some(tuple_fields) = tuple_fields {
+                    facts.tuple_fields.insert(name.clone(), tuple_fields);
                 }
                 if let Some(callable_alias) = callable_alias {
                     facts.callable_aliases.insert(name.clone(), callable_alias);
@@ -9799,6 +9866,14 @@ fn validate_static_bounds_expr(
                 facts.known_table_keys.clear();
                 facts.boolean_conditions.clear();
                 facts.boolean_condition_dependencies.clear();
+            }
+            if let Some(callee) = items.first() {
+                // The same effect walker used for eager higher-order
+                // callbacks also applies to an ordinary invocation of a
+                // closure that captures a collection.  Without this, an
+                // `(erase)` closure can empty `xs` while the caller retains
+                // the old bounds proof for `xs`.
+                let _ = invalidate_captured_callback_mutations(callee, facts);
             }
             if !items.is_empty() {
                 // A contract is the function's complete safety boundary: its
@@ -14318,6 +14393,56 @@ mod tests {
         "#;
         let error = analyze(source, 5).expect_err("an aliased mutator must kill old bounds facts");
         assert!(error.contains("index not proven safe"), "{error}");
+    }
+
+    #[test]
+    fn captured_closure_mutation_invalidates_caller_bounds_facts() {
+        let source = r#"
+            (let xs [10 20 30])
+            (let erase (lambda () (empty! xs)))
+            (erase)
+            (get 1 xs)
+        "#;
+        let error = analyze(source, 4)
+            .expect_err("a called closure must invalidate facts for captured mutations");
+        assert!(error.contains("index not proven safe"), "{error}");
+    }
+
+    #[test]
+    fn nonmutating_captured_closure_preserves_caller_bounds_facts() {
+        let source = r#"
+            (let xs [10 20 30])
+            (let observe (lambda () (length xs)))
+            (observe)
+            (get 1 xs)
+        "#;
+        assert_eq!(analyze(source, 4), Ok(()));
+    }
+
+    #[test]
+    fn tuple_projected_vector_alias_invalidates_source_bounds_facts() {
+        let source = r#"
+            (let xs [7])
+            (let pair {xs 0})
+            (let ys (fst pair))
+            (empty! ys)
+            (get 0 xs)
+        "#;
+        let error = analyze(source, 4)
+            .expect_err("mutating a tuple-projected vector must invalidate its source");
+        assert!(error.contains("definitely out of bounds"), "{error}");
+    }
+
+    #[test]
+    fn tuple_projected_vector_alias_preserves_bounds_without_mutation() {
+        let source = r#"
+            (let xs [7])
+            (let pair {xs 0})
+            (let ys (fst pair))
+            (length ys)
+            (get 0 xs)
+        "#;
+        assert_eq!(analyze(source, 4), Ok(()));
     }
 
     #[test]
