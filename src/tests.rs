@@ -8672,7 +8672,8 @@ parse-value"#;
         );
 
         let equivalent_removal = "; use-strict-warnings!\n(let table (Table/new))\n(Table/set! \"answer\" 42 table)\n(let key \"answer\")\n(Table/remove! key table)\n(Table/get-unsafe \"answer\" table)";
-        let equivalent_removal_json = crate::wasm_api::lsp_diagnostics(equivalent_removal.to_string());
+        let equivalent_removal_json =
+            crate::wasm_api::lsp_diagnostics(equivalent_removal.to_string());
         assert!(
             equivalent_removal_json.contains("key may be absent"),
             "equivalent key removal must invalidate its lookup proof: {equivalent_removal_json}"

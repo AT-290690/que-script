@@ -432,6 +432,10 @@ struct AbstractState {
     /// function values retain their identity, while scalar `let` bindings
     /// retain their evaluated value.
     callable_aliases: HashMap<String, String>,
+    /// Callable-value provenance used only for effect propagation. Unlike
+    /// `callable_aliases`, this may be an effectful closure returned by a
+    /// factory; it is never used to establish a pure contract fact.
+    effect_callable_values: HashMap<String, String>,
     /// A partially applied contract function or transparent higher-order
     /// forwarder. This is kept separately from ordinary aliases because it
     /// has already captured one or more arguments, which must be restored
@@ -571,6 +575,12 @@ fn join_states(left: &AbstractState, right: &AbstractState) -> AbstractState {
         .filter(|(name, value)| right.callable_aliases.get(*name) == Some(*value))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
+    let effect_callable_values = left
+        .effect_callable_values
+        .iter()
+        .filter(|(name, value)| right.effect_callable_values.get(*name) == Some(*value))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
     let partial_contract_aliases = left
         .partial_contract_aliases
         .iter()
@@ -671,6 +681,7 @@ fn join_states(left: &AbstractState, right: &AbstractState) -> AbstractState {
         boolean_conditions,
         boolean_condition_dependencies,
         callable_aliases,
+        effect_callable_values,
         partial_contract_aliases,
         collection_refiners: left
             .collection_refiners
@@ -2670,6 +2681,188 @@ fn validate_unary_collection_callback(
     validate_unary_callback_application(callback, &element, &element_facts, diagnostics, 0);
 }
 
+/// Resolve a callable value for effect propagation.  This deliberately has a
+/// separate, slightly broader boundary than `transparent_callable_value`:
+/// contracts may only flow through pure result summaries, while an effect
+/// summary must also be able to inspect a helper whose *result* is a closure
+/// that will mutate a captured value when invoked.  The helper itself is not
+/// executed here; we only substitute its arguments into a returned callable.
+///
+/// This is structural and bounded.  It applies equally to a returned closure,
+/// partial application, known conditional branch, or immutable tuple field.
+fn transparent_effect_callable_value(
+    value: &Expression,
+    facts: &AbstractState,
+    depth: usize,
+) -> Option<Expression> {
+    if depth >= 16 {
+        return None;
+    }
+    if let Some(resolved) = transparent_callable_value(value, facts, depth) {
+        if resolved.to_lisp() != value.to_lisp() {
+            return Some(resolved);
+        }
+    }
+    match value {
+        Expression::Word(_) => Some(value.clone()),
+        Expression::Apply(items) if !items.is_empty() => {
+            if matches!(items.first(), Some(Expression::Word(op)) if op == "lambda") {
+                return Some(value.clone());
+            }
+            if let Some(Expression::Word(name)) = items.first() {
+                if let Some(encoded) = facts.effect_callable_values.get(name) {
+                    if let Ok(parsed) = crate::parser::build(encoded) {
+                        let resolved = single_built_expression(&parsed);
+                        if resolved.to_lisp() != name.as_str() {
+                            if let Expression::Apply(lambda) = &resolved {
+                                if matches!(lambda.first(), Some(Expression::Word(op)) if op == "lambda")
+                                    && items.len().saturating_sub(1)
+                                        < lambda.len().saturating_sub(2)
+                                {
+                                    // Preserve the original spelling of a
+                                    // partial application. `contract_call_parts`
+                                    // can later flatten it together with the
+                                    // remaining arguments at its call site.
+                                    return Some(value.clone());
+                                }
+                            }
+                            let mut call = vec![resolved.clone()];
+                            call.extend(items.iter().skip(1).cloned());
+                            return transparent_effect_callable_value(
+                                &Expression::Apply(call),
+                                facts,
+                                depth + 1,
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some(Expression::Apply(lambda)) = items.first() {
+                if matches!(lambda.first(), Some(Expression::Word(op)) if op == "lambda")
+                    && lambda.len() >= 2
+                {
+                    let parameters = &lambda[1..lambda.len() - 1];
+                    let arguments = &items[1..];
+                    if arguments.len() < parameters.len() {
+                        return Some(value.clone());
+                    }
+                    if parameters.len() == arguments.len() {
+                        let substitutions: HashMap<&str, &Expression> = parameters
+                            .iter()
+                            .filter_map(word)
+                            .zip(arguments.iter())
+                            .collect();
+                        if substitutions.len() == parameters.len() {
+                            let result = substitute_predicate_body(
+                                lambda.last().expect("lambda has a body"),
+                                &substitutions,
+                            );
+                            return transparent_effect_callable_value(&result, facts, depth + 1);
+                        }
+                    }
+                }
+            }
+            if let [Expression::Word(projection), tuple] = items.as_slice() {
+                let field = match projection.as_str() {
+                    "fst" => Some(0),
+                    "snd" => Some(1),
+                    _ => None,
+                };
+                if let Some(field) = field {
+                    let value = immutable_tuple_field(tuple, field, facts, 0)?;
+                    return transparent_effect_callable_value(&value, facts, depth + 1);
+                }
+            }
+            if matches!(items.first(), Some(Expression::Word(op)) if op == "if") && items.len() >= 3
+            {
+                return match predicate_truth(&items[1], facts, 0) {
+                    Some(true) => transparent_effect_callable_value(&items[2], facts, depth + 1),
+                    Some(false) => items.get(3).and_then(|otherwise| {
+                        transparent_effect_callable_value(otherwise, facts, depth + 1)
+                    }),
+                    // An unknown choice is safe to retain only when both
+                    // branches are the same callable value for *contract*
+                    // reasoning. Effects are different: either callable may
+                    // run, so retain the conditional and invalidate the
+                    // union of its possible mutations at invocation time.
+                    None => {
+                        items.get(3)?;
+                        Some(value.clone())
+                    }
+                };
+            }
+
+            let (function, arguments) = contract_call_parts(&items[0], &items[1..], facts)?;
+            let function = resolved_callable_name(&function, facts);
+            let summary = facts.callback_effect_summaries.get(&function)?;
+            if arguments.len() < summary.params.len() {
+                return Some(value.clone());
+            }
+            if arguments.len() != summary.params.len() {
+                return None;
+            }
+            let substitutions: HashMap<&str, &Expression> = summary
+                .params
+                .iter()
+                .map(String::as_str)
+                .zip(arguments.iter())
+                .collect();
+            let result = substitute_predicate_body(&summary.body, &substitutions);
+            transparent_effect_callable_value(&result, facts, depth + 1)
+        }
+        _ => None,
+    }
+}
+
+/// Retain effect-only callable provenance only when the value can actually
+/// carry an effect.  Keeping every pure recursive lambda here would make a
+/// later ordinary call re-expand its recursive body solely for effects.
+fn effect_callable_value_may_mutate(
+    value: &Expression,
+    facts: &AbstractState,
+    depth: usize,
+) -> bool {
+    if depth >= 16 {
+        return true;
+    }
+    if contains_mutation(value) {
+        return true;
+    }
+    match value {
+        Expression::Word(name) => {
+            if facts.effect_callable_values.contains_key(name) {
+                return true;
+            }
+            let name = resolved_callable_name(name, facts);
+            facts
+                .callback_effect_summaries
+                .get(&name)
+                .is_some_and(|summary| {
+                    contains_mutation(&summary.body) || callback_summary_invokes_parameter(summary)
+                })
+        }
+        Expression::Apply(items) if !items.is_empty() => {
+            if matches!(items.first(), Some(Expression::Word(op)) if op == "if") {
+                return items
+                    .iter()
+                    .skip(2)
+                    .any(|branch| effect_callable_value_may_mutate(branch, facts, depth + 1));
+            }
+            let Some((function, _)) = contract_call_parts(&items[0], &items[1..], facts) else {
+                return false;
+            };
+            let function = resolved_callable_name(&function, facts);
+            facts
+                .callback_effect_summaries
+                .get(&function)
+                .is_some_and(|summary| {
+                    contains_mutation(&summary.body) || callback_summary_invokes_parameter(summary)
+                })
+        }
+        _ => false,
+    }
+}
+
 /// A callback can mutate a vector captured from its enclosing scope.  The
 /// callback body is checked against a clone above, which is right for finding
 /// errors *inside* it, but its effects must also reach the state after an
@@ -2774,6 +2967,100 @@ fn invalidate_captured_callback_mutations(
             return;
         }
 
+        // An immutable local can retain an effectful function value returned
+        // by a factory, selected branch, tuple field, or partial application.
+        // Rebuild the call with that value before inspecting effects.
+        if let Some(Expression::Word(name)) = items.first() {
+            if let Some(encoded) = facts.effect_callable_values.get(name).cloned() {
+                // A returned recursive function value can point back to its
+                // own lambda. Resolve it once for effects, then leave a
+                // recursive re-entry opaque rather than exhausting the Rust
+                // stack while looking for a mutation that was already seen.
+                let marker = format!("effect-value:{name}");
+                if visited_functions.insert(marker.clone()) {
+                    if let Ok(parsed) = crate::parser::build(&encoded) {
+                        let mut rewritten = vec![single_built_expression(&parsed).clone()];
+                        rewritten.extend(items.iter().skip(1).cloned());
+                        visit_expression(
+                            &Expression::Apply(rewritten),
+                            bound,
+                            facts,
+                            visited_functions,
+                            mutated,
+                        );
+                        visited_functions.remove(&marker);
+                        return;
+                    }
+                    visited_functions.remove(&marker);
+                }
+            }
+        }
+
+        // Applying a recovered closure executes its body with the supplied
+        // arguments. This effect-only expansion never makes the closure a
+        // transparent pure value for contracts.
+        if let Some(Expression::Apply(lambda)) = items.first() {
+            if matches!(lambda.first(), Some(Expression::Word(op)) if op == "lambda")
+                && lambda.len() >= 2
+            {
+                let parameters = &lambda[1..lambda.len() - 1];
+                let arguments = &items[1..];
+                if parameters.len() == arguments.len() {
+                    let substitutions: HashMap<&str, &Expression> = parameters
+                        .iter()
+                        .filter_map(word)
+                        .zip(arguments.iter())
+                        .collect();
+                    if substitutions.len() == parameters.len() {
+                        let expanded = substitute_predicate_body(
+                            lambda.last().expect("lambda has a body"),
+                            &substitutions,
+                        );
+                        visit_expression(&expanded, bound, facts, visited_functions, mutated);
+                        return;
+                    }
+                }
+            }
+        }
+
+        // A dynamically selected function value may invoke either branch.
+        // We never use this to establish a positive fact, but must visit both
+        // possibilities so either branch's mutation invalidates the caller.
+        if let Some(Expression::Apply(choice)) = items.first() {
+            if matches!(choice.first(), Some(Expression::Word(op)) if op == "if")
+                && choice.len() >= 3
+            {
+                let arguments = &items[1..];
+                let truth = predicate_truth(&choice[1], facts, 0);
+                let mut invoke_branch = |branch: &Expression| {
+                    let mut call = vec![branch.clone()];
+                    call.extend(arguments.iter().cloned());
+                    visit_expression(
+                        &Expression::Apply(call),
+                        bound,
+                        facts,
+                        visited_functions,
+                        mutated,
+                    );
+                };
+                match truth {
+                    Some(true) => invoke_branch(&choice[2]),
+                    Some(false) => {
+                        if let Some(otherwise) = choice.get(3) {
+                            invoke_branch(otherwise);
+                        }
+                    }
+                    None => {
+                        invoke_branch(&choice[2]);
+                        if let Some(otherwise) = choice.get(3) {
+                            invoke_branch(otherwise);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+
         // A nested lambda is a value. Its body does not run merely because
         // the outer callback ran, so only visit it when it is itself the
         // callback entry point (handled by `visit_callback` below).
@@ -2787,6 +3074,35 @@ fn invalidate_captured_callback_mutations(
             };
             if !bound.contains(vector) {
                 invalidate(vector, effect, facts, mutated);
+            }
+        }
+
+        // A higher-order wrapper may invoke a callback supplied as one of
+        // its arguments. Expand only the effect summary, after substituting
+        // the actual arguments, so `(invoke clear value)` exposes the
+        // callback's mutation without treating ordinary call results as
+        // transparent values. The marker is separate from the word-level
+        // recursion guard because a wrapper and its returned closure may
+        // legitimately share a name.
+        if call_effects(items, facts).is_empty() {
+            if let Some((function, arguments)) = contract_call_parts(&items[0], &items[1..], facts)
+            {
+                let function = resolved_callable_name(&function, facts);
+                if let Some(summary) = facts.callback_effect_summaries.get(&function).cloned() {
+                    if summary.params.len() == arguments.len()
+                        && visited_functions.insert(format!("call:{function}"))
+                    {
+                        let substitutions: HashMap<&str, &Expression> = summary
+                            .params
+                            .iter()
+                            .map(String::as_str)
+                            .zip(arguments.iter())
+                            .collect();
+                        let expanded = substitute_predicate_body(&summary.body, &substitutions);
+                        visit_expression(&expanded, bound, facts, visited_functions, mutated);
+                        return;
+                    }
+                }
             }
         }
 
@@ -2841,8 +3157,29 @@ fn invalidate_captured_callback_mutations(
         visited_functions: &mut HashSet<String>,
         mutated: &mut HashSet<String>,
     ) {
+        if let Some(resolved) = transparent_effect_callable_value(callback, facts, 0) {
+            if resolved.to_lisp() != callback.to_lisp() {
+                visit_callback(&resolved, facts, visited_functions, mutated);
+                return;
+            }
+        }
         match callback {
             Expression::Word(name) => {
+                if let Some(encoded) = facts.effect_callable_values.get(name).cloned() {
+                    let marker = format!("effect-value:{name}");
+                    if visited_functions.insert(marker.clone()) {
+                        if let Ok(parsed) = crate::parser::build(&encoded) {
+                            visit_callback(
+                                single_built_expression(&parsed),
+                                facts,
+                                visited_functions,
+                                mutated,
+                            );
+                        }
+                        visited_functions.remove(&marker);
+                    }
+                    return;
+                }
                 if let Some(alias) = facts.callable_aliases.get(name).cloned() {
                     if let Ok(parsed) = crate::parser::build(&alias) {
                         visit_callback(
@@ -2863,9 +3200,31 @@ fn invalidate_captured_callback_mutations(
                 let mut bound: HashSet<String> = summary.params.into_iter().collect();
                 visit_expression(&summary.body, &mut bound, facts, visited_functions, mutated);
             }
+            Expression::Apply(choice)
+                if matches!(choice.first(), Some(Expression::Word(op)) if op == "if")
+                    && choice.len() >= 3 =>
+            {
+                // A conditional function value is not itself an invocation,
+                // but its eventual call may select either closure. Inspect
+                // every feasible branch and union their effects.
+                match predicate_truth(&choice[1], facts, 0) {
+                    Some(true) => visit_callback(&choice[2], facts, visited_functions, mutated),
+                    Some(false) => {
+                        if let Some(otherwise) = choice.get(3) {
+                            visit_callback(otherwise, facts, visited_functions, mutated);
+                        }
+                    }
+                    None => {
+                        visit_callback(&choice[2], facts, visited_functions, mutated);
+                        if let Some(otherwise) = choice.get(3) {
+                            visit_callback(otherwise, facts, visited_functions, mutated);
+                        }
+                    }
+                }
+            }
             Expression::Apply(lambda)
                 if matches!(lambda.first(), Some(Expression::Word(op)) if op == "lambda")
-                    && lambda.len() >= 3 =>
+                    && lambda.len() >= 2 =>
             {
                 let mut bound: HashSet<String> = lambda[1..lambda.len() - 1]
                     .iter()
@@ -4404,7 +4763,8 @@ fn contract_consequent_for_true_result(
         let Expression::Apply(not) = term else {
             continue;
         };
-        if matches!(not.as_slice(), [Expression::Word(op), value] if op == "not" && value.to_lisp() == result.to_lisp()) {
+        if matches!(not.as_slice(), [Expression::Word(op), value] if op == "not" && value.to_lisp() == result.to_lisp())
+        {
             return terms.get(1 - index).cloned();
         }
     }
@@ -4745,6 +5105,59 @@ fn known_callable_may_mutate_captured_state(callee: &Expression, facts: &Abstrac
         .callback_effect_summaries
         .get(&name)
         .is_some_and(|summary| contains_mutation(&summary.body))
+}
+
+/// Effect expansion is intentionally opt-in.  Walking every ordinary call as
+/// if it were an effectful callback both duplicates analysis of recursive
+/// functions and can recurse indefinitely through their summaries.  A call
+/// needs the extra walk only when its own body mutates, when it applies one of
+/// its parameters (a generic higher-order forwarder), or when the callee is a
+/// recovered function value whose effects are not otherwise visible.
+fn callback_summary_invokes_parameter(summary: &ValueSummary) -> bool {
+    fn visits_parameter_call(expression: &Expression, parameters: &HashSet<&str>) -> bool {
+        match expression {
+            Expression::Apply(items) => {
+                items
+                    .first()
+                    .and_then(word)
+                    .is_some_and(|name| parameters.contains(name))
+                    || items
+                        .iter()
+                        .any(|item| visits_parameter_call(item, parameters))
+            }
+            _ => false,
+        }
+    }
+
+    let parameters: HashSet<&str> = summary.params.iter().map(String::as_str).collect();
+    visits_parameter_call(&summary.body, &parameters)
+}
+
+fn call_may_carry_higher_order_effects(items: &[Expression], facts: &AbstractState) -> bool {
+    let Some(callee) = items.first() else {
+        return false;
+    };
+    if let Some(name) = word(callee) {
+        if facts.effect_callable_values.contains_key(name) {
+            return true;
+        }
+        let name = resolved_callable_name(name, facts);
+        return facts
+            .callback_effect_summaries
+            .get(&name)
+            .is_some_and(|summary| {
+                contains_mutation(&summary.body)
+                    || (callback_summary_invokes_parameter(summary)
+                        && items
+                            .iter()
+                            .skip(1)
+                            .any(|argument| effect_callable_value_may_mutate(argument, facts, 0)))
+            });
+    }
+    // A lambda, conditional choice, tuple projection, or partial expression
+    // can itself be an effectful function value.  These are uncommon and the
+    // bounded effect walker handles them conservatively.
+    matches!(callee, Expression::Apply(_))
 }
 
 fn apply_table_mutation(items: &[Expression], facts: &mut AbstractState) {
@@ -5135,6 +5548,7 @@ fn assign_abstract_scalar(name: &str, value: &Expression, facts: &mut AbstractSt
     facts.boolean_conditions.remove(name);
     facts.boolean_condition_dependencies.remove(name);
     facts.callable_aliases.remove(name);
+    facts.effect_callable_values.remove(name);
     facts.mutable_bindings.remove(name);
     facts
         .leq_pairs
@@ -5207,6 +5621,7 @@ fn forget_lambda_parameter(expr: &Expression, facts: &mut AbstractState) {
             facts.boolean_conditions.remove(name);
             facts.boolean_condition_dependencies.remove(name);
             facts.callable_aliases.remove(name);
+            facts.effect_callable_values.remove(name);
             facts.mutable_bindings.remove(name);
             facts
                 .known_table_keys
@@ -5254,6 +5669,7 @@ fn forget_local_name(name: &str, facts: &mut AbstractState) {
     facts.boolean_conditions.remove(name);
     facts.boolean_condition_dependencies.remove(name);
     facts.callable_aliases.remove(name);
+    facts.effect_callable_values.remove(name);
     facts.mutable_bindings.remove(name);
     facts
         .leq_pairs
@@ -8173,6 +8589,7 @@ fn validate_lambda_with_contract(
         scalar_aliases: facts.scalar_aliases.clone(),
         boolean_constants: facts.boolean_constants.clone(),
         callable_aliases: facts.callable_aliases.clone(),
+        effect_callable_values: facts.effect_callable_values.clone(),
         partial_contract_aliases: facts.partial_contract_aliases.clone(),
         collection_refiners: facts.collection_refiners.clone(),
         mutable_bindings: facts.mutable_bindings.clone(),
@@ -8449,38 +8866,6 @@ fn contract_call_parts(
     None
 }
 
-/// Recover a callable identity from an immutable value expression.  Besides a
-/// direct function word, a non-recursive value summary may return a function
-/// value after its parameters have been supplied.  Keeping that identity is
-/// essential: otherwise a precondition disappears through the perfectly
-/// ordinary `(let f (choose))` form.
-///
-/// This deliberately handles only a fully saturated, side-effect-free value
-/// summary.  Unknown returned values remain unknown rather than acquiring a
-/// contract they may not actually carry.
-fn callable_alias_from_value(value: &Expression, facts: &AbstractState) -> Option<String> {
-    match value {
-        Expression::Word(_) => Some(value.to_lisp()),
-        Expression::Apply(items) if !items.is_empty() => {
-            let (function, arguments) = contract_call_parts(&items[0], &items[1..], facts)?;
-            let function = resolved_callable_name(&function, facts);
-            let summary = facts.value_summaries.get(&function)?;
-            if summary.params.len() != arguments.len() {
-                return None;
-            }
-            let substitutions: HashMap<&str, &Expression> = summary
-                .params
-                .iter()
-                .map(String::as_str)
-                .zip(arguments.iter())
-                .collect();
-            let result = substitute_predicate_body(&summary.body, &substitutions);
-            callable_alias_from_value(&result, facts)
-        }
-        _ => None,
-    }
-}
-
 /// Recover an immutable tuple field when the tuple value is written directly
 /// or retained through an immutable local.  This is value provenance, not a
 /// fact about `fst` or `snd`: the same helper is used before deciding whether
@@ -8505,11 +8890,91 @@ fn immutable_tuple_field(
             let parsed = crate::parser::build(encoded).ok()?;
             immutable_tuple_field(single_built_expression(&parsed), field, facts, depth + 1)
         }
-        Expression::Apply(items)
-            if matches!(items.first(), Some(Expression::Word(op)) if op == "tuple") =>
-        {
+        Expression::Apply(items) if matches!(items.first(), Some(Expression::Word(op)) if op == "tuple") => {
             items.get(field + 1).cloned()
         }
+        _ => None,
+    }
+}
+
+/// Recover a callable value through transparent immutable structure.  The
+/// result intentionally remains an expression rather than only a name: a
+/// partial application such as `(at 1)` carries a captured argument that must
+/// be restored when its eventual call is checked.
+///
+/// This is limited to pure value summaries, known conditional branches, and
+/// tuple projections. Unknown values remain opaque rather than acquiring a
+/// contract they may not actually carry.
+fn transparent_callable_value(
+    value: &Expression,
+    facts: &AbstractState,
+    depth: usize,
+) -> Option<Expression> {
+    if depth >= 16 {
+        return None;
+    }
+    match value {
+        Expression::Word(_) => Some(value.clone()),
+        Expression::Apply(items) if !items.is_empty() => {
+            if let [Expression::Word(projection), tuple] = items.as_slice() {
+                if let Some(field) = match projection.as_str() {
+                    "fst" => Some(0),
+                    "snd" => Some(1),
+                    _ => None,
+                } {
+                    let value = immutable_tuple_field(tuple, field, facts, 0)?;
+                    return transparent_callable_value(&value, facts, depth + 1);
+                }
+            }
+            if matches!(items.first(), Some(Expression::Word(op)) if op == "if") && items.len() >= 3
+            {
+                return match predicate_truth(&items[1], facts, 0) {
+                    Some(true) => transparent_callable_value(&items[2], facts, depth + 1),
+                    Some(false) => items.get(3).and_then(|otherwise| {
+                        transparent_callable_value(otherwise, facts, depth + 1)
+                    }),
+                    None => {
+                        let otherwise = items.get(3)?;
+                        (items[2].to_lisp() == otherwise.to_lisp())
+                            .then(|| transparent_callable_value(&items[2], facts, depth + 1))
+                            .flatten()
+                    }
+                };
+            }
+
+            let (function, arguments) = contract_call_parts(&items[0], &items[1..], facts)?;
+            let function = resolved_callable_name(&function, facts);
+            if facts
+                .contracts
+                .get(&function)
+                .is_some_and(|contract| arguments.len() < contract.params.len())
+                || facts
+                    .value_summaries
+                    .get(&function)
+                    .is_some_and(|summary| arguments.len() < summary.params.len())
+            {
+                return Some(value.clone());
+            }
+            let summary = facts.value_summaries.get(&function)?;
+            if summary.params.len() != arguments.len() {
+                return None;
+            }
+            let substitutions: HashMap<&str, &Expression> = summary
+                .params
+                .iter()
+                .map(String::as_str)
+                .zip(arguments.iter())
+                .collect();
+            let result = substitute_predicate_body(&summary.body, &substitutions);
+            transparent_callable_value(&result, facts, depth + 1)
+        }
+        _ => None,
+    }
+}
+
+fn callable_alias_from_value(value: &Expression, facts: &AbstractState) -> Option<String> {
+    match transparent_callable_value(value, facts, 0)? {
+        Expression::Word(name) => Some(name),
         _ => None,
     }
 }
@@ -8524,13 +8989,14 @@ fn reference_alias_from_value(value: &Expression, facts: &AbstractState) -> Opti
         Expression::Word(_) => Some(canonical_access(value, facts)),
         Expression::Apply(items) if !items.is_empty() => {
             if let [Expression::Word(projection), tuple] = items.as_slice() {
-                let field = match projection.as_str() {
+                if let Some(field) = match projection.as_str() {
                     "fst" => Some(0),
                     "snd" => Some(1),
                     _ => None,
-                }?;
-                let value = immutable_tuple_field(tuple, field, facts, 0)?;
-                return reference_alias_from_value(&value, facts);
+                } {
+                    let value = immutable_tuple_field(tuple, field, facts, 0)?;
+                    return reference_alias_from_value(&value, facts);
+                }
             }
             if matches!(items.first(), Some(Expression::Word(op)) if op == "if") && items.len() >= 3
             {
@@ -8580,12 +9046,13 @@ fn possible_reference_aliases_from_value(
             sources
         }
         Expression::Apply(items) if !items.is_empty() => {
-            if matches!(items.first(), Some(Expression::Word(op)) if op == "if")
-                && items.len() >= 3
+            if matches!(items.first(), Some(Expression::Word(op)) if op == "if") && items.len() >= 3
             {
                 let mut sources = HashSet::new();
                 match predicate_truth(&items[1], facts, 0) {
-                    Some(true) => sources.extend(possible_reference_aliases_from_value(&items[2], facts)),
+                    Some(true) => {
+                        sources.extend(possible_reference_aliases_from_value(&items[2], facts))
+                    }
                     Some(false) => {
                         if let Some(otherwise) = items.get(3) {
                             sources.extend(possible_reference_aliases_from_value(otherwise, facts));
@@ -9413,6 +9880,7 @@ fn validate_static_bounds_expr(
                 scalar_aliases: facts.scalar_aliases.clone(),
                 boolean_constants: facts.boolean_constants.clone(),
                 callable_aliases: facts.callable_aliases.clone(),
+                effect_callable_values: facts.effect_callable_values.clone(),
                 partial_contract_aliases: facts.partial_contract_aliases.clone(),
                 collection_refiners: facts.collection_refiners.clone(),
                 mutable_bindings: facts.mutable_bindings.clone(),
@@ -9606,12 +10074,21 @@ fn validate_static_bounds_expr(
                 // needed independently of user-call expansion: mutations
                 // through `(let clear empty!)` must invalidate bounds facts
                 // even in the proof-only lowering pass.
-                let callable_alias = (op == "let")
-                    .then(|| callable_alias_from_value(&items[2], facts))
+                let callable_value = (op == "let")
+                    .then(|| transparent_callable_value(&items[2], facts, 0))
                     .flatten();
-                let partial_contract_alias = (op == "let"
-                    && is_partial_contract_application(&items[2], facts))
-                .then(|| items[2].to_lisp());
+                let callable_alias = callable_value
+                    .as_ref()
+                    .and_then(|value| callable_alias_from_value(value, facts));
+                let partial_contract_alias = callable_value
+                    .as_ref()
+                    .filter(|value| is_partial_contract_application(value, facts))
+                    .map(Expression::to_lisp);
+                let effect_callable_value = (op == "let")
+                    .then(|| transparent_effect_callable_value(&items[2], facts, 0))
+                    .flatten()
+                    .filter(|value| effect_callable_value_may_mutate(value, facts, 0))
+                    .map(|value| value.to_lisp());
                 let alias = reference_alias_from_value(&items[2], facts).or_else(|| match &items[2] {
                     Expression::Word(_) => Some(canonical_access(&items[2], facts)),
                     Expression::Apply(rhs) if matches!(rhs.first(), Some(Expression::Word(op)) if op == "get") => {
@@ -9655,6 +10132,12 @@ fn validate_static_bounds_expr(
                 }
                 if let Some(callable_alias) = callable_alias {
                     facts.callable_aliases.insert(name.clone(), callable_alias);
+                }
+                facts.effect_callable_values.remove(name);
+                if let Some(value) = effect_callable_value {
+                    if value != *name {
+                        facts.effect_callable_values.insert(name.clone(), value);
+                    }
                 }
                 facts.partial_contract_aliases.remove(name);
                 if let Some(partial) = partial_contract_alias {
@@ -9847,7 +10330,9 @@ fn validate_static_bounds_expr(
             // checked.
             // A statically empty input invokes no callback, so it preserves
             // existing facts.
-            if vector_length_info(&items[2], facts).and_then(|info| info.exact) != Some(0) {
+            if facts.call_summaries_enabled
+                && vector_length_info(&items[2], facts).and_then(|info| info.exact) != Some(0)
+            {
                 let _ = invalidate_captured_callback_mutations(&items[1], facts);
             }
         }
@@ -9867,13 +10352,17 @@ fn validate_static_bounds_expr(
                 facts.boolean_conditions.clear();
                 facts.boolean_condition_dependencies.clear();
             }
-            if let Some(callee) = items.first() {
+            if !items.is_empty()
+                && facts.call_summaries_enabled
+                && call_may_carry_higher_order_effects(items, facts)
+            {
                 // The same effect walker used for eager higher-order
                 // callbacks also applies to an ordinary invocation of a
                 // closure that captures a collection.  Without this, an
                 // `(erase)` closure can empty `xs` while the caller retains
                 // the old bounds proof for `xs`.
-                let _ = invalidate_captured_callback_mutations(callee, facts);
+                let call = Expression::Apply(items.to_vec());
+                let _ = invalidate_captured_callback_mutations(&call, facts);
             }
             if !items.is_empty() {
                 // A contract is the function's complete safety boundary: its
@@ -11659,6 +12148,60 @@ mod tests {
     }
 
     #[test]
+    fn contracts_follow_transparent_function_values() {
+        let returned_partial = r#"
+            (do
+              (let in-bounds?
+                (lambda (i xs) (and (>= i 0) (< i (length xs)))))
+              (sig at
+                (Int -> [Int] -> Int)
+                (requires (in-bounds? i xs)))
+              (let at (lambda (i xs) (get i xs)))
+              (let make (lambda () (at 1)))
+              (let f (make))
+              (f []))
+        "#;
+        let conditional = r#"
+            (do
+              (let in-bounds?
+                (lambda (i xs) (and (>= i 0) (< i (length xs)))))
+              (sig at
+                (Int -> [Int] -> Int)
+                (requires (in-bounds? i xs)))
+              (let at (lambda (i xs) (get i xs)))
+              (let choose (lambda (flag) (if flag at at)))
+              (let f (choose true))
+              (f 2 []))
+        "#;
+        let tuple_projection = r#"
+            (do
+              (let in-bounds?
+                (lambda (i xs) (and (>= i 0) (< i (length xs)))))
+              (sig at
+                (Int -> [Int] -> Int)
+                (requires (in-bounds? i xs)))
+              (let at (lambda (i xs) (get i xs)))
+              (let pair {at 0})
+              (let f (fst pair))
+              (f 3 []))
+        "#;
+
+        for (source, forms) in [
+            (returned_partial, 6),
+            (conditional, 6),
+            (tuple_projection, 6),
+        ] {
+            let findings = diagnostics(source, forms);
+            assert!(
+                findings
+                    .iter()
+                    .any(|finding| finding.contains("precondition definitely false for `at`")),
+                "function-value contract was lost: {findings:#?}"
+            );
+        }
+    }
+
+    #[test]
     fn reflexive_postconditions_are_proved() {
         let source = r#"
             (do
@@ -12417,11 +12960,9 @@ mod tests {
         let direct_mutation = r#"
             (do (let xs [7]) (empty! xs) (get 0 xs))
         "#;
-        assert!(
-            analyze(direct_mutation, 3)
-                .expect_err("direct empty! must invalidate xs")
-                .contains("index not proven safe")
-        );
+        assert!(analyze(direct_mutation, 3)
+            .expect_err("direct empty! must invalidate xs")
+            .contains("index not proven safe"));
 
         let source = r#"
             (do
@@ -12435,8 +12976,8 @@ mod tests {
                       0)))
               (f true [7]))
         "#;
-        let error = analyze(source, 2)
-            .expect_err("a mutation through a possible alias must invalidate xs");
+        let error =
+            analyze(source, 2).expect_err("a mutation through a possible alias must invalidate xs");
         assert!(
             error.contains("index not proven safe"),
             "unknown conditional alias retained a stale proof: {error}"
@@ -14524,6 +15065,115 @@ mod tests {
             (get 1 xs)
         "#;
         assert_eq!(analyze(source, 5), Ok(()));
+    }
+
+    #[test]
+    fn higher_order_effects_follow_transparent_function_values() {
+        let returned = r#"
+            (let invoke (lambda (f value) (f value)))
+            (let xs [7])
+            (let make (lambda (collection) (lambda (unused) (empty! collection))))
+            (let callback (make xs))
+            (invoke callback 0)
+            (get 0 xs)
+        "#;
+        let tuple_projection = r#"
+            (let invoke (lambda (f value) (f value)))
+            (let xs [7])
+            (let pair {(lambda (unused) (empty! xs)) 0})
+            (let callback (fst pair))
+            (invoke callback 0)
+            (get 0 xs)
+        "#;
+        let known_selection = r#"
+            (let invoke (lambda (f value) (f value)))
+            (let xs [7])
+            (let choose
+              (lambda (flag)
+                (if flag
+                    (lambda (unused) (empty! xs))
+                    (lambda (unused) (empty! xs)))))
+            (let callback (choose true))
+            (invoke callback 0)
+            (get 0 xs)
+        "#;
+        let partial_argument_mutator = r#"
+            (let invoke (lambda (f value) (f value)))
+            (let xs [7])
+            (let clear-with (lambda (unused collection) (empty! collection)))
+            (let callback (clear-with 0))
+            (invoke callback xs)
+            (get 0 xs)
+        "#;
+        let unknown_selection = r#"
+            (let invoke (lambda (f value) (f value)))
+            (let run
+              (lambda (flag)
+                (let xs [7])
+                (let choose
+                  (lambda (selected)
+                    (if selected
+                        (lambda (unused) (empty! xs))
+                        (lambda (unused) (empty! [0])))))
+                (let callback (choose flag))
+                (invoke callback 0)
+                (get 0 xs)))
+            (run true)
+        "#;
+
+        for (name, source, forms) in [
+            ("returned", returned, 6),
+            ("tuple projection", tuple_projection, 6),
+            ("known selection", known_selection, 6),
+            ("partial argument", partial_argument_mutator, 6),
+            ("unknown selection", unknown_selection, 3),
+        ] {
+            let error = analyze(source, forms).expect_err(&format!(
+                "{name}: higher-order mutation must invalidate the affected collection"
+            ));
+            assert!(error.contains("index not proven safe"), "{name}: {error}");
+        }
+    }
+
+    #[test]
+    fn read_only_higher_order_callbacks_preserve_unrelated_bounds_facts() {
+        let source = r#"
+            (let invoke (lambda (f value) (f value)))
+            (let xs [7])
+            (let ys [8])
+            (let make (lambda (collection) (lambda (unused) (length collection))))
+            (let observe (make xs))
+            (invoke observe 0)
+            (get 0 xs)
+            (get 0 ys)
+        "#;
+        assert_eq!(analyze(source, 8), Ok(()));
+    }
+
+    #[test]
+    fn higher_order_mutation_does_not_discard_unrelated_collection_facts() {
+        let source = r#"
+            (let invoke (lambda (f value) (f value)))
+            (let xs [7])
+            (let ys [8])
+            (let clear (lambda (unused) (empty! xs)))
+            (invoke clear 0)
+            (get 0 xs)
+            (get 0 ys)
+        "#;
+        let findings = diagnostics(source, 7);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.contains("(get 0 xs)")),
+            "the mutated collection must lose its proof: {findings:#?}"
+        );
+        assert!(
+            !findings
+                .iter()
+                .any(|finding| finding.contains("(get 0 ys)")),
+            "unrelated collection facts must survive: {findings:#?}"
+        );
     }
 
     #[test]
