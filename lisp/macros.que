@@ -334,6 +334,42 @@
           (let (uq name) (uq value))
           (let* (uqs rest))))))
 
+(letmacro mut*
+  ((name value body)
+    (qq (block
+          (mut (uq name) (uq value))
+          (uq body))))
+  ((name value . rest)
+    (qq (block
+          (mut (uq name) (uq value))
+          (mut* (uqs rest))))))
+
+(letmacro alter*!
+  ((name value)
+    (qq (alter! (uq name) (uq value))))
+  ((name value . rest)
+    (qq (block
+          (alter! (uq name) (uq value))
+          (alter*! (uqs rest))))))
+
+(letmacro &mut*
+  ((name value body)
+    (qq (block
+          (&mut (uq name) (uq value))
+          (uq body))))
+  ((name value . rest)
+    (qq (block
+          (&mut (uq name) (uq value))
+          (&mut* (uqs rest))))))
+
+(letmacro &alter*!
+  ((name value)
+    (qq (&alter! (uq name) (uq value))))
+  ((name value . rest)
+    (qq (block
+          (&alter! (uq name) (uq value))
+          (&alter*! (uqs rest))))))
+
 (letmacro vector/default/items/static
   (lambda n x
     (if (= n 0)

@@ -1508,11 +1508,22 @@ fn refine_bounded_loop_updates(
 
 fn canonical_scalar(expr: &Expression, state: &AbstractState) -> String {
     match expr {
-        Expression::Word(name) => state
-            .scalar_aliases
-            .get(name)
-            .cloned()
-            .unwrap_or_else(|| name.clone()),
+        Expression::Word(name) => {
+            // Immutable scalar aliases may themselves point at an alias.
+            // Resolve the complete chain so relational facts for `(a b)` are
+            // recorded against the same operands as a later `(* a b)`.
+            // Cycles are not expected from immutable `let`s, but stop
+            // defensively rather than letting malformed summaries recurse.
+            let mut current = name.clone();
+            let mut seen = HashSet::new();
+            while seen.insert(current.clone()) {
+                let Some(next) = state.scalar_aliases.get(&current) else {
+                    break;
+                };
+                current = next.clone();
+            }
+            current
+        }
         Expression::Apply(items) => {
             let parts: Vec<String> = items
                 .iter()
@@ -4298,6 +4309,17 @@ fn state_for_branch(expr: &Expression, facts: &AbstractState, is_true: bool) -> 
             }
         }
     }
+    // A verified Boolean contract can refine the branch of a direct call just
+    // like an inline comparison.  This is deliberately based on the contract
+    // shape, not the callee name: a user-defined `(sig small? ... (ensures
+    // (or (not result) ...)))` and a library predicate use the same path.
+    if is_true {
+        if let Some(ensures) = verified_ensures_for_call(expr, expr, facts) {
+            if let Some(consequent) = contract_consequent_for_true_result(&ensures, expr) {
+                return state_for_branch(&consequent, facts, true);
+            }
+        }
+    }
     let mut next = facts.clone();
     if is_true {
         record_length_equality_fact(expr, &mut next);
@@ -4342,6 +4364,35 @@ fn state_for_branch(expr: &Expression, facts: &AbstractState, is_true: bool) -> 
     collect_table_guard_facts(expr, &mut next, is_true);
     collect_numeric_guard_facts(expr, &mut next, is_true, 0);
     next
+}
+
+/// Recover the ordinary logical consequence of a Boolean postcondition when
+/// its result is known to be true.  Contracts commonly spell an implication
+/// as `(or (not result) consequence)` because Calque has no dedicated
+/// implication syntax.  Keeping this operation structural makes it equally
+/// available to user code and the baked library.
+fn contract_consequent_for_true_result(
+    ensures: &Expression,
+    result: &Expression,
+) -> Option<Expression> {
+    let Expression::Apply(items) = ensures else {
+        return None;
+    };
+    let [Expression::Word(op), terms @ ..] = items.as_slice() else {
+        return None;
+    };
+    if op != "or" || terms.len() != 2 {
+        return None;
+    }
+    for (index, term) in terms.iter().enumerate() {
+        let Expression::Apply(not) = term else {
+            continue;
+        };
+        if matches!(not.as_slice(), [Expression::Word(op), value] if op == "not" && value.to_lisp() == result.to_lisp()) {
+            return terms.get(1 - index).cloned();
+        }
+    }
+    None
 }
 
 fn predicate_truth(
@@ -4472,6 +4523,30 @@ fn predicate_truth(
             (!unknown).then_some(true)
         }
         [Expression::Word(op), operands @ ..] if op == "or" => {
+            // A verified Boolean contract commonly encodes implication as
+            // `(or (not result) guarantee)`.  Once `result` is substituted
+            // with the implementation's Boolean expression, a contract whose
+            // guarantee is that same expression is a pure tautology.  Prove
+            // it structurally rather than relying on branch order or on a
+            // library-specific predicate name. Effectful expressions stay
+            // excluded: evaluating `p` and `(not p)` separately is not a
+            // logical proof when `p` can change state.
+            for (index, operand) in operands.iter().enumerate() {
+                let Expression::Apply(not) = operand else {
+                    continue;
+                };
+                let [Expression::Word(not_op), inner] = not.as_slice() else {
+                    continue;
+                };
+                if not_op == "not"
+                    && is_stable_contract_expression(inner)
+                    && operands.iter().enumerate().any(|(other_index, other)| {
+                        other_index != index && other.to_lisp() == inner.to_lisp()
+                    })
+                {
+                    return Some(true);
+                }
+            }
             let mut unknown = false;
             for operand in operands {
                 match predicate_truth(operand, facts, expansion_depth) {
@@ -4605,6 +4680,7 @@ fn is_stable_contract_expression(expr: &Expression) -> bool {
                     | "not"
                     | "and"
                     | "or"
+                    | "if"
                     | "~"
                     | "^"
                     | "|"
@@ -8670,6 +8746,20 @@ fn postcondition_proven_for_return(
     ensures: &Expression,
     facts: &AbstractState,
 ) -> bool {
+    // First try the contract against the complete returned expression.  This
+    // matters for ordinary Boolean predicates whose bodies are a `cond`/
+    // nested `if`: `(ensures (or (not result) predicate-body))` is a pure
+    // implication as a whole. Splitting the implementation into branches
+    // first loses that relationship and makes verification depend on branch
+    // ordering.
+    let direct_return = transparent_return_expression(body).unwrap_or_else(|| body.clone());
+    if is_stable_contract_expression(&direct_return) {
+        let substitutions = HashMap::from([("result", &direct_return)]);
+        let predicate = substitute_predicate_body(ensures, &substitutions);
+        if predicate_truth(&predicate, facts, 0) == Some(true) {
+            return true;
+        }
+    }
     // A postcondition may describe an operation with natural piecewise
     // behavior, such as a clipping operation that returns an empty vector
     // once its requested count exceeds the input length. Prove each contract
