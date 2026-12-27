@@ -2825,6 +2825,11 @@ fn effect_callable_value_may_mutate(
     if depth >= 16 {
         return true;
     }
+    if let Some(resolved) = transparent_effect_callable_value(value, facts, depth) {
+        if resolved.to_lisp() != value.to_lisp() {
+            return effect_callable_value_may_mutate(&resolved, facts, depth + 1);
+        }
+    }
     if contains_mutation(value) {
         return true;
     }
@@ -2838,10 +2843,37 @@ fn effect_callable_value_may_mutate(
                 .callback_effect_summaries
                 .get(&name)
                 .is_some_and(|summary| {
-                    contains_mutation(&summary.body) || callback_summary_invokes_parameter(summary)
+                    contains_mutation(&summary.body)
+                        || callback_summary_invokes_parameter(summary, facts)
                 })
         }
         Expression::Apply(items) if !items.is_empty() => {
+            if let [Expression::Word(projection), tuple] = items.as_slice() {
+                let field = match projection.as_str() {
+                    "fst" => Some(0),
+                    "snd" => Some(1),
+                    _ => None,
+                };
+                if let Some(field) = field {
+                    if let Some(projected) = immutable_tuple_field(tuple, field, facts, 0) {
+                        return effect_callable_value_may_mutate(&projected, facts, depth + 1);
+                    }
+                }
+            }
+            if matches!(items.first(), Some(Expression::Word(op)) if op == "lambda")
+                && items.len() >= 2
+            {
+                let summary = ValueSummary {
+                    params: items[1..items.len() - 1]
+                        .iter()
+                        .filter_map(word)
+                        .map(str::to_string)
+                        .collect(),
+                    body: items.last().expect("lambda has a body").clone(),
+                };
+                return contains_mutation(&summary.body)
+                    || callback_summary_invokes_parameter(&summary, facts);
+            }
             if matches!(items.first(), Some(Expression::Word(op)) if op == "if") {
                 return items
                     .iter()
@@ -2856,7 +2888,8 @@ fn effect_callable_value_may_mutate(
                 .callback_effect_summaries
                 .get(&function)
                 .is_some_and(|summary| {
-                    contains_mutation(&summary.body) || callback_summary_invokes_parameter(summary)
+                    contains_mutation(&summary.body)
+                        || callback_summary_invokes_parameter(summary, facts)
                 })
         }
         _ => false,
@@ -2965,6 +2998,25 @@ fn invalidate_captured_callback_mutations(
         };
         if items.is_empty() {
             return;
+        }
+
+        // A higher-order wrapper can receive a callable directly through a
+        // tuple projection or conditional expression, rather than a named
+        // local. Resolve just the callee here; resolving the whole call would
+        // instead try to model its ordinary result value.
+        if let Some(resolved) = transparent_effect_callable_value(&items[0], facts, 0) {
+            if resolved.to_lisp() != items[0].to_lisp() {
+                let mut rewritten = vec![resolved];
+                rewritten.extend(items.iter().skip(1).cloned());
+                visit_expression(
+                    &Expression::Apply(rewritten),
+                    bound,
+                    facts,
+                    visited_functions,
+                    mutated,
+                );
+                return;
+            }
         }
 
         // An immutable local can retain an effectful function value returned
@@ -5113,24 +5165,51 @@ fn known_callable_may_mutate_captured_state(callee: &Expression, facts: &Abstrac
 /// needs the extra walk only when its own body mutates, when it applies one of
 /// its parameters (a generic higher-order forwarder), or when the callee is a
 /// recovered function value whose effects are not otherwise visible.
-fn callback_summary_invokes_parameter(summary: &ValueSummary) -> bool {
-    fn visits_parameter_call(expression: &Expression, parameters: &HashSet<&str>) -> bool {
+fn callback_summary_invokes_parameter(summary: &ValueSummary, facts: &AbstractState) -> bool {
+    fn visits_parameter_call(
+        expression: &Expression,
+        parameters: &HashSet<&str>,
+        facts: &AbstractState,
+        visited: &mut HashSet<String>,
+    ) -> bool {
         match expression {
             Expression::Apply(items) => {
-                items
+                if items
                     .first()
                     .and_then(word)
                     .is_some_and(|name| parameters.contains(name))
-                    || items
-                        .iter()
-                        .any(|item| visits_parameter_call(item, parameters))
+                {
+                    return true;
+                }
+                if let Some(callee) = items.first().and_then(word) {
+                    let callee = resolved_callable_name(callee, facts);
+                    if visited.insert(callee.clone()) {
+                        if let Some(callee_summary) = facts.callback_effect_summaries.get(&callee) {
+                            if visits_parameter_call(
+                                &callee_summary.body,
+                                &callee_summary.params.iter().map(String::as_str).collect(),
+                                facts,
+                                visited,
+                            ) && items.iter().skip(1).any(|argument| {
+                                parameters
+                                    .iter()
+                                    .any(|parameter| expression_mentions_name(argument, parameter))
+                            }) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                items
+                    .iter()
+                    .any(|item| visits_parameter_call(item, parameters, facts, visited))
             }
             _ => false,
         }
     }
 
     let parameters: HashSet<&str> = summary.params.iter().map(String::as_str).collect();
-    visits_parameter_call(&summary.body, &parameters)
+    visits_parameter_call(&summary.body, &parameters, facts, &mut HashSet::new())
 }
 
 fn call_may_carry_higher_order_effects(items: &[Expression], facts: &AbstractState) -> bool {
@@ -5147,7 +5226,7 @@ fn call_may_carry_higher_order_effects(items: &[Expression], facts: &AbstractSta
             .get(&name)
             .is_some_and(|summary| {
                 contains_mutation(&summary.body)
-                    || (callback_summary_invokes_parameter(summary)
+                    || (callback_summary_invokes_parameter(summary, facts)
                         && items
                             .iter()
                             .skip(1)
@@ -5158,6 +5237,15 @@ fn call_may_carry_higher_order_effects(items: &[Expression], facts: &AbstractSta
     // can itself be an effectful function value.  These are uncommon and the
     // bounded effect walker handles them conservatively.
     matches!(callee, Expression::Apply(_))
+}
+
+fn may_be_callable_effect_argument(value: &Expression, facts: &AbstractState) -> bool {
+    if effect_callable_value_may_mutate(value, facts, 0) {
+        return true;
+    }
+    matches!(value, Expression::Apply(items)
+        if matches!(items.first(),
+            Some(Expression::Word(op)) if matches!(op.as_str(), "lambda" | "if" | "fst" | "snd")))
 }
 
 fn apply_table_mutation(items: &[Expression], facts: &mut AbstractState) {
@@ -10354,7 +10442,11 @@ fn validate_static_bounds_expr(
             }
             if !items.is_empty()
                 && facts.call_summaries_enabled
-                && call_may_carry_higher_order_effects(items, facts)
+                && (call_may_carry_higher_order_effects(items, facts)
+                    || items
+                        .iter()
+                        .skip(1)
+                        .any(|argument| may_be_callable_effect_argument(argument, facts)))
             {
                 // The same effect walker used for eager higher-order
                 // callbacks also applies to an ordinary invocation of a
@@ -15136,6 +15228,56 @@ mod tests {
     }
 
     #[test]
+    fn higher_order_effects_follow_nested_wrappers_and_inline_function_values() {
+        let forwarded = r#"
+            (let xs [7])
+            (let invoke (lambda (f) (f 0)))
+            (let forward (lambda (f) (invoke f)))
+            (forward (lambda (n) (empty! xs)))
+            (get 0 xs)
+        "#;
+        let inline_tuple = r#"
+            (let xs [7])
+            (let invoke (lambda (f) (f 0)))
+            (let pair {(lambda (n) (empty! xs)) 0})
+            (invoke (fst pair))
+            (get 0 xs)
+        "#;
+        let named_tuple = r#"
+            (let xs [7])
+            (let invoke (lambda (f) (f 0)))
+            (let callback (lambda (n) (empty! xs)))
+            (let pair {callback 0})
+            (invoke (fst pair))
+            (get 0 xs)
+        "#;
+        let unknown_choice = r#"
+            (let probe (lambda (flag)
+              (let xs [7])
+              (let ys [8])
+              (let invoke (lambda (f) (f 0)))
+              (let callback
+                (if flag
+                  (lambda (n) (empty! xs))
+                  (lambda (n) (empty! ys))))
+              (invoke callback)
+              (get 0 xs)))
+            (probe true)
+        "#;
+        for (name, source, forms) in [
+            ("nested forwarding", forwarded, 5),
+            ("inline tuple field", inline_tuple, 5),
+            ("named tuple field", named_tuple, 6),
+            ("unknown callable choice", unknown_choice, 2),
+        ] {
+            let error = analyze(source, forms).expect_err(&format!(
+                "{name}: callback mutation must invalidate its capture"
+            ));
+            assert!(error.contains("index not proven safe"), "{name}: {error}");
+        }
+    }
+
+    #[test]
     fn read_only_higher_order_callbacks_preserve_unrelated_bounds_facts() {
         let source = r#"
             (let invoke (lambda (f value) (f value)))
@@ -15148,6 +15290,22 @@ mod tests {
             (get 0 ys)
         "#;
         assert_eq!(analyze(source, 8), Ok(()));
+    }
+
+    #[test]
+    fn pure_higher_order_values_do_not_activate_mutation_invalidation() {
+        // This is the isolation boundary for the effect analysis: callable
+        // provenance flows through a higher-order wrapper, but a read-only
+        // callback must not discard facts about its capture.
+        let source = r#"
+            (let invoke (lambda (f) (f 0)))
+            (let xs [10 20 30])
+            (let observe (lambda (n) (length xs)))
+            (let forward (lambda (f) (invoke f)))
+            (forward observe)
+            (get 2 xs)
+        "#;
+        assert_eq!(analyze(source, 6), Ok(()));
     }
 
     #[test]
