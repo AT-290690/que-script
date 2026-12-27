@@ -1788,6 +1788,94 @@ fn affine_expression(expr: &Expression, state: &AbstractState) -> Option<(Affine
                     collect(left, state, scale, terms, constant, depth + 1)?;
                     collect(right, state, -scale, terms, constant, depth + 1)
                 }
+                [Expression::Word(op), vector] if op == "length" => {
+                    // Length is an affine quantity for the core structural
+                    // constructors.  Keeping this normalization here makes
+                    // recursive contracts compose through ordinary `cons`
+                    // and `cdr`, rather than teaching the postcondition
+                    // prover about a particular recursive function.
+                    if let Some(length) = literal_vector_length(vector) {
+                        let length = i64::try_from(length).ok()?;
+                        *constant = constant.checked_add(scale.checked_mul(length)?)?;
+                        return Some(());
+                    }
+                    if let Expression::Apply(parts) = vector {
+                        match parts.as_slice() {
+                            [Expression::Word(cons), left, right] if cons == "cons" => {
+                                let left_length = Expression::Apply(vec![
+                                    Expression::Word("length".to_string()),
+                                    left.clone(),
+                                ]);
+                                let right_length = Expression::Apply(vec![
+                                    Expression::Word("length".to_string()),
+                                    right.clone(),
+                                ]);
+                                collect(
+                                    &left_length,
+                                    state,
+                                    scale,
+                                    terms,
+                                    constant,
+                                    depth + 1,
+                                )?;
+                                return collect(
+                                    &right_length,
+                                    state,
+                                    scale,
+                                    terms,
+                                    constant,
+                                    depth + 1,
+                                );
+                            }
+                            [Expression::Word(cdr), Expression::Int(1), input]
+                                if cdr == "cdr"
+                                    && vector_length_info(input, state)
+                                        .is_some_and(|info| info.minimum > 0) =>
+                            {
+                                let input_length = Expression::Apply(vec![
+                                    Expression::Word("length".to_string()),
+                                    input.clone(),
+                                ]);
+                                collect(
+                                    &input_length,
+                                    state,
+                                    scale,
+                                    terms,
+                                    constant,
+                                    depth + 1,
+                                )?;
+                                *constant = constant.checked_sub(scale)?;
+                                return Some(());
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(ensures) = verified_ensures_for_call(vector, vector, state) {
+                        if let Some(other) = contract_length_equality_other_side(
+                            &ensures,
+                            vector,
+                            state,
+                        ) {
+                            if canonical_access(other, state) != canonical_access(vector, state) {
+                                let other_length = Expression::Apply(vec![
+                                    Expression::Word("length".to_string()),
+                                    other.clone(),
+                                ]);
+                                return collect(
+                                    &other_length,
+                                    state,
+                                    scale,
+                                    terms,
+                                    constant,
+                                    depth + 1,
+                                );
+                            }
+                        }
+                    }
+                    let atom = canonical_scalar(expr, state);
+                    *terms.entry(atom).or_default() += scale;
+                    Some(())
+                }
                 _ => {
                     let atom = canonical_scalar(expr, state);
                     *terms.entry(atom).or_default() += scale;
@@ -4705,6 +4793,25 @@ fn record_length_equality_fact(expr: &Expression, facts: &mut AbstractState) {
     if op != "=" {
         return;
     }
+    // Equality with a concrete non-negative integer fixes the collection
+    // length exactly.  This is the base-case counterpart to symbolic
+    // length-to-length equalities below and lets an ordinary `(= (length xs)
+    // 0)` recursive guard establish the empty branch without requiring a
+    // library predicate.
+    let record_exact_length = |vector: &Expression, value: &Expression, facts: &mut AbstractState| {
+        let Some(length) = integer_constant(value, facts).and_then(|value| usize::try_from(value).ok()) else {
+            return;
+        };
+        let key = canonical_access(vector, facts);
+        facts.fixed_lengths.insert(key.clone(), length);
+        facts.minimum_lengths.insert(key, length);
+    };
+    if let Some(vector) = length_argument_expression(left) {
+        record_exact_length(vector, right, facts);
+    }
+    if let Some(vector) = length_argument_expression(right) {
+        record_exact_length(vector, left, facts);
+    }
     let (Some(left), Some(right)) = (
         length_argument_expression(left),
         length_argument_expression(right),
@@ -4888,7 +4995,15 @@ fn predicate_truth(
             let Expression::Apply(right) = right else {
                 unreachable!()
             };
-            lengths_known_equal(&left[1], &right[1], facts).then_some(true)
+            let left_length =
+                Expression::Apply(vec![Expression::Word("length".to_string()), left[1].clone()]);
+            let right_length =
+                Expression::Apply(vec![Expression::Word("length".to_string()), right[1].clone()]);
+            let affine_equal = matches!(
+                (affine_expression(&left_length, facts), affine_expression(&right_length, facts)),
+                (Some(left), Some(right)) if left == right
+            );
+            (lengths_known_equal(&left[1], &right[1], facts) || affine_equal).then_some(true)
         }
         // A parameter is stable for the duration of a single call.  The same
         // is true for expressions built exclusively from non-mutating core
@@ -8773,6 +8888,38 @@ fn validate_lambda_with_contract(
     ensures_proven
 }
 
+/// A recursive postcondition is an induction hypothesis, never an ordinary
+/// assumption.  It becomes available only while checking the recursive body,
+/// only when the existing termination analysis has already established a
+/// decreasing measure for this exact definition.  The normal contract-call
+/// checker still verifies every recursive call's precondition independently.
+fn recursive_contract_may_use_induction_hypothesis(
+    definition: &Expression,
+    function: &str,
+    facts: &AbstractState,
+) -> bool {
+    if !facts.call_summaries_enabled
+        || !facts
+            .contracts
+            .get(function)
+            .is_some_and(|contract| contract.ensures.is_some())
+    {
+        return false;
+    }
+    let recursive_enum_fields = infer_recursive_enum_fields(&[definition]);
+    let mut findings = Vec::new();
+    collect_termination_findings(
+        definition,
+        &facts.structural_summaries,
+        &recursive_enum_fields,
+        facts,
+        &mut findings,
+    );
+    findings.iter().any(|finding| {
+        finding.subject == function && finding.status == "proven"
+    })
+}
+
 /// Contracts are declarative facts. Keeping their vocabulary free of writes
 /// and host I/O means analysis can safely substitute them at a call site.
 /// Full expression typing still happens in the ordinary inference pass; this
@@ -9316,6 +9463,37 @@ fn verified_ensures_for_call(
         .collect();
     substitutions.insert("result", result);
     Some(substitute_predicate_body(&ensures, &substitutions))
+}
+
+/// If `predicate` equates the length of `result` with another collection,
+/// return that other collection.  This deliberately recognises only the
+/// declarative shape used by an ordinary user `ensures` clause.
+fn contract_length_equality_other_side<'a>(
+    predicate: &'a Expression,
+    result: &Expression,
+    facts: &AbstractState,
+) -> Option<&'a Expression> {
+    let Expression::Apply(items) = predicate else {
+        return None;
+    };
+    let [Expression::Word(op), left, right] = items.as_slice() else {
+        return None;
+    };
+    if op != "=" {
+        return None;
+    }
+    let result_key = canonical_access(result, facts);
+    if length_argument_expression(left)
+        .is_some_and(|value| canonical_access(value, facts) == result_key)
+    {
+        return length_argument_expression(right);
+    }
+    if length_argument_expression(right)
+        .is_some_and(|value| canonical_access(value, facts) == result_key)
+    {
+        return length_argument_expression(left);
+    }
+    None
 }
 
 /// Recover collection-length information from a verified postcondition. This
@@ -9944,6 +10122,12 @@ fn validate_static_bounds_expr(
             }
             let summary = facts.recursive_range_summaries.get(function).cloned();
             let contract = facts.contracts.get(function).cloned();
+            // A recursive `ensures` may serve as an induction hypothesis in
+            // this body only after termination has independently proved a
+            // decreasing measure.  Keep it scoped: callers receive the
+            // postcondition only after this body verifies it below.
+            let induction_hypothesis_available =
+                recursive_contract_may_use_induction_hypothesis(expr, function, facts);
             let captured_minimum_lengths = facts
                 .minimum_lengths
                 .iter()
@@ -10041,6 +10225,9 @@ fn validate_static_bounds_expr(
                 {
                     scoped = state_for_true_branch(predicate, &scoped);
                 }
+            }
+            if induction_hypothesis_available {
+                scoped.verified_ensures.insert(function.clone());
             }
             let mut ensures_proven = false;
             if let Some(body) = lambda.last() {
@@ -12958,6 +13145,64 @@ mod tests {
               (/ 12 divisor))
         "#;
         assert_eq!(analyze(source, 4), Ok(()));
+    }
+
+    #[test]
+    fn recursive_postconditions_use_a_proven_decreasing_call_as_induction() {
+        let source = r#"
+            (do
+              (sig down
+                (Int -> Int)
+                (requires (>= n 0))
+                (ensures (= result 0)))
+              (letrec down
+                (lambda (n)
+                  (if (<= n 0)
+                      0
+                      (down (- n 1)))))
+              (down 10))
+        "#;
+        assert_eq!(analyze(source, 3), Ok(()));
+    }
+
+    #[test]
+    fn recursive_postconditions_compose_through_structural_vector_descent() {
+        let source = r#"
+            (do
+              (let empty? (lambda (xs) (= (length xs) 0)))
+              (sig mycopy
+                ([T] -> [T])
+                (ensures (= (length result) (length xs))))
+              (letrec mycopy
+                (lambda (xs)
+                  (if (empty? xs)
+                      []
+                      (cons [(car xs)] (mycopy (cdr xs))))))
+              (mycopy [1 2]))
+        "#;
+        assert_eq!(analyze(source, 4), Ok(()));
+    }
+
+    #[test]
+    fn recursive_postconditions_are_not_assumed_without_a_termination_proof() {
+        let source = r#"
+            (do
+              (sig stuck
+                (Int -> Int)
+                (ensures (= result 0)))
+              (letrec stuck
+                (lambda (n)
+                  (if (<= n 0)
+                      0
+                      (stuck n))))
+              (stuck 1))
+        "#;
+        let error = analyze(source, 3)
+            .expect_err("an unproven recursive call must not receive its own postcondition");
+        assert!(
+            error.contains("termination:") || error.contains("postcondition not proven"),
+            "{error}"
+        );
     }
 
     #[test]
