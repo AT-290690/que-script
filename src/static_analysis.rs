@@ -1346,6 +1346,96 @@ fn bounded_loop_source(
     })
 }
 
+/// Install a scalar interval without reinterpreting it as a source expression.
+/// This is used only for an already-validated loop invariant candidate.
+fn install_scalar_interval(name: &str, range: IntInterval, facts: &mut AbstractState) {
+    facts.integer_ranges.insert(name.to_string(), range);
+    facts
+        .integer_alternatives
+        .insert(name.to_string(), vec![range]);
+    if range.min == range.max {
+        facts.integer_constants.insert(name.to_string(), range.min as i32);
+    } else {
+        facts.integer_constants.remove(name);
+    }
+    if range.min >= 0 {
+        facts.nonnegative.insert(name.to_string());
+    }
+}
+
+/// Infer scalar intervals that are inductive for a loop body.
+///
+/// Ordinary interval widening must jump from `0..0` to the full Int domain
+/// when the first back edge expands an accumulator. That guarantees
+/// convergence, but loses a real invariant such as `0 <= best <= limit` for
+/// `best = max(best, candidate)`. Recover such facts generically: take the
+/// hull of the entry value and one body execution, then execute the body once
+/// more with that hull. It is retained only if the transfer function maps the
+/// candidate back into itself. No operation names, library contracts, or
+/// declared postconditions participate in this check.
+fn infer_inductive_scalar_loop_ranges(
+    items: &[Expression],
+    entry: &AbstractState,
+    header: &AbstractState,
+) -> HashMap<String, IntInterval> {
+    let Some(condition) = items.get(1) else {
+        return HashMap::new();
+    };
+    let mut updates = HashMap::new();
+    for body in items.iter().skip(2) {
+        collect_altered_values(body, &mut updates);
+    }
+    let mut invariants = HashMap::new();
+    for name in updates.keys() {
+        let variable = Expression::Word(name.clone());
+        let Some(initial) = integer_interval(&variable, entry) else {
+            continue;
+        };
+
+        // Keep all stabilized facts about the rest of the loop, but restore
+        // this candidate accumulator to its entry range for the first
+        // transfer. This yields a finite candidate even after the ordinary
+        // widening has intentionally forgotten the accumulator's bound.
+        let mut first_input = header.clone();
+        install_scalar_interval(name, initial, &mut first_input);
+        let mut ignored = AnalysisSink {
+            suppress_output: true,
+            ..AnalysisSink::default()
+        };
+        let mut first_exit = state_for_true_branch(condition, &first_input);
+        for body in items.iter().skip(2) {
+            validate_static_bounds_expr(body, &mut first_exit, &mut ignored);
+        }
+        let Some(after_first) = integer_interval(&variable, &first_exit) else {
+            continue;
+        };
+        let candidate = IntInterval {
+            min: initial.min.min(after_first.min),
+            max: initial.max.max(after_first.max),
+        };
+        if !candidate.fits_i32() {
+            continue;
+        }
+
+        // Check inductiveness on an arbitrary iteration. A candidate that
+        // grows on every back edge (`total = total + 1`) fails here, whereas
+        // a bounded envelope (`best = max(best, candidate)`) succeeds.
+        let mut inductive_input = header.clone();
+        install_scalar_interval(name, candidate, &mut inductive_input);
+        let mut inductive_exit = state_for_true_branch(condition, &inductive_input);
+        for body in items.iter().skip(2) {
+            validate_static_bounds_expr(body, &mut inductive_exit, &mut ignored);
+        }
+        let Some(after_candidate) = integer_interval(&variable, &inductive_exit) else {
+            continue;
+        };
+        if after_candidate.min >= candidate.min && after_candidate.max <= candidate.max {
+            invariants.insert(name.clone(), candidate);
+        }
+    }
+    invariants
+}
+
 fn refine_bounded_loop_updates(
     items: &[Expression],
     entry: &AbstractState,
@@ -6274,6 +6364,17 @@ fn assign_abstract_scalar(name: &str, value: &Expression, facts: &mut AbstractSt
     if remains_nonzero {
         facts.nonzero.insert(name.to_string());
     }
+    // An immutable initialization, or a replacement that does not read its
+    // previous value, establishes an ordinary affine equality with its
+    // source.  This is not a collection- or algorithm-specific invariant:
+    // it lets later guards compose facts such as `right = length(xs) - 1`
+    // with `left < right`. Self updates are handled above by translating
+    // existing affine bounds instead, since recording `i = i + 1` would be
+    // a relation between different program states.
+    if !expression_mentions_name(value, name) {
+        let target = Expression::Word(name.to_string());
+        record_effective_affine_comparison(&target, value, "=", facts);
+    }
     if let Expression::Apply(length) = value {
         if matches!(length.first(), Some(Expression::Word(op)) if op == "length")
             && length.len() == 2
@@ -6980,6 +7081,25 @@ fn positive_gap_guard(expr: &Expression) -> Option<(&str, &str)> {
     let Expression::Apply(items) = expr else {
         return None;
     };
+    // A strict endpoint comparison is the same non-negative affine gap as
+    // `(- upper lower) > 0`. Normalize both surface forms here so the loop
+    // analysis reasons about the relation rather than a particular spelling.
+    // This is deliberately independent of variable names and collection
+    // operations: it applies to any two scalar endpoints.
+    if let [Expression::Word(op), Expression::Word(lower), Expression::Word(upper)] =
+        items.as_slice()
+    {
+        if op == "<" {
+            return Some((upper, lower));
+        }
+    }
+    if let [Expression::Word(op), Expression::Word(upper), Expression::Word(lower)] =
+        items.as_slice()
+    {
+        if op == ">" {
+            return Some((upper, lower));
+        }
+    }
     let (gap, bound) = match items.as_slice() {
         [Expression::Word(op), gap, Expression::Int(0)] if op == ">" => (gap, 0),
         [Expression::Word(op), Expression::Int(0), gap] if op == "<" => (gap, 0),
@@ -7531,6 +7651,14 @@ fn analyze_while_termination(
     let mut scalar_progress_proven = relational_gap.is_some();
     let altered_names: HashSet<&str> = updates.keys().map(String::as_str).collect();
     for name in updates.keys() {
+        // A shared affine measure already proves termination. Individual
+        // endpoints need not each move on every branch: in a two-pointer
+        // loop, one branch can advance `lower` while the other decreases
+        // `upper`. Do not turn that valid relational proof into two bogus
+        // scalar counter diagnostics.
+        if relational_gap.is_some() {
+            continue;
+        }
         let mut comparisons = Vec::new();
         comparisons_for_counter(condition, name, &mut comparisons);
         if comparisons.is_empty() {
@@ -11187,7 +11315,17 @@ fn validate_static_bounds_expr(
                 }
                 header = next;
             }
-            let final_ranges = refine_bounded_loop_updates(items, &entry, &mut header);
+            let inductive_ranges = infer_inductive_scalar_loop_ranges(items, &entry, &header);
+            for (name, range) in &inductive_ranges {
+                install_scalar_interval(name, *range, &mut header);
+            }
+            let mut final_ranges = refine_bounded_loop_updates(items, &entry, &mut header);
+            // The inductive ranges are valid at the loop header and therefore
+            // also on its false exit edge. Keep them unless the more precise
+            // counted-loop summary above supplied an exact final range.
+            for (name, range) in inductive_ranges {
+                final_ranges.entry(name).or_insert(range);
+            }
             // Check the loop once using the stabilized invariant.
             validate_static_bounds_expr(&items[1], &mut header, diagnostics);
             let mut checked_body = state_for_true_branch(&items[1], &header);
@@ -13682,6 +13820,51 @@ mod tests {
               (build 3))
         "#;
         assert_eq!(analyze(source, 3), Ok(()));
+    }
+
+    #[test]
+    fn pure_max_accumulator_preserves_a_declared_numeric_bound() {
+        let source = r#"
+            (do
+              (let max (lambda (a b) (if (> a b) a b)))
+              (sig bounded-max
+                (Int -> Int)
+                (requires (and (>= n 0) (<= n 10)))
+                (ensures (and (>= result 0) (<= result 10))))
+              (let bounded-max
+                (lambda (n)
+                  (do
+                    (mut i 0)
+                    (mut best 0)
+                    (while (< i n)
+                      (do
+                        (alter! best (max best i))
+                        (alter! i (+ i 1))))
+                    best)))
+              (bounded-max 10))
+        "#;
+        assert_eq!(analyze(source, 3), Ok(()));
+
+        let growing = r#"
+            (do
+              (sig growing-total
+                (Int -> Int)
+                (requires (and (>= n 0) (<= n 10)))
+                (ensures (<= result 10)))
+              (let growing-total
+                (lambda (n)
+                  (do
+                    (mut i 0)
+                    (mut total 0)
+                    (while (< i n)
+                      (do
+                        (alter! total (+ total 10))
+                        (alter! i (+ i 1))))
+                    total)))
+              (growing-total 10))
+        "#;
+        assert!(analyze(growing, 2).is_err(),
+            "a non-inductive accumulator range must not be retained");
     }
 
     #[test]
@@ -16898,6 +17081,36 @@ mod tests {
         "#;
         assert!(analyze(non_progressing_branch, 1)
             .expect_err("every loop branch must shrink the shared interval")
+            .contains("termination"));
+
+        // The direct endpoint spelling carries precisely the same relation as
+        // `(- right left) > 0`; callers should not have to rewrite a normal
+        // two-pointer loop merely to expose its ranking measure.
+        let direct_guard = r#"
+            (let probe
+              (lambda (flag)
+                (mut left 0)
+                (mut right 2)
+                (while (< left right)
+                  (if flag
+                    (alter! right (- right 1))
+                    (alter! left (+ left 1))))
+                (- right left)))
+        "#;
+        assert_eq!(analyze(direct_guard, 1), Ok(()));
+
+        let direct_non_progressing_branch = r#"
+            (let probe
+              (lambda (flag)
+                (mut left 0)
+                (mut right 2)
+                (while (< left right)
+                  (if flag
+                    (alter! right (- right 1))
+                    nil))))
+        "#;
+        assert!(analyze(direct_non_progressing_branch, 1)
+            .expect_err("every branch of a direct endpoint guard must shrink the interval")
             .contains("termination"));
     }
 
