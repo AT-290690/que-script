@@ -4437,6 +4437,70 @@ fn collect_numeric_guard_facts(
         record_arithmetic_safety_predicate(items, facts);
     }
     match items.as_slice() {
+        [Expression::Word(op), clauses @ ..] if op == "cond" => {
+            // `cond` is a chain of guarded Boolean results.  Treat it like
+            // its ordinary control-flow expansion: a selected clause sees
+            // every earlier guard as false, and the final unpaired form is
+            // the fallback.  This is deliberately generic so predicates in
+            // user code and the library refine facts in the same way.
+            let mut remaining = facts.clone();
+            let mut outcomes = Vec::new();
+            let mut index = 0;
+            let mut selected_clause = false;
+            while index + 1 < clauses.len() {
+                let condition = &clauses[index];
+                let value = &clauses[index + 1];
+                let known = known_integer_predicate_at_depth(
+                    condition,
+                    &remaining,
+                    expansion_depth,
+                );
+                if known != Some(false) {
+                    let mut selected = remaining.clone();
+                    collect_numeric_guard_facts(
+                        condition,
+                        &mut selected,
+                        true,
+                        expansion_depth,
+                    );
+                    if let Some(outcome) = predicate_result_state(
+                        value,
+                        &selected,
+                        is_true,
+                        expansion_depth,
+                    ) {
+                        outcomes.push(outcome);
+                    }
+                }
+                if known == Some(true) {
+                    selected_clause = true;
+                    break;
+                }
+                collect_numeric_guard_facts(
+                    condition,
+                    &mut remaining,
+                    false,
+                    expansion_depth,
+                );
+                index += 2;
+            }
+            if !selected_clause && index < clauses.len() {
+                if let Some(outcome) = predicate_result_state(
+                    &clauses[index],
+                    &remaining,
+                    is_true,
+                    expansion_depth,
+                ) {
+                    outcomes.push(outcome);
+                }
+            }
+            if let Some(joined) = outcomes
+                .into_iter()
+                .reduce(|left, right| join_states(&left, &right))
+            {
+                *facts = joined;
+            }
+        }
         [Expression::Word(op), condition, consequent, alternate] if op == "if" => {
             let mut outcomes = Vec::new();
             let known_condition =

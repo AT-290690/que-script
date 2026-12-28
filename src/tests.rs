@@ -3993,6 +3993,31 @@ xs
     }
 
     #[test]
+    fn test_baked_multiplication_safety_predicate_refines_static_guard() {
+        // This goes through the same baked-library merge as the CLI. In
+        // particular, `*/safe?` uses `cond`, which must be expanded and then
+        // contribute its ordinary Boolean proof to the static analyser.
+        let std_ast = crate::baked::load_ast();
+        let defs = crate::baked::ast_to_definitions(std_ast, "active library")
+            .expect("embedded library should flatten to definitions");
+        let expr = crate::parser::merge_std_and_program(
+            "(let calc (lambda (a b) (if (*/safe? a b) (* a b) 0))) (calc 46341 46341)",
+            defs,
+        )
+        .expect("program should merge with the bundled library");
+        let (_typ, typed) = crate::infer::infer_with_builtins_typed(
+            &expr,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .expect("program should infer");
+        let diagnostics = crate::static_analysis::analyze_user_program_diagnostics(&typed, 1);
+        assert!(
+            diagnostics.is_empty(),
+            "the verified predicate should guard multiplication: {diagnostics:?}"
+        );
+    }
+
+    #[test]
     fn test_runtime_cond_macro_runs_through_baked_library() {
         let output = run_program_output_with_std_and_opts(r#"(cond false 1 true 2 3)"#, true);
         assert_eq!(output, "2");
