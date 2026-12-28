@@ -1979,13 +1979,35 @@ fn affine_interval_from_atoms(terms: &AffineTerms, state: &AbstractState) -> Opt
 
 fn affine_upper_bound(terms: &AffineTerms, state: &AbstractState) -> Option<i64> {
     let interval_bound = affine_interval_from_atoms(terms, state)?.max;
-    Some(
-        state
-            .affine_upper_bounds
-            .get(terms)
-            .copied()
-            .map_or(interval_bound, |known| known.min(interval_bound)),
-    )
+    let mut bound = state
+        .affine_upper_bounds
+        .get(terms)
+        .copied()
+        .unwrap_or(interval_bound);
+
+    // Recover a scalar bound from two affine facts without exploring every
+    // pair.  For example, `left - right <= -1` plus `-left <= 0` entails
+    // `-right <= -1`, i.e. `right >= 1`.  This is the interval counterpart
+    // of the small affine elimination used by comparison proofs below.
+    // Construct the required companion term and look it up directly, keeping
+    // the query linear in the number of retained facts.
+    let target: BTreeMap<String, i64> = terms.0.iter().cloned().collect();
+    for (first_terms, first_bound) in &state.affine_upper_bounds {
+        let mut needed = target.clone();
+        for (atom, coefficient) in &first_terms.0 {
+            *needed.entry(atom.clone()).or_default() -= coefficient;
+        }
+        needed.retain(|_, coefficient| *coefficient != 0);
+        let needed = AffineTerms(needed.into_iter().collect());
+        let Some(second_bound) = state.affine_upper_bounds.get(&needed) else {
+            continue;
+        };
+        let Some(candidate) = first_bound.checked_add(*second_bound) else {
+            continue;
+        };
+        bound = bound.min(candidate);
+    }
+    Some(bound)
 }
 
 fn affine_interval(expr: &Expression, state: &AbstractState) -> Option<IntInterval> {
@@ -16477,6 +16499,27 @@ mod tests {
                 .is_err_and(|message| message.contains("overflow")),
             "{result:?}"
         );
+    }
+
+    #[test]
+    fn affine_elimination_derives_scalar_bounds_from_two_relations() {
+        let safe = r#"
+            (let decrement-right
+              (lambda (left right)
+                (if (and (>= left 0) (< left right))
+                    (- right 1)
+                    0)))
+        "#;
+        assert_eq!(analyze(safe, 1), Ok(()));
+
+        let missing_lower_bound = r#"
+            (let decrement-right
+              (lambda (left right)
+                (- right 1)))
+        "#;
+        assert!(analyze(missing_lower_bound, 1)
+            .expect_err("a relational gap alone does not bound right away from Int::MIN")
+            .contains("underflow"));
     }
 
     #[test]
