@@ -121,6 +121,8 @@ struct AnalysisSink {
     proofs: Vec<StaticProof>,
     capture_proofs: bool,
     suppress_output: bool,
+    // Proof replay suppresses duplicate messages, not failed obligations.
+    failed_obligations: usize,
     user_form_index: usize,
     next_operation_index: usize,
     /// Source-facing origins for diagnostics produced while analysing an
@@ -240,6 +242,8 @@ struct ValueSummary {
 /// proved them.
 #[derive(Clone, Debug)]
 struct FunctionContract {
+    postcondition_diagnostic: Option<String>,
+    local: bool,
     params: Vec<String>,
     requires: Option<Expression>,
     ensures: Option<Expression>,
@@ -1387,6 +1391,14 @@ fn infer_inductive_scalar_loop_ranges(
     }
     let mut invariants = HashMap::new();
     for name in updates.keys() {
+        // Loop-control variables are refined by the guard/fixed-point path.
+        // Treating their first iteration as an accumulator invariant can
+        // accidentally turn a stale scalar snapshot into a current bounds
+        // proof. This pass is for derived accumulators; counters retain the
+        // existing dedicated loop analysis.
+        if expression_mentions_name(condition, name) {
+            continue;
+        }
         let variable = Expression::Word(name.clone());
         let Some(initial) = integer_interval(&variable, entry) else {
             continue;
@@ -1756,12 +1768,19 @@ fn range_for_canonical_atom(atom: &str, state: &AbstractState) -> IntInterval {
 fn product_interval_for_pair(pair: &(String, String), state: &AbstractState) -> IntInterval {
     let left = range_for_canonical_atom(&pair.0, state);
     let right = range_for_canonical_atom(&pair.1, state);
-    let products = [
-        left.min * right.min,
-        left.min * right.max,
-        left.max * right.min,
-        left.max * right.max,
-    ];
+    let Some(products) = [
+        left.min.checked_mul(right.min),
+        left.min.checked_mul(right.max),
+        left.max.checked_mul(right.min),
+        left.max.checked_mul(right.max),
+    ]
+    .into_iter()
+    .collect::<Option<Vec<_>>>() else {
+        // This helper is used to refine a pre-existing product-safety fact.
+        // If the abstract endpoint product itself overflows i64, it conveys no
+        // narrower information than the ordinary Int domain.
+        return IntInterval::I32;
+    };
     IntInterval {
         min: *products.iter().min().expect("four product endpoints"),
         max: *products.iter().max().expect("four product endpoints"),
@@ -2358,6 +2377,21 @@ fn integer_constant(expr: &Expression, state: &AbstractState) -> Option<i32> {
         Expression::Int(value) => Some(*value),
         Expression::Word(name) => state.integer_constants.get(name).copied(),
         Expression::Apply(items) => match items.as_slice() {
+            [Expression::Word(op), tuple] if matches!(op.as_str(), "fst" | "snd") => {
+                // Only fold literal fields. A saved expression involving a
+                // mutable variable need not still have its original value.
+                let field = usize::from(op == "snd");
+                match tuple {
+                    Expression::Apply(parts) if parts.first().and_then(word) == Some("tuple") => {
+                        match parts.get(field + 1)? {
+                            Expression::Int(value) => Some(*value),
+                            _ => None,
+                        }
+                    }
+                    Expression::Word(name) => state.tuple_fields.get(name)?.get(field)?.parse().ok(),
+                    _ => None,
+                }
+            }
             [Expression::Word(op), left, right] if op == "+" => {
                 integer_constant(left, state)?.checked_add(integer_constant(right, state)?)
             }
@@ -2614,6 +2648,11 @@ fn integer_interval_at_depth(
             }
         }
         Expression::Apply(items) => match items.as_slice() {
+            [Expression::Word(op), _] if matches!(op.as_str(), "fst" | "snd") => {
+                integer_constant(expr, state).map(IntInterval::exact).or_else(|| {
+                    state.integer_ranges.get(&canonical_scalar(expr, state)).copied()
+                })
+            }
             [Expression::Word(op), value] if op == "length" => {
                 let vector = canonical_access(value, state);
                 state
@@ -3216,7 +3255,7 @@ fn invalidate_captured_callback_mutations(
     ) {
         let receiver = Expression::Word(vector.to_string());
         let canonical = canonical_access(&receiver, facts);
-        for source in possible_reference_aliases_from_value(&receiver, facts) {
+        for source in mutation_targets(&receiver, facts) {
             if source != canonical {
                 invalidate_possible_collection_mutation(&source, facts);
                 mutated.insert(source);
@@ -5887,6 +5926,17 @@ fn invalidate_collection_length_relations(vector: &str, facts: &mut AbstractStat
     ]);
     let canonical_length = canonical_scalar(&length_expression, facts);
     let lengths = HashSet::from([surface_length, canonical_length]);
+    // A cached `len` remains a valid scalar snapshot after a resize, but it
+    // must no longer be related to the *current* collection length. Keep its
+    // numeric range while removing affine facts such as `len = length(xs)`.
+    let mut relation_atoms = lengths.clone();
+    relation_atoms.extend(
+        facts
+            .length_sources
+            .iter()
+            .filter(|(_, source)| *source == vector)
+            .map(|(name, _)| name.clone()),
+    );
     facts.integer_constants.retain(|name, _| !lengths.contains(name));
     facts.integer_ranges.retain(|name, _| !lengths.contains(name));
     facts
@@ -5896,12 +5946,18 @@ fn invalidate_collection_length_relations(vector: &str, facts: &mut AbstractStat
     facts
         .scalar_aliases
         .retain(|_, value| !lengths.contains(value));
+    // A named `len` is a snapshot, not a live view. Once this collection
+    // shrinks, later bounds checks must not reinterpret that old scalar as
+    // the current `length(xs)`.
+    facts
+        .length_sources
+        .retain(|_, source| source != vector);
     facts
         .leq_pairs
-        .retain(|(left, right)| !lengths.contains(left) && !lengths.contains(right));
+        .retain(|(left, right)| !relation_atoms.contains(left) && !relation_atoms.contains(right));
     facts
         .affine_upper_bounds
-        .retain(|terms, _| !terms.0.iter().any(|(atom, _)| lengths.contains(atom)));
+        .retain(|terms, _| !terms.0.iter().any(|(atom, _)| relation_atoms.contains(atom)));
     facts
         .product_upper_safe
         .retain(|(left, right)| !lengths.contains(left) && !lengths.contains(right));
@@ -5964,6 +6020,25 @@ fn invalidate_possible_collection_mutation(vector: &str, facts: &mut AbstractSta
     invalidate_collection_length_relations(vector, facts);
 }
 
+/// A conditional binding may share storage with any of its sources. Look
+/// both ways on writes, including siblings with a common possible source.
+/// Do not merge these identities for reads or precise length updates.
+fn mutation_targets(receiver: &Expression, facts: &AbstractState) -> HashSet<String> {
+    let mut sources = possible_reference_aliases_from_value(receiver, facts);
+    let canonical = canonical_access(receiver, facts);
+    if let Some(aliases) = facts.may_aliases.get(&canonical) {
+        sources.extend(aliases.iter().cloned());
+    }
+    sources.insert(canonical);
+    let mut targets = sources.clone();
+    for (name, aliases) in &facts.may_aliases {
+        if !aliases.is_disjoint(&sources) {
+            targets.insert(facts.aliases.get(name).unwrap_or(name).clone());
+        }
+    }
+    targets
+}
+
 fn apply_vector_mutation(items: &[Expression], facts: &mut AbstractState) {
     let Some(head) = items.first().and_then(word) else {
         return;
@@ -5981,9 +6056,12 @@ fn apply_vector_mutation(items: &[Expression], facts: &mut AbstractState) {
     // `xs` itself is the definite receiver, so primitive mutations below can
     // update it precisely. Any *other* candidate came from an unresolved
     // conditional or transparent returned value and must only be invalidated.
-    let possible_aliases = possible_reference_aliases_from_value(xs_expr, facts);
-    for source in possible_aliases.into_iter().filter(|source| source != &xs) {
-        invalidate_possible_collection_mutation(&source, facts);
+    if matches!(op.as_str(), "push!" | "set!" | "pop!" | "pop-val!" | "empty!") {
+        for source in mutation_targets(xs_expr, facts) {
+            if source != xs {
+                invalidate_possible_collection_mutation(&source, facts);
+            }
+        }
     }
     // Keep the precise update path below for the definite receiver.  In
     // particular, library loops build length relations for their `out`
@@ -5999,6 +6077,14 @@ fn apply_vector_mutation(items: &[Expression], facts: &mut AbstractState) {
     // relations as it builds an output vector.
     if matches!(op.as_str(), "pop!" | "pop-val!" | "empty!") {
         invalidate_collection_length_relations(&xs, facts);
+        // Some facts were recorded before an immutable alias was
+        // canonicalized, while others use the canonical collection identity.
+        // Invalidate both spellings on a definite structural shrink.
+        if let Expression::Word(surface) = xs_expr {
+            if surface != &xs {
+                invalidate_collection_length_relations(surface, facts);
+            }
+        }
     }
     // A cached `(length xs)` is a scalar snapshot, not a live view. Remove
     // only its expansion alias before resizing `xs`, so later affine
@@ -6180,6 +6266,11 @@ fn apply_vector_mutation(items: &[Expression], facts: &mut AbstractState) {
             continue;
         }
         let vector = canonical_access(argument, facts);
+        for source in mutation_targets(argument, facts) {
+            if source != vector {
+                invalidate_possible_collection_mutation(&source, facts);
+            }
+        }
         let nested_prefix = "(get ".to_string();
         facts
             .element_refinements
@@ -6371,7 +6462,14 @@ fn assign_abstract_scalar(name: &str, value: &Expression, facts: &mut AbstractSt
     // with `left < right`. Self updates are handled above by translating
     // existing affine bounds instead, since recording `i = i + 1` would be
     // a relation between different program states.
-    if !expression_mentions_name(value, name) {
+    // A direct `(let len (length xs))` is a value snapshot, intentionally
+    // not a live equality with the collection after later mutation.
+    let is_direct_length_snapshot = matches!(
+        value,
+        Expression::Apply(parts)
+            if matches!(parts.as_slice(), [Expression::Word(op), _] if op == "length")
+    );
+    if !is_direct_length_snapshot && !expression_mentions_name(value, name) {
         let target = Expression::Word(name.to_string());
         record_effective_affine_comparison(&target, value, "=", facts);
     }
@@ -6401,6 +6499,7 @@ fn expression_mentions_name(expression: &Expression, name: &str) -> bool {
 fn forget_lambda_parameter(expr: &Expression, facts: &mut AbstractState) {
     match expr {
         Expression::Word(name) => {
+            forget_callable_definition(name, facts);
             facts.arithmetic_safe.clear();
             facts.nonnegative.remove(name);
             facts.nonzero.remove(name);
@@ -6482,6 +6581,7 @@ fn forget_local_name(name: &str, facts: &mut AbstractState) {
 }
 
 fn record_diagnostic(diagnostics: &mut AnalysisSink, message: String) {
+    diagnostics.failed_obligations += 1;
     if diagnostics.suppress_output {
         return;
     }
@@ -9638,10 +9738,9 @@ fn validate_lambda_with_contract(
         let contract_entry = scoped.clone();
         validate_static_bounds_expr(body, &mut scoped, diagnostics);
         if facts.call_summaries_enabled {
-            if let Some(ensures) = contract.and_then(|contract| contract.ensures.as_ref()) {
+            if let Some((contract, ensures)) = contract.and_then(|c| c.ensures.as_ref().map(|e| (c, e))) {
                 let uses_old = contains_old_postcondition(ensures);
-                let normalized_ensures = contract
-                    .and_then(|contract| normalize_old_postcondition(ensures, &contract.params));
+                let normalized_ensures = normalize_old_postcondition(ensures, &contract.params);
                 let can_snapshot_old = !uses_old || !contains_mutation(body);
                 if uses_old && !can_snapshot_old {
                     record_diagnostic(
@@ -9651,18 +9750,12 @@ fn validate_lambda_with_contract(
                     );
                 }
                 if let Some(normalized_ensures) = normalized_ensures.filter(|_| can_snapshot_old) {
-                    let mut substitutions = HashMap::new();
-                    substitutions.insert("result", body);
-                    let predicate = substitute_predicate_body(&normalized_ensures, &substitutions);
                     ensures_proven =
                         postcondition_proven_for_return(body, &normalized_ensures, &contract_entry);
                     if !ensures_proven {
                         record_diagnostic(
                             diagnostics,
-                            format!(
-                                "static contract: postcondition not proven: `{}`\nhelp: return a value that establishes this condition",
-                                predicate.to_lisp()
-                            ),
+                            contract.postcondition_diagnostic.clone().expect("ensures clause"),
                         );
                     }
                 } else if !uses_old {
@@ -9707,7 +9800,9 @@ fn recursive_contract_may_use_induction_hypothesis(
         facts,
         &mut findings,
     );
-    findings.iter().any(|finding| {
+    // Findings are emitted parent first. A nested function with the same
+    // name cannot supply an induction hypothesis for this definition.
+    findings.first().is_some_and(|finding| {
         finding.subject == function && finding.status == "proven"
     })
 }
@@ -10253,6 +10348,14 @@ fn verified_ensures_for_call(
         .map(String::as_str)
         .zip(arguments.iter())
         .collect();
+    if contract.local {
+        if let Some(requires) = &contract.requires {
+            let obligation = substitute_predicate_body(requires, &substitutions);
+            if predicate_truth(&obligation, facts, 0) != Some(true) {
+                return None;
+            }
+        }
+    }
     substitutions.insert("result", result);
     Some(substitute_predicate_body(&ensures, &substitutions))
 }
@@ -10354,6 +10457,28 @@ fn postcondition_proven_for_return(
     ensures: &Expression,
     facts: &AbstractState,
 ) -> bool {
+    // A sequence ending in a call or conditional must see the declarations
+    // preceding it. Replay the prefix in a private scope before splitting
+    // branches, so a verified local helper is available on each return path.
+    if let Expression::Apply(items) = body {
+        if matches!(items.first().and_then(word), Some("do" | "block")) {
+            if let Some((last, prefix)) = items[1..].split_last() {
+                if prefix.iter().any(|form| {
+                    matches!(form, Expression::Apply(binding) if
+                        matches!(binding.first().and_then(word), Some("sig" | "letrec")))
+                }) {
+                    let mut scoped = facts.clone();
+                    let mut replay = AnalysisSink {
+                        suppress_output: true,
+                        ..AnalysisSink::default()
+                    };
+                    validate_local_sequence(prefix, &mut scoped, &mut replay);
+                    return replay.failed_obligations == 0
+                        && postcondition_proven_for_return(last, ensures, &scoped);
+                }
+            }
+        }
+    }
     // First try the contract against the complete returned expression.  This
     // matters for ordinary Boolean predicates whose bodies are a `cond`/
     // nested `if`: `(ensures (or (not result) predicate-body))` is a pure
@@ -10513,6 +10638,91 @@ fn apply_verified_ensures_to_binding(value: &Expression, binding: &str, facts: &
     let result = Expression::Word(binding.to_string());
     if let Some(predicate) = verified_ensures_for_call(value, &result, facts) {
         *facts = state_for_true_branch(&predicate, facts);
+    }
+}
+
+/// Match declarations within this sequence only. Install each contract at
+/// its binding and never inherit proof status from an outer definition.
+fn validate_local_sequence(
+    forms: &[Expression],
+    facts: &mut AbstractState,
+    diagnostics: &mut AnalysisSink,
+) {
+    walk_local_sequence(forms, facts, diagnostics, |_, _| {});
+}
+
+fn walk_local_sequence(
+    forms: &[Expression],
+    facts: &mut AbstractState,
+    diagnostics: &mut AnalysisSink,
+    mut before_form: impl FnMut(&Expression, &AbstractState),
+) {
+    let mut contracts = if forms.iter().any(|form| {
+        matches!(form, Expression::Apply(items) if items.first().and_then(word) == Some("sig"))
+    }) {
+        infer_contracts(&forms.iter().collect::<Vec<_>>())
+    } else {
+        HashMap::new()
+    };
+    for form in forms {
+        let binding = match form {
+            Expression::Apply(items) => match items.as_slice() {
+                [Expression::Word(op), Expression::Word(name), _]
+                    if matches!(op.as_str(), "let" | "letrec" | "mut") =>
+                {
+                    Some(name)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(name) = binding {
+            forget_callable_definition(name, facts);
+            if let Some(mut contract) = contracts.remove(name) {
+                contract.local = true;
+                facts.contracts.insert(name.clone(), contract);
+            }
+        }
+        before_form(form, facts);
+        let before = diagnostics.failed_obligations;
+        validate_static_bounds_expr(form, facts, diagnostics);
+        if let Some(name) = binding {
+            if diagnostics.failed_obligations != before {
+                facts.verified_ensures.remove(name);
+            }
+        }
+    }
+}
+
+fn forget_callable_definition(name: &str, facts: &mut AbstractState) {
+    facts.contracts.remove(name);
+    facts.verified_ensures.remove(name);
+    facts.callable_aliases.remove(name);
+    facts.partial_contract_aliases.remove(name);
+    facts.value_summaries.remove(name);
+    facts.predicate_summaries.remove(name);
+    facts.guard_summaries.remove(name);
+    facts.recursive_range_summaries.remove(name);
+    facts.callback_effect_summaries.remove(name);
+    facts.structural_summaries.remove(name);
+}
+
+/// A local function returning one parameter directly preserves identity.
+/// Register it at the binding, so earlier calls still see the outer scope.
+fn register_parameter_return(binding: &Expression, facts: &mut AbstractState) {
+    let Expression::Apply(items) = binding else {
+        return;
+    };
+    let [Expression::Word(op), _, Expression::Apply(lambda)] = items.as_slice() else {
+        return;
+    };
+    let [Expression::Word(head), params @ .., Expression::Word(result)] = lambda.as_slice() else {
+        return;
+    };
+    if op == "let" && head == "lambda" && params.iter().any(|p| word(p) == Some(result)) {
+        facts
+            .value_summaries
+            .extend(infer_value_summaries(&[binding]));
     }
 }
 
@@ -10871,13 +11081,12 @@ fn validate_static_bounds_expr(
         }
         "do" => {
             let mut scoped = facts.clone();
-            for child in items.iter().skip(1) {
-                validate_static_bounds_expr(child, &mut scoped, diagnostics);
-            }
+            validate_local_sequence(&items[1..], &mut scoped, diagnostics);
             *facts = scoped;
         }
         "block" => {
             let mut scoped = facts.clone();
+            validate_local_sequence(&items[1..], &mut scoped, diagnostics);
             let mut local_names = Vec::new();
             for child in items.iter().skip(1) {
                 if let Expression::Apply(binding) = child {
@@ -10888,8 +11097,10 @@ fn validate_static_bounds_expr(
                         }
                     }
                 }
-                validate_static_bounds_expr(child, &mut scoped, diagnostics);
             }
+            scoped.contracts = std::mem::take(&mut facts.contracts);
+            scoped.verified_ensures = std::mem::take(&mut facts.verified_ensures);
+            scoped.value_summaries = std::mem::take(&mut facts.value_summaries);
             for name in local_names {
                 forget_local_name(&name, &mut scoped);
             }
@@ -11042,10 +11253,6 @@ fn validate_static_bounds_expr(
                             if let Some(normalized_ensures) =
                                 normalized_ensures.filter(|_| can_snapshot_old)
                             {
-                                let mut substitutions = HashMap::new();
-                                substitutions.insert("result", body);
-                                let predicate =
-                                    substitute_predicate_body(&normalized_ensures, &substitutions);
                                 ensures_proven = postcondition_proven_for_return(
                                     body,
                                     &normalized_ensures,
@@ -11054,16 +11261,24 @@ fn validate_static_bounds_expr(
                                 if !ensures_proven {
                                     record_diagnostic(
                                         diagnostics,
-                                        format!(
-                                            "static contract: postcondition not proven: `{}`\nhelp: return a value that establishes this condition",
-                                            predicate.to_lisp()
-                                        ),
+                                        contract.postcondition_diagnostic.clone().expect("ensures clause"),
                                     );
                                 }
                             }
                         }
                     }
                 }
+            }
+            // Even a trivially true return expression must not export a
+            // recursive local guarantee through an unproved cycle.
+            if ensures_proven && !induction_hypothesis_available
+                && contract.as_ref().is_some_and(|c| c.local)
+                && lambda.last().is_some_and(|body| contains_recursive_call(body, function))
+            {
+                record_diagnostic(diagnostics, format!(
+                    "static contract: no proven decreasing measure for recursive function `{function}`"
+                ));
+                ensures_proven = false;
             }
             if ensures_proven {
                 facts.verified_ensures.insert(function.clone());
@@ -11102,6 +11317,7 @@ fn validate_static_bounds_expr(
                 if ensures_proven {
                     facts.verified_ensures.insert(name.clone());
                 }
+                register_parameter_return(expr, facts);
                 // A `let` evaluates its right-hand side now.  It must keep a
                 // snapshot of that value, rather than a symbolic alias that
                 // follows a later `alter!` of a source variable.
@@ -12279,16 +12495,15 @@ fn collect_termination_findings(
     if matches!(op, "do" | "block") {
         let mut scoped = facts.clone();
         let mut ignored = AnalysisSink::default();
-        for child in items.iter().skip(1) {
+        walk_local_sequence(&items[1..], &mut scoped, &mut ignored, |child, entry| {
             collect_termination_findings(
                 child,
                 structural_summaries,
                 recursive_enum_fields,
-                &scoped,
+                entry,
                 findings,
             );
-            validate_static_bounds_expr(child, &mut scoped, &mut ignored);
-        }
+        });
         return;
     }
     for child in items.iter().skip(1) {
@@ -12423,22 +12638,33 @@ fn infer_contracts(expressions: &[&Expression]) -> HashMap<String, FunctionContr
         let Some((requires, ensures)) = declared.get(name) else {
             continue;
         };
-        let params: Option<Vec<String>> = lambda
-            .iter()
-            .skip(1)
-            .take(lambda.len().saturating_sub(2))
-            .map(|parameter| match parameter {
-                Expression::Word(name) => Some(name.clone()),
-                _ => None,
-            })
-            .collect();
-        if let Some(params) = params {
+        if let Some(params) = crate::infer::contract_parameter_names(lambda) {
+            // Type inference already diagnosed invalid argument positions.
+            let resolve = |predicate: &Option<Expression>| {
+                predicate
+                    .as_ref()
+                    .map(|expr| crate::infer::resolve_contract_arguments(expr, &params))
+                    .transpose()
+            };
+            // Keep the original argument spellings in diagnostics. Two
+            // nested functions can have identical postconditions.
+            let postcondition_diagnostic = ensures.as_ref().map(|predicate| {
+                crate::lsp_native_core::restore_generated_source_names(&format!(
+                    "static contract: postcondition not proven for `{name}`: `{}`\nhelp: return a value that establishes this condition",
+                    predicate.to_lisp()
+                ))
+            });
+            let (Ok(requires), Ok(ensures)) = (resolve(requires), resolve(ensures)) else {
+                continue;
+            };
             contracts.insert(
                 name.clone(),
                 FunctionContract {
+                    postcondition_diagnostic,
+                    local: false,
                     params,
-                    requires: requires.clone(),
-                    ensures: ensures.clone(),
+                    requires,
+                    ensures,
                 },
             );
         }
@@ -13993,6 +14219,236 @@ mod tests {
     }
 
     #[test]
+    fn local_recursion_proves_enclosing_postcondition_only_after_induction() {
+        let source = r#"
+            (do
+              (sig outer (Int -> Int) (requires (>= n 0)) (ensures (= result 0)))
+              (let outer (lambda (n)
+                (sig inner (Int -> Int) (requires (>= x 0)) (ensures (= result 0)))
+                (letrec inner (lambda (x) (if (<= x 0) 0 (inner (- x 1)))))
+                (inner n)))
+              (outer 10))
+        "#;
+        assert_eq!(analyze(source, 3), Ok(()));
+        let positional = source
+            .replace(">= x", ">= arg-0")
+            .replace(">= n", ">= arg-0");
+        assert_eq!(analyze(&positional, 3), Ok(()));
+        let invalid_call = source.replace("(inner n)", "(inner -1)");
+        let errors = diagnostics(&invalid_call, 3);
+        assert!(
+            errors.iter().any(|e| e.contains("precondition")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("postcondition not proven for `outer`")),
+            "{errors:?}"
+        );
+        let branch = positional.replace("(inner n)", "(if (= n 0) 0 (inner n))");
+        assert_eq!(analyze(&branch, 3), Ok(()));
+        for invalid in [
+            source.replace("0) 0 (inner", "0) 1 (inner"),
+            source.replace("(- x 1)", "x"),
+            source.replace("(- x 1)", "(- x 2)"),
+        ] {
+            let errors = diagnostics(&invalid, 3);
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.contains("postcondition not proven for `outer`")),
+                "{errors:?}"
+            );
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.contains("postcondition not proven for `inner`")
+                        || e.contains("precondition")),
+                "{errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_contracts_follow_nested_blocks_and_captures() {
+        let source = r#"
+            (do
+              (sig outer (Int -> Int) (ensures (= result n)))
+              (let outer (lambda (n)
+                (block
+                  (let saved n)
+                  (block
+                    (sig pick (Int -> Int) (ensures (= result saved)))
+                    (let pick (lambda (_) saved))
+                    (pick 2)))))
+              (outer 7))
+        "#;
+        assert_eq!(analyze(source, 3), Ok(()));
+        let invalid = source.replace("(lambda (_) saved)", "(lambda (_) 2)");
+        assert!(analyze(&invalid, 3).unwrap_err().contains("postcondition"));
+    }
+
+    #[test]
+    fn local_contract_shadowing_does_not_inherit_or_export_proofs() {
+        let source = r#"
+            (do
+              (sig choose (Int -> Int) (ensures (= result 1)))
+              (let choose (lambda (x) 1))
+              (sig outer (Int -> Int) (ensures (= result 2)))
+              (let outer (lambda (x)
+                (sig choose (Int -> Int) (ensures (= result 2)))
+                (let choose (lambda (y) 2))
+                (choose x)))
+              (let divisor (choose 0))
+              (/ 12 divisor))
+        "#;
+        assert_eq!(analyze(source, 6), Ok(()));
+        let unsigned = source
+            .replace("(sig choose (Int -> Int) (ensures (= result 2)))", "")
+            .replace("(ensures (= result 2))", "(ensures (= result 1))");
+        assert!(analyze(&unsigned, 6).unwrap_err().contains("postcondition"));
+    }
+
+    #[test]
+    fn positional_contract_nested_patterns_and_named_parameters() {
+        let source = r#"
+            (do
+              (sig pick ({{Int Int} Int} -> Int -> Int)
+                (requires (= expected arg-1))
+                (ensures (= result (snd (fst arg-0)))))
+              (let pick (lambda ({{_ value} _} expected) value))
+              (pick {{1 2} 3} 4))
+        "#;
+        assert_eq!(analyze(source, 3), Ok(()));
+        let invalid = source.replace("(snd (fst arg-0))", "(fst (fst arg-0))");
+        let error = analyze(&invalid, 3).unwrap_err();
+        assert!(
+            error.contains("postcondition") && error.contains("arg-0"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn positional_contract_discarded_slots_have_distinct_types_and_values() {
+        let source = r#"
+            (do
+              (sig keep (Int -> Bool -> Int -> Int)
+                (requires (and (= arg-0 1) arg-1))
+                (ensures (= result (old arg-2))))
+              (let keep (lambda (_ _ x) x))
+              (keep 1 true 4))
+        "#;
+        assert_eq!(analyze(source, 3), Ok(()));
+        for call in ["(keep 2 true 4)", "(keep 1 false 4)"] {
+            let invalid = source.replace("(keep 1 true 4)", call);
+            assert!(analyze(&invalid, 3).unwrap_err().contains("precondition"));
+        }
+    }
+
+    #[test]
+    fn positional_contract_aliases_are_checked_and_contract_only() {
+        let source = r#"
+            (do
+              (sig keep (Int -> Int -> Int) (ensures (= result arg-0)))
+              (let keep (lambda (x y) x))
+              (keep 1 2))
+        "#;
+        let collision = source.replace("(x y)", "(x arg-0)");
+        assert!(analyze(&collision, 3).unwrap_err().contains("ambiguous"));
+        for name in ["arg-2", "arg-99999999999999999999999999999"] {
+            let error = analyze(&source.replace("arg-0", name), 3).unwrap_err();
+            assert!(error.contains("outside"), "{error}");
+        }
+        assert!(analyze("(do (let f (lambda (x) arg-0)) (f 1))", 2).is_err());
+        assert_eq!(analyze("(do (let arg-0 3) arg-0)", 2), Ok(()));
+    }
+
+    #[test]
+    fn local_recursive_postcondition_reaches_caller() {
+        let source = r#"
+            (do
+              (let outer (lambda (x)
+                (sig down (Int -> Int) (requires (>= n 0)) (ensures (= result 1)))
+                (letrec down (lambda (n) (if (<= n 0) 1 (down (- n 1)))))
+                (let divisor (down 5))
+                (/ x divisor)))
+              (outer 12))
+        "#;
+        assert_eq!(analyze(source, 2), Ok(()));
+        let invalid = source.replace("0) 1 (down", "0) 2 (down");
+        let error = analyze(&invalid, 2).expect_err("invalid base case");
+        assert!(error.contains("postcondition"), "{error}");
+    }
+
+    #[test]
+    fn positional_contract_equality_does_not_assume_arithmetic_safety() {
+        let source = r#"
+            (do
+              (sig add ({Int Int} -> Int)
+                (ensures (= result (+ (fst arg-0) (snd arg-0)))))
+              (let add (lambda ({a b}) (+ a b)))
+              (add {2 3}))
+        "#;
+        let errors = diagnostics(source, 3);
+        assert!(errors.iter().any(|e| e.contains("overflow")), "{errors:?}");
+        assert!(
+            !errors.iter().any(|e| e.contains("postcondition")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn local_contract_shadow_does_not_consume_pending_outer_signature() {
+        let source = r#"
+            (do
+              (sig f (Int -> Int) (ensures (= result arg-0)))
+              (let f (lambda (n)
+                (sig f (Int -> Int) (ensures (= result 2)))
+                (let f (lambda (_) 2))
+                (f n)))
+              (f 1))
+        "#;
+        assert!(analyze(source, 3).unwrap_err().contains("postcondition"));
+        let bad_position = source.replace("arg-0", "arg-1");
+        assert!(analyze(&bad_position, 3).unwrap_err().contains("outside"));
+    }
+
+    #[test]
+    fn positional_contract_bounds_destructured_addition() {
+        let source = r#"
+            (do
+              (sig add ({Int Int} -> Int)
+                (requires (and (>= (fst arg-0) 0) (<= (fst arg-0) 10)
+                               (>= (snd arg-0) 0) (<= (snd arg-0) 10)))
+                (ensures (= result (+ (fst arg-0) (snd arg-0)))))
+              (let add (lambda ({a b}) (+ a b)))
+              (add {2 3}))
+        "#;
+        assert_eq!(analyze(source, 3), Ok(()));
+        let invalid = source.replace("{2 3}", "{2 11}");
+        let error = analyze(&invalid, 3).expect_err("second field exceeds the bound");
+        assert!(error.contains("precondition"), "{error}");
+    }
+
+    #[test]
+    fn positional_contract_parameters_refer_to_whole_arguments() {
+        let source = r#"
+            (do
+              (sig choose (Int -> Int -> Int) (ensures (= result arg-1)))
+              (let choose (lambda (x y) y))
+              (choose 1 2))
+        "#;
+        assert_eq!(analyze(source, 3), Ok(()));
+        assert!(analyze(&source.replace("arg-1", "arg-2"), 3)
+            .unwrap_err()
+            .contains("arg-2"));
+        assert!(analyze(&source.replace("arg-1", "arg-0"), 3)
+            .unwrap_err()
+            .contains("postcondition"));
+    }
+
+    #[test]
     fn contracts_apply_to_letrec_bindings() {
         let source = r#"
             (do
@@ -14180,6 +14636,38 @@ mod tests {
             findings.contains("precondition definitely false"),
             "returned-function contract was lost: {findings}"
         );
+    }
+
+    #[test]
+    fn local_identity_mutation_invalidates_returned_length_contract() {
+        let source = r#"
+            (do
+              (sig f ([Int] -> [Int]) (ensures (> (length result) 0)))
+              (let f (lambda (xs)
+                (let ys [7])
+                (let id (lambda (x) x))
+                (let zs (id ys))
+                (empty! zs)
+                ys))
+              (f []))
+        "#;
+        let error = analyze(source, 3).expect_err("the returned vector is empty");
+        assert!(error.contains("postcondition"), "{error}");
+    }
+
+    #[test]
+    fn source_mutation_invalidates_conditional_alias_bounds() {
+        let source = r#"
+            (do
+              (let f (lambda (flag)
+                (let xs [7])
+                (let ys (if flag xs [1]))
+                (empty! xs)
+                (get 0 ys)))
+              (f true))
+        "#;
+        let error = analyze(source, 2).expect_err("ys may be empty");
+        assert!(error.contains("index not proven safe"), "{error}");
     }
 
     #[test]

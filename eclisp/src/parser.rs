@@ -2602,6 +2602,16 @@ fn lambda_destructure_transform(
                     new_args.push(arg.clone());
                 }
             }
+            // Repeated discards are separate argument slots. Keep the last
+            // spelling for compatibility with existing name lookup.
+            Expression::Word(name)
+                if matches!(name.as_str(), "_" | ".")
+                    && args[j + 1..].iter().any(|other| {
+                        matches!(other, Expression::Word(next) if next == name)
+                    }) =>
+            {
+                new_args.push(Expression::Word(next_destructure_temp("discard", j, binding_counter)));
+            }
             _ => new_args.push(arg.clone()),
         }
     }
@@ -3040,20 +3050,83 @@ fn fresh_block_binding(name: &str, binding_counter: &mut usize) -> String {
     format!("__block_{}_{}", id, name)
 }
 
+pub(crate) fn contract_argument_digits(name: &str) -> Option<&str> {
+    name.strip_prefix("arg-")
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn rename_block_sequence(
     exprs: Vec<Expression>,
     names: &mut HashMap<String, String>,
     binding_counter: &mut usize,
 ) -> Vec<Expression> {
-    exprs
-        .into_iter()
-        .map(|expr| rename_block_sequence_item(expr, names, binding_counter))
-        .collect()
+    // Pair each declaration with its binding without bringing the binding
+    // into scope early. Contract parameters shadow enclosing block names.
+    let mut pending = HashMap::new();
+    let mut renamed = Vec::with_capacity(exprs.len());
+    let mut forms = exprs.into_iter();
+    while let Some(expr) = forms.next() {
+        if let Expression::Apply(items) = &expr {
+            if let [Expression::Word(kw), Expression::Word(name), typ, clauses @ ..] =
+                items.as_slice()
+            {
+                if kw == "sig" {
+                    let fresh = pending
+                        .entry(name.clone())
+                        .or_insert_with(|| fresh_block_binding(name, binding_counter));
+                    let mut scope = names.clone();
+                    scope.retain(|key, _| {
+                        key != "result" && contract_argument_digits(key).is_none()
+                    });
+                    for next in forms.as_slice() {
+                        let Expression::Apply(binding) = next else {
+                            continue;
+                        };
+                        let [Expression::Word(op), Expression::Word(bound), Expression::Apply(lambda)] =
+                            binding.as_slice()
+                        else {
+                            continue;
+                        };
+                        if bound == name && matches!(op.as_str(), "let" | "letrec") {
+                            for param in lambda.iter().skip(1).take(lambda.len().saturating_sub(2))
+                            {
+                                if let Expression::Word(param) = param {
+                                    scope.remove(param);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    let mut sig = vec![
+                        items[0].clone(),
+                        Expression::Word(fresh.clone()),
+                        typ.clone(),
+                    ];
+                    sig.extend(
+                        clauses
+                            .iter()
+                            .cloned()
+                            .map(|clause| rename_block_expr(clause, &mut scope, binding_counter)),
+                    );
+                    renamed.push(Expression::Apply(sig));
+                    continue;
+                }
+            }
+        }
+        renamed.push(rename_block_sequence_item(
+            expr,
+            names,
+            &mut pending,
+            binding_counter,
+        ));
+    }
+    renamed
 }
 
 fn rename_block_sequence_item(
     expr: Expression,
     names: &mut HashMap<String, String>,
+    pending: &mut HashMap<String, String>,
     binding_counter: &mut usize,
 ) -> Expression {
     let Expression::Apply(items) = expr else {
@@ -3061,7 +3134,9 @@ fn rename_block_sequence_item(
     };
     if let [Expression::Word(kw), Expression::Word(name), rhs, ..] = &items[..] {
         if kw == "let" || kw == "letrec" || kw == "mut" {
-            let fresh = fresh_block_binding(name, binding_counter);
+            let fresh = pending
+                .remove(name)
+                .unwrap_or_else(|| fresh_block_binding(name, binding_counter));
             let renamed_rhs = if kw == "letrec" {
                 let mut recursive_names = names.clone();
                 recursive_names.insert(name.clone(), fresh.clone());
@@ -3075,25 +3150,6 @@ fn rename_block_sequence_item(
                 Expression::Word(fresh),
                 renamed_rhs,
             ]);
-        }
-        if kw == "sig" {
-            let fresh = names
-                .entry(name.clone())
-                .or_insert_with(|| fresh_block_binding(name, binding_counter))
-                .clone();
-            let mut renamed = vec![
-                Expression::Word(kw.clone()),
-                Expression::Word(fresh),
-                rename_block_expr(rhs.clone(), names, binding_counter),
-            ];
-            renamed.extend(
-                items
-                    .iter()
-                    .skip(3)
-                    .cloned()
-                    .map(|item| rename_block_expr(item, names, binding_counter)),
-            );
-            return Expression::Apply(renamed);
         }
     }
     rename_block_expr(Expression::Apply(items), names, binding_counter)

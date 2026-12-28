@@ -6,6 +6,20 @@ standard library, and an **offline copy of the Calque Book**. Do not fetch
 documentation from the web: everything needed to write ordinary Calque is in
 this directory.
 
+## Programming philosophy
+
+Calque is a functional-first, statically typed Lisp.
+
+Coding agents must follow the functional-first programming philosophy described in `CALQUE-AGENT-GUIDE.md`.
+
+Prefer pure functions, immutable bindings, algebraic data types, exhaustive pattern matching, pipelines, function composition, and declarative collection transformations.
+
+Imperative loops and mutation are secondary tools. Use them only when explicitly requested or when performance optimization justifies them.
+
+Do not default to imperative programming simply because it is more familiar.
+
+**Correctness first. Functional by default. Imperative when necessary.**
+
 ## Mandatory first step for coding agents
 
 Before writing, changing, or explaining a `.que` program, read these local

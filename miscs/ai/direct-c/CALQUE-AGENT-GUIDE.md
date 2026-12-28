@@ -1,7 +1,53 @@
 # Calque agent guide
 
 Read this before generating Calque. It is deliberately short; use the local
-`docs/` directory for the full language reference.
+`docs/src/` directory for the full language reference.
+
+## Functional-first programming philosophy
+
+Calque is a functional-first, statically typed Lisp. When writing Calque code, prefer functional programming as the default approach.
+
+- Prefer immutable bindings and pure functions.
+- Use enums and algebraic data types to model domain concepts.
+- Use exhaustive pattern matching (`match`) to express decisions and destructure values.
+- Prefer pipelines, function composition, and higher-order functions over explicit control flow.
+- Prefer declarative collection transformations over manual iteration.
+- Use recursion where it naturally expresses the problem.
+- Leverage type inference and function contracts to express and verify correctness.
+
+Imperative programming and mutation are supported, but they should not be the default.
+
+Use mutable bindings, destructive collection operations, and imperative loops only when explicitly requested or when optimizing a solution for performance.
+
+When solving a problem, first express the solution functionally. Optimize afterwards if necessary, preserving correctness and the original semantics.
+
+Do not translate imperative algorithms from other languages mechanically into Calque. Think in terms of values, transformations, composition, and types.
+
+**Correctness first. Functional by default. Imperative when necessary.**
+
+- Prefer destructuring directly in lambda parameters rather than accepting a tuple and destructuring it inside the function body.
+- Use nested destructuring to extract structured values naturally.
+- Prefer destructuring over manual tuple projections such as `fst` and `snd` when it improves readability.
+- Avoid unnecessary `do` or `block` wrappers when function bodies already support multiple expressions.
+
+For example, prefer:
+
+```que
+(let add
+  (lambda ({a b})
+    (+ a b)))
+```
+
+Instead of:
+
+```que
+(let add
+  (lambda (pair)
+    (let {a b} pair)
+    (+ a b)))
+```
+
+Use Calque's expressive syntax to eliminate unnecessary intermediate bindings and boilerplate. Aim for concise, declarative, idiomatic functional code.
 
 ## The essential model
 
@@ -97,8 +143,8 @@ node calque-ai.mjs run-wasi task/day1.que --allow read,print --sandbox ./task
 `println!` takes text. Convert an `Int` with `Integer->String`.
 
 Before an Advent of Code or file-processing task, read these local pages in
-addition to this guide: `docs/language/collections.md` and
-`docs/compiler/ffi.md`. In particular, strings are `[Char]`, character
+addition to this guide: `docs/src/language/collections.md` and
+`docs/src/compiler/ffi.md`. In particular, strings are `[Char]`, character
 comparison uses `=#`, and file I/O is capability-gated.
 
 ## Required workflow
@@ -136,8 +182,8 @@ or an explanation unless they ask for one.
 
 ## Where to look next
 
-- `docs/language/tour.md` — the best general starting point.
-- `docs/standard-library/by-example.md` — practical functions and examples.
-- `docs/compiler/ffi.md` — file I/O, printing, and WASI permissions.
-- `docs/reference/pitfalls-and-style.md` — avoid common errors.
-- `docs/reference/quick-reference.md` — compact syntax reference.
+- `docs/src/language/tour.md` — the best general starting point.
+- `docs/src/standard-library/by-example.md` — practical functions and examples.
+- `docs/src/compiler/ffi.md` — file I/O, printing, and WASI permissions.
+- `docs/src/reference/pitfalls-and-style.md` — avoid common errors.
+- `docs/src/reference/quick-reference.md` — compact syntax reference.

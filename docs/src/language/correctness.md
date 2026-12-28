@@ -182,6 +182,43 @@ declared loop invariants, explicit termination measures,
 and an optional solver fallback, see the [Checked Calque
 roadmap](../compiler/checked-calque-roadmap.md).
 
+## Positional arguments in contracts
+
+In `requires` and `ensures`, `arg-0` refers to the first argument, `arg-1`
+to the second, and so on. Each position refers to a whole argument before
+destructuring. For example, this function takes one pair. Its precondition
+bounds both fields so the addition fits in an `Int`.
+
+```que
+(sig add ({Int Int} -> Int)
+  (requires (and (>= (fst arg-0) 0) (<= (fst arg-0) 10)
+                 (>= (snd arg-0) 0) (<= (snd arg-0) 10)))
+  (ensures (= result (+ (fst arg-0) (snd arg-0)))))
+(let add (lambda ({a b}) (+ a b)))
+```
+
+A contract can mix named and positional references. For example, in
+`(lambda (x _ y) ...)`, `x` and `arg-0` refer to the same value, `arg-1`
+refers to the ignored argument, and `arg-2` refers to `y`. Nested patterns
+still occupy one position. The aliases exist only in contracts. An
+out-of-range position or a name that denotes two different parameters is
+an error.
+
+The equality in the example describes the result. Strict checking also
+requires evidence that the arithmetic is safe, supplied here by the bounds.
+
+## Local function contracts
+
+A signature belongs to its binding in the same scope. A local function may
+refer to an immutable value captured from its enclosing function. Once its
+body verifies, its postcondition can establish facts about a call returned
+from the enclosing function, including calls in conditional branches.
+
+A recursive call can use its own postcondition as an induction hypothesis
+only when termination analysis proves a decreasing measure. Every recursive
+call must also satisfy the precondition. A local definition that shadows an
+outer function must establish its own guarantees.
+
 ## Entry values in postconditions
 
 An `ensures` clause may refer to a named parameter's call-entry value using

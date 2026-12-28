@@ -2097,6 +2097,7 @@ pub struct SolveError {
 pub struct DeclaredType {
     pub typ: Type,
     rigid_vars: HashMap<u64, String>,
+    contract: Option<SignatureContract>,
 }
 
 /// The predicates attached to a `sig`. Their parameter names are supplied by
@@ -2112,7 +2113,6 @@ pub struct InferenceContext {
     pub env: TypeEnv,
     pub mut_scopes: Vec<HashSet<String>>,
     pub declared_type_scopes: Vec<HashMap<String, (DeclaredType, bool)>>,
-    signature_contracts: HashMap<String, SignatureContract>,
     pub enum_scopes: Vec<HashMap<String, Arc<EnumType>>>,
     pub record_scopes: Vec<HashMap<String, Arc<RecordType>>>,
     pub lambda_scope_bases: Vec<usize>,
@@ -2608,7 +2608,7 @@ fn parse_declared_type_hint(
             _ => None,
         })
         .collect();
-    Ok(DeclaredType { typ, rigid_vars })
+    Ok(DeclaredType { typ, rigid_vars, contract: None })
 }
 
 fn parse_type_hint_with_named_vars(
@@ -2845,14 +2845,13 @@ fn infer_sig(exprs: &[Expression], ctx: &mut InferenceContext) -> Result<Type, S
             _ => unreachable!("validated contract keyword"),
         }
     }
-    let typ = parse_declared_type_hint(type_expr, ctx)?;
-    ctx.declare_type(local_name.clone(), typ)?;
+    // Keep clauses on the scoped declaration. A nested binding with the
+    // same spelling cannot consume or overwrite a pending outer signature.
+    let mut typ = parse_declared_type_hint(type_expr, ctx)?;
     if requires.is_some() || ensures.is_some() {
-        ctx.signature_contracts.insert(
-            local_name.clone(),
-            SignatureContract { requires, ensures },
-        );
+        typ.contract = Some(SignatureContract { requires, ensures });
     }
+    ctx.declare_type(local_name.clone(), typ)?;
     if ctx.collect_expr_types {
         ctx.expr_types.insert(
             expression_id(&exprs[1]),
@@ -4221,7 +4220,6 @@ fn infer_rec(exprs: &[Expression], ctx: &mut InferenceContext) -> Result<Type, S
     if let Expression::Word(var_name) = var_expr {
         let name = var_name.to_string();
         let declared_type = ctx.declared_type_in_current_scope(&name);
-        let signature_contract = ctx.signature_contracts.get(&name).cloned();
 
         // assign a fresh monotype placeholder
         let tv = ctx.fresh_var();
@@ -4300,7 +4298,7 @@ fn infer_rec(exprs: &[Expression], ctx: &mut InferenceContext) -> Result<Type, S
                 &name,
                 value_expr,
                 &declared_type.typ,
-                signature_contract,
+                declared_type.contract.as_ref(),
                 ctx,
             )?;
         } else {
@@ -4318,7 +4316,6 @@ fn infer_rec(exprs: &[Expression], ctx: &mut InferenceContext) -> Result<Type, S
                 .remove(&name);
             ctx.env.insert(name.clone(), scheme)?;
         }
-        ctx.signature_contracts.remove(&name);
         Ok(Type::Unit)
     } else {
         Err("Let variable must be a variable name".to_string())
@@ -4340,6 +4337,56 @@ fn signature_function_parts(typ: &Type) -> (Vec<Type>, Type) {
     (params, current.clone())
 }
 
+/// Use the actual lambda slots, including the whole input of each pattern.
+pub fn contract_parameter_names(lambda: &[Expression]) -> Option<Vec<String>> {
+    lambda
+        .get(1..lambda.len().checked_sub(1)?)?
+        .iter()
+        .map(|arg| match arg {
+            Expression::Word(name) => Some(name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Resolve zero-based references to whole arguments before checking a
+/// signature. Destructured parameters have generated names at this point.
+pub fn resolve_contract_arguments(
+    expr: &Expression,
+    params: &[String],
+) -> Result<Expression, String> {
+    match expr {
+        Expression::Word(name) => {
+            let Some(digits) = crate::parser::contract_argument_digits(name) else {
+                return Ok(expr.clone());
+            };
+            let index = digits.parse::<usize>().ok();
+            let param = index.and_then(|i| params.get(i)).ok_or_else(|| {
+                format!(
+                    "sig contract: {name} is outside the {} parameters",
+                    params.len()
+                )
+            })?;
+            if params
+                .iter()
+                .enumerate()
+                .any(|(i, p)| p == name && index != Some(i))
+            {
+                return Err(format!(
+                    "sig contract: ambiguous positional parameter {name}"
+                ));
+            }
+            Ok(Expression::Word(param.clone()))
+        }
+        Expression::Apply(items) => items
+            .iter()
+            .map(|item| resolve_contract_arguments(item, params))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Expression::Apply),
+        _ => Ok(expr.clone()),
+    }
+}
+
 fn check_contract_predicate_type(
     predicate: &Expression,
     params: &[String],
@@ -4347,7 +4394,9 @@ fn check_contract_predicate_type(
     result_type: Option<&Type>,
     ctx: &InferenceContext,
 ) -> Result<(), String> {
-    let predicate = normalize_old_contract_expression(predicate, params, result_type.is_some())?;
+    let source = predicate;
+    let predicate = resolve_contract_arguments(source, params)?;
+    let predicate = normalize_old_contract_expression(&predicate, params, result_type.is_some())?;
     let mut contract_ctx = ctx.clone();
     contract_ctx.enter_lexical_scope();
     let checked = (|| -> Result<(), String> {
@@ -4357,9 +4406,10 @@ fn check_contract_predicate_type(
                 .insert(name.clone(), TypeScheme::monotype(typ.clone()))?;
         }
         if let Some(result_type) = result_type {
-            contract_ctx
-                .env
-                .insert("result".to_string(), TypeScheme::monotype(result_type.clone()))?;
+            contract_ctx.env.insert(
+                "result".to_string(),
+                TypeScheme::monotype(result_type.clone()),
+            )?;
         }
         let inferred = infer_expr(&predicate, &mut contract_ctx)?;
         contract_ctx.add_constraint(
@@ -4372,7 +4422,18 @@ fn check_contract_predicate_type(
             .map_err(|error| error.message)
     })();
     contract_ctx.exit_lexical_scope();
-    checked.map_err(|error| format!("sig contract must be a Bool expression: {error}"))
+    checked.map_err(|error| {
+        let detail = if source.to_lisp() != predicate.to_lisp() {
+            format!(
+                "{}\n{}",
+                error.lines().next().unwrap_or_default(),
+                source.to_lisp()
+            )
+        } else {
+            error
+        };
+        format!("sig contract must be a Bool expression: {detail}")
+    })
 }
 
 /// `old` belongs to a postcondition, not to the runtime language.  At the
@@ -4412,7 +4473,7 @@ fn check_signature_contracts_for_binding(
     name: &str,
     value_expr: &Expression,
     signature_type: &Type,
-    contract: Option<SignatureContract>,
+    contract: Option<&SignatureContract>,
     ctx: &InferenceContext,
 ) -> Result<(), String> {
     let Some(contract) = contract else {
@@ -4424,16 +4485,7 @@ fn check_signature_contracts_for_binding(
     if !matches!(lambda.first(), Some(Expression::Word(keyword)) if keyword == "lambda") {
         return Err(format!("sig contract for '{name}' requires a lambda binding"));
     }
-    let params: Option<Vec<String>> = lambda
-        .iter()
-        .skip(1)
-        .take(lambda.len().saturating_sub(2))
-        .map(|parameter| match parameter {
-            Expression::Word(name) => Some(name.clone()),
-            _ => None,
-        })
-        .collect();
-    let Some(params) = params else {
+    let Some(params) = contract_parameter_names(lambda) else {
         return Err(format!("sig contract for '{name}' requires named lambda parameters"));
     };
     let (param_types, result_type) = signature_function_parts(signature_type);
@@ -4468,7 +4520,6 @@ fn infer_let(exprs: &[Expression], ctx: &mut InferenceContext) -> Result<Type, S
     if let Expression::Word(var_name) = var_expr {
         let value_type = infer_expr(value_expr, ctx)?;
         let declared_type = ctx.declared_type_in_current_scope(var_name);
-        let signature_contract = ctx.signature_contracts.get(var_name).cloned();
 
         let constraints_vec: Vec<(Type, Type, TypeError)> = ctx
             .constraints
@@ -4517,11 +4568,10 @@ fn infer_let(exprs: &[Expression], ctx: &mut InferenceContext) -> Result<Type, S
                 var_name,
                 value_expr,
                 &declared_type.typ,
-                signature_contract,
+                declared_type.contract.as_ref(),
                 ctx,
             )?;
         }
-        ctx.signature_contracts.remove(var_name);
         ctx.env.insert(var_name.clone(), scheme)?;
         Ok(Type::Unit)
     } else {
@@ -5155,7 +5205,6 @@ fn infer_with_builtins_typed_internal(
         env,
         mut_scopes: vec![HashSet::new()],
         declared_type_scopes: vec![HashMap::new()],
-        signature_contracts: HashMap::new(),
         enum_scopes: vec![HashMap::new()],
         record_scopes: vec![HashMap::new()],
         lambda_scope_bases: Vec::new(),
