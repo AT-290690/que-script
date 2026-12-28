@@ -454,6 +454,7 @@ fn compile_expr_to_js_inner(expr: &Expression, in_lambda_body: bool) -> String {
                         compile_expr_to_js(&items[1]),
                         compile_expr_to_js(&items[2])
                     ),
+                    "empty!" => format!("(({}).length = 0, 0)", compile_expr_to_js(&items[1])),
                     "pop!" => format!("({}.pop(),0)", compile_expr_to_js(&items[1])),
                     "pop-val!" => format!("({}.pop())", compile_expr_to_js(&items[1])),
                     "alter!" => {

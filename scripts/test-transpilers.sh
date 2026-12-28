@@ -40,4 +40,6 @@ run_fixture() {
 run_fixture "$root_dir/miscs/transpilers/testdata/adt.que" 7
 run_fixture "$root_dir/miscs/transpilers/testdata/recursive_enum.que" 7
 
-echo "transpiler ADT regression passed"
+run_fixture "$root_dir/miscs/transpilers/testdata/empty.que" 7
+
+echo "transpiler regressions passed"

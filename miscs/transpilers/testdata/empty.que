@@ -1,0 +1,7 @@
+(let xs [1 2 3])
+(let alias xs)
+(empty! alias)
+(let cleared (length xs))
+(empty! xs)
+(push! 7 xs)
+(+ cleared (get 0 alias))

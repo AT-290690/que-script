@@ -494,6 +494,10 @@ fn compile_expr_inner(expr: &Expression, mut_vars: &HashSet<String>, in_fn_body:
                         compile_expr_inner(&items[1], mut_vars, false),
                         compile_expr_inner(&items[2], mut_vars, false)
                     ),
+                    "empty!" => format!(
+                        "(do (.clear ^java.util.List {}) 0)",
+                        compile_expr_inner(&items[1], mut_vars, false)
+                    ),
                     "pop!" => format!(
                         "(do (q-pop! {}) 0)",
                         compile_expr_inner(&items[1], mut_vars, false)

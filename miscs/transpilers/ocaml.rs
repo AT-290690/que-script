@@ -598,6 +598,10 @@ fn compile_expr_inner(node: &TypedExpression, mut_vars: &HashSet<String>) -> Str
                             .unwrap_or_else(|| "(vec_of_array [||])".to_string());
                         format!("(let _ = {} in let _ = {} in 0)", n, a)
                     }
+                    "empty!" => {
+                        let a = compile_expr_inner(&node.children[1], mut_vars);
+                        format!("(({}).data <- [||]; 0)", a)
+                    }
                     "pop!" => {
                         let a = node
                             .children
