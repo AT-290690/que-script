@@ -498,19 +498,31 @@ fn join_states(left: &AbstractState, right: &AbstractState) -> AbstractState {
         .filter(|(name, value)| right.integer_constants.get(*name) == Some(*value))
         .map(|(name, value)| (name.clone(), *value))
         .collect();
-    let integer_ranges: HashMap<String, IntInterval> = left
-        .integer_ranges
-        .iter()
-        .filter_map(|(name, left_range)| {
-            right.integer_ranges.get(name).map(|right_range| {
-                (
-                    name.clone(),
-                    IntInterval {
-                        min: left_range.min.min(right_range.min),
-                        max: left_range.max.max(right_range.max),
-                    },
-                )
-            })
+    // A loop entry often has an exact constant while its back edge has a
+    // range after a mutable update.  Treat both representations as intervals
+    // at a control-flow join; requiring a range on *both* edges used to erase
+    // the value completely on the first iteration.
+    let mut integer_range_names: HashSet<String> = left.integer_ranges.keys().cloned().collect();
+    integer_range_names.extend(right.integer_ranges.keys().cloned());
+    integer_range_names.extend(left.integer_constants.keys().cloned());
+    integer_range_names.extend(right.integer_constants.keys().cloned());
+    let range_at = |state: &AbstractState, name: &str| {
+        state
+            .integer_ranges
+            .get(name)
+            .copied()
+            .or_else(|| state.integer_constants.get(name).copied().map(IntInterval::exact))
+    };
+    let integer_ranges: HashMap<String, IntInterval> = integer_range_names
+        .into_iter()
+        .filter_map(|name| {
+            Some((
+                name.clone(),
+                IntInterval {
+                    min: range_at(left, &name)?.min.min(range_at(right, &name)?.min),
+                    max: range_at(left, &name)?.max.max(range_at(right, &name)?.max),
+                },
+            ))
         })
         .collect();
     let integer_alternatives = integer_ranges
@@ -1677,12 +1689,11 @@ fn product_lower_is_safe(pair: &(String, String), state: &AbstractState) -> bool
 }
 
 fn refined_integer_interval(expr: &Expression, state: &AbstractState) -> IntInterval {
-    state
-        .integer_ranges
-        .get(&canonical_scalar(expr, state))
-        .copied()
-        .or_else(|| integer_interval(expr, state))
-        .unwrap_or(IntInterval::I32)
+    // `integer_interval` intersects stored ranges with sign and affine path
+    // facts.  Looking up `integer_ranges` first bypassed those refinements
+    // after loop widening and made a known non-negative counter look like an
+    // arbitrary Int again.
+    integer_interval(expr, state).unwrap_or(IntInterval::I32)
 }
 
 fn materialize_product_expression_safety(
@@ -1959,6 +1970,16 @@ fn affine_interval_from_atoms(terms: &AffineTerms, state: &AbstractState) -> Opt
                     .copied()
                     .map(IntInterval::exact)
             })
+            // `nonnegative` is an ordinary scalar range fact.  Affine
+            // evaluation must see it too: otherwise a relation such as
+            // `left <= right` cannot bound `right - left` after the mutable
+            // operands have widened beyond their original constants.
+            .or_else(|| {
+                state.nonnegative.contains(atom).then_some(IntInterval {
+                    min: 0,
+                    max: i32::MAX as i64,
+                })
+            })
             .unwrap_or(IntInterval::I32);
         let (min, max) = if *coefficient >= 0 {
             (
@@ -1999,10 +2020,18 @@ fn affine_upper_bound(terms: &AffineTerms, state: &AbstractState) -> Option<i64>
         }
         needed.retain(|_, coefficient| *coefficient != 0);
         let needed = AffineTerms(needed.into_iter().collect());
-        let Some(second_bound) = state.affine_upper_bounds.get(&needed) else {
+        // The companion may be an explicit relational fact, or an ordinary
+        // scalar/sign interval.  The latter is what lets `left >= 0` combine
+        // with `left < right` to establish `right >= 1` after loop widening.
+        let second_bound = state
+            .affine_upper_bounds
+            .get(&needed)
+            .copied()
+            .or_else(|| affine_interval_from_atoms(&needed, state).map(|range| range.max));
+        let Some(second_bound) = second_bound else {
             continue;
         };
-        let Some(candidate) = first_bound.checked_add(*second_bound) else {
+        let Some(candidate) = first_bound.checked_add(second_bound) else {
             continue;
         };
         bound = bound.min(candidate);
@@ -2018,6 +2047,29 @@ fn affine_interval(expr: &Expression, state: &AbstractState) -> Option<IntInterv
         .checked_neg()?
         .checked_add(constant)?;
     Some(IntInterval { min, max })
+}
+
+/// Recover a scalar interval from the affine fact domain.  Scalar range
+/// widening deliberately forgets correlations, so a mutable `right` may have
+/// the broad range `0..Int::MAX` while a path fact still establishes
+/// `left < right` and `left >= 0`.  Querying the one-atom affine expression
+/// restores the useful consequence (`right >= 1`) without treating it as a
+/// new, unconditional fact.
+fn affine_atom_interval(atom: &str, state: &AbstractState) -> Option<IntInterval> {
+    if !state
+        .affine_upper_bounds
+        .keys()
+        .any(|terms| terms.0.iter().any(|(name, _)| name == atom))
+    {
+        return None;
+    }
+    let terms = AffineTerms(vec![(atom.to_string(), 1)]);
+    let maximum = affine_upper_bound(&terms, state)?;
+    let minimum = affine_upper_bound(&negate_affine_terms(&terms), state)?.checked_neg()?;
+    Some(IntInterval {
+        min: minimum,
+        max: maximum,
+    })
 }
 
 fn record_affine_comparison(
@@ -2436,7 +2488,7 @@ fn integer_interval_at_depth(
         Expression::Int(value) => Some(IntInterval::exact(*value)),
         Expression::Word(name) => {
             let key = canonical_scalar(expr, state);
-            state
+            let mut direct = state
                 .integer_ranges
                 .get(&key)
                 .copied()
@@ -2448,12 +2500,28 @@ fn integer_interval_at_depth(
                         .copied()
                         .map(IntInterval::exact)
                 })
-                .or_else(|| {
-                    state.nonnegative.contains(name).then_some(IntInterval {
-                        min: 0,
-                        max: i32::MAX as i64,
-                    })
-                })
+                ;
+            // A widened interval must not erase an independently established
+            // sign refinement.  Keeping `0..Int::MAX` here is essential for
+            // relational loop facts after the scalar endpoints widen.
+            if state.nonnegative.contains(name) || state.nonnegative.contains(&key) {
+                direct = Some(match direct.unwrap_or(IntInterval::I32) {
+                    IntInterval { min, max } => IntInterval {
+                        min: min.max(0),
+                        max,
+                    },
+                });
+            }
+            let relational = affine_atom_interval(&key, state)
+                .or_else(|| (key != *name).then(|| affine_atom_interval(name, state)).flatten());
+            match (direct, relational) {
+                (Some(direct), Some(relational)) => Some(IntInterval {
+                    min: direct.min.max(relational.min),
+                    max: direct.max.min(relational.max),
+                }),
+                (Some(range), None) | (None, Some(range)) => Some(range),
+                (None, None) => None,
+            }
         }
         Expression::Apply(items) => match items.as_slice() {
             [Expression::Word(op), value] if op == "length" => {
@@ -6116,9 +6184,10 @@ fn affine_bounds_after_self_update(
 }
 
 fn assign_abstract_scalar(name: &str, value: &Expression, facts: &mut AbstractState) {
-    let remains_nonnegative = expression_is_nonnegative(value, facts);
     let constant = integer_constant(value, facts);
     let interval = integer_interval(value, facts).filter(|range| range.fits_i32());
+    let remains_nonnegative = expression_is_nonnegative(value, facts)
+        || interval.is_some_and(|range| range.min >= 0);
     let alternatives = integer_interval_alternatives(value, facts).map(|ranges| {
         normalize_intervals(
             ranges
@@ -6904,6 +6973,165 @@ fn counter_path_progress(
     }
 }
 
+/// Recognize a strict, non-negative affine gap such as `right - left > 0`.
+/// The names are recovered from the expression; nothing here depends on a
+/// particular two-pointer algorithm or on conventional variable names.
+fn positive_gap_guard(expr: &Expression) -> Option<(&str, &str)> {
+    let Expression::Apply(items) = expr else {
+        return None;
+    };
+    let (gap, bound) = match items.as_slice() {
+        [Expression::Word(op), gap, Expression::Int(0)] if op == ">" => (gap, 0),
+        [Expression::Word(op), Expression::Int(0), gap] if op == "<" => (gap, 0),
+        [Expression::Word(op), gap, Expression::Int(1)] if op == ">=" => (gap, 1),
+        [Expression::Word(op), Expression::Int(1), gap] if op == "<=" => (gap, 1),
+        _ => return None,
+    };
+    if bound != 0 && bound != 1 {
+        return None;
+    }
+    let Expression::Apply(parts) = gap else {
+        return None;
+    };
+    match parts.as_slice() {
+        [Expression::Word(op), Expression::Word(upper), Expression::Word(lower)] if op == "-" => {
+            Some((upper, lower))
+        }
+        _ => None,
+    }
+}
+
+fn positive_step(value: &Expression, facts: &AbstractState) -> bool {
+    integer_interval(value, facts).is_some_and(|range| range.min > 0)
+}
+
+/// Determine whether every path through `expr` strictly decreases the gap
+/// `upper - lower`: either the upper endpoint moves down or the lower endpoint
+/// moves up.  Updating either endpoint in any other way invalidates the proof.
+fn gap_path_progress(
+    expr: &Expression,
+    upper: &str,
+    lower: &str,
+    facts: &AbstractState,
+) -> PathProgress<CounterStep> {
+    let Expression::Apply(items) = expr else {
+        return PathProgress::unchanged(CounterStep::Unchanged);
+    };
+    if matches!(items.first(), Some(Expression::Word(op)) if op == "lambda" || op == "letrec") {
+        return PathProgress::unchanged(CounterStep::Unchanged);
+    }
+    if let [Expression::Word(op), Expression::Word(target), value] = items.as_slice() {
+        if op == "alter!" && (target == upper || target == lower) {
+            let decreases = match value {
+                Expression::Apply(parts) => match parts.as_slice() {
+                    [Expression::Word(operator), Expression::Word(variable), step]
+                        if variable == upper && target == upper && operator == "-" =>
+                    {
+                        positive_step(step, facts)
+                    }
+                    [Expression::Word(operator), Expression::Word(variable), step]
+                        if variable == lower && target == lower && operator == "+" =>
+                    {
+                        positive_step(step, facts)
+                    }
+                    [Expression::Word(operator), step, Expression::Word(variable)]
+                        if variable == lower && target == lower && operator == "+" =>
+                    {
+                        positive_step(step, facts)
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
+            return PathProgress::update(if decreases {
+                CounterStep::Decrease
+            } else {
+                CounterStep::Unknown
+            });
+        }
+    }
+    match items.first().and_then(word).unwrap_or("") {
+        "if" if items.len() >= 3 => {
+            let otherwise = PathProgress::unchanged(CounterStep::Unchanged);
+            let branch = match predicate_truth(&items[1], facts, 0) {
+                Some(true) => gap_path_progress(&items[2], upper, lower, facts),
+                Some(false) => items
+                    .get(3)
+                    .map(|expr| gap_path_progress(expr, upper, lower, facts))
+                    .unwrap_or(otherwise),
+                None => gap_path_progress(&items[2], upper, lower, facts).either(
+                    items
+                        .get(3)
+                        .map(|expr| gap_path_progress(expr, upper, lower, facts))
+                        .unwrap_or(otherwise),
+                    CounterStep::Unknown,
+                ),
+            };
+            branch
+        }
+        "do" | "block" => items.iter().skip(1).fold(
+            PathProgress::unchanged(CounterStep::Unchanged),
+            |progress, child| {
+                progress.then(
+                    gap_path_progress(child, upper, lower, facts),
+                    CounterStep::Unknown,
+                )
+            },
+        ),
+        _ => items.iter().skip(1).fold(
+            PathProgress::unchanged(CounterStep::Unchanged),
+            |progress, child| {
+                progress.then(
+                    gap_path_progress(child, upper, lower, facts),
+                    CounterStep::Unknown,
+                )
+            },
+        ),
+    }
+}
+
+fn gap_updates_are_i32_safe(
+    expr: &Expression,
+    upper: &str,
+    lower: &str,
+    facts: &AbstractState,
+) -> bool {
+    let Expression::Apply(items) = expr else {
+        return true;
+    };
+    if matches!(items.first(), Some(Expression::Word(op)) if op == "lambda" || op == "letrec") {
+        return true;
+    }
+    if let [Expression::Word(op), Expression::Word(target), value] = items.as_slice() {
+        if op == "alter!" && (target == upper || target == lower) {
+            return integer_interval(value, facts).is_some_and(|range| range.fits_i32());
+        }
+    }
+    items
+        .iter()
+        .skip(1)
+        .all(|child| gap_updates_are_i32_safe(child, upper, lower, facts))
+}
+
+fn relational_gap_progress<'a>(
+    condition: &Expression,
+    body: impl IntoIterator<Item = &'a Expression>,
+    facts: &AbstractState,
+) -> Option<(String, String)> {
+    let (upper, lower) = positive_gap_guard(condition)?;
+    let mut progress = PathProgress::unchanged(CounterStep::Unchanged);
+    let mut safe = true;
+    for expression in body {
+        progress = progress.then(
+            gap_path_progress(expression, upper, lower, facts),
+            CounterStep::Unknown,
+        );
+        safe &= gap_updates_are_i32_safe(expression, upper, lower, facts);
+    }
+    (progress.must_update && progress.direction == CounterStep::Decrease && safe)
+        .then(|| (upper.to_string(), lower.to_string()))
+}
+
 fn size_progress_sequence<'a>(
     expressions: impl IntoIterator<Item = &'a Expression>,
     name: &str,
@@ -7284,7 +7512,23 @@ fn analyze_while_termination(
         );
         return;
     }
-    let mut scalar_progress_proven = false;
+    let relational_gap = relational_gap_progress(condition, items.iter().skip(2), &loop_facts);
+    if positive_gap_guard(condition).is_some()
+        && relational_gap.is_none()
+        && updates.keys().any(|name| {
+            positive_gap_guard(condition)
+                .is_some_and(|(upper, lower)| name == upper || name == lower)
+        })
+    {
+        record_diagnostic(
+            diagnostics,
+            format!(
+                "termination: loop measure `{}` is not guaranteed to decrease on every path",
+                condition.to_lisp()
+            ),
+        );
+    }
+    let mut scalar_progress_proven = relational_gap.is_some();
     let altered_names: HashSet<&str> = updates.keys().map(String::as_str).collect();
     for name in updates.keys() {
         let mut comparisons = Vec::new();
@@ -11457,6 +11701,7 @@ fn collect_termination_findings(
             }
             let loop_facts = state_for_true_branch(condition, &header_facts);
             let altered_names: HashSet<&str> = updates.keys().map(String::as_str).collect();
+            let relational_gap = relational_gap_progress(condition, items.iter().skip(2), &loop_facts);
             let scalar_proof = updates.keys().find_map(|name| {
                 let mut progress =
                     counter_progress_sequence(items.iter().skip(2), name, &loop_facts);
@@ -11506,7 +11751,18 @@ fn collect_termination_findings(
                     (progress.must_update && progress.direction == expected)
                         .then(|| name.to_string())
                 });
-            if competing_bound && scalar_proof.is_some() {
+            if let Some((upper, lower)) = relational_gap {
+                findings.push(TerminationFinding {
+                    subject,
+                    status: "proven".to_string(),
+                    measure: Some(format!("{upper} - {lower}")),
+                    reason: "the strict interval decreases on every loop path".to_string(),
+                    proof: vec![
+                        format!("condition: {}", condition.to_lisp()),
+                        format!("measure: {upper} - {lower}"),
+                    ],
+                });
+            } else if competing_bound && scalar_proof.is_some() {
                 findings.push(TerminationFinding {
                     subject,
                     status: "unknown".to_string(),
@@ -16613,6 +16869,36 @@ mod tests {
         let error = analyze(unsafe_update, 1)
             .expect_err("an arbitrary reassignment must not retain the old relation");
         assert!(error.contains("overflow") || error.contains("underflow"), "{error}");
+    }
+
+    #[test]
+    fn relational_loop_keeps_a_shared_gap_across_conditional_updates() {
+        let source = r#"
+            (let probe
+              (lambda (flag)
+                (mut left 0)
+                (mut right 2)
+                (while (> (- right left) 0)
+                  (if flag
+                    (alter! right (- right 1))
+                    (alter! left (+ left 1))))
+                (- right left)))
+        "#;
+        assert_eq!(analyze(source, 1), Ok(()));
+
+        let non_progressing_branch = r#"
+            (let probe
+              (lambda (flag)
+                (mut left 0)
+                (mut right 2)
+                (while (> (- right left) 0)
+                  (if flag
+                    (alter! right (- right 1))
+                    nil))))
+        "#;
+        assert!(analyze(non_progressing_branch, 1)
+            .expect_err("every loop branch must shrink the shared interval")
+            .contains("termination"));
     }
 
     #[test]
