@@ -129,6 +129,27 @@ affine relations such as `a + b <= 2147483647`. Arithmetic ranges are
 calculated in a wider analysis domain, then checked against the signed `i32`
 range used by `Int`.
 
+### Element predicates in pipelines
+
+A selection establishes a fact about each value it keeps. The analyser uses
+that fact when checking a later callback, even if you bind the intermediate
+vector to a name.
+
+```que
+(let safe-squares
+  (lambda (xs)
+    (|> xs
+        (select (lambda (x) (*/safe? x x)))
+        (map square))))
+
+(safe-squares [1 50000 -3]) ; [1 9]
+```
+
+The selection discards `50000` because its square exceeds the `Int` range.
+It does not guarantee that any values remain. Replacing or appending an
+element, including through an alias, invalidates the selection predicate.
+A callback that replaces values must establish its own guarantees.
+
 ### Control flow and loops
 
 The analyser refines facts independently along each branch. Where paths meet,

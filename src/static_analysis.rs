@@ -458,6 +458,7 @@ struct AbstractState {
     /// contracts are installed after the bundled library is analysed and are
     /// invalidated by a user binding with the same name.
     collection_refiners: HashMap<String, bool>,
+    callback_depth: usize,
     /// Universal predicates established for every element of a collection.
     /// Each expression uses the private placeholder
     /// `__calque_refined_element`; it is instantiated only after a proven
@@ -713,6 +714,7 @@ fn join_states(left: &AbstractState, right: &AbstractState) -> AbstractState {
         callable_aliases,
         effect_callable_values,
         partial_contract_aliases,
+        callback_depth: left.callback_depth,
         collection_refiners: left
             .collection_refiners
             .iter()
@@ -3008,14 +3010,20 @@ fn validate_unary_collection_callback(
     facts: &AbstractState,
     diagnostics: &mut AnalysisSink,
 ) {
-    let element = Expression::Word("__static_analysis_element".to_string());
+    // Nested callbacks must not inherit facts about an outer element.
+    let element = Expression::Word(format!(
+        "__static_analysis_element_{}",
+        facts.callback_depth
+    ));
     // A collection produced by `filter` or `exclude` carries a fact about
     // every element it retains.  Preserve that fact when checking a later
     // higher-order callback.  This is intentionally about the predicate's
     // meaning, rather than any particular later operation: it proves both
     // `(map car (exclude empty? xs))` and, for example, a numeric predicate
     // used by a later division.
-    let element_facts = retained_element_facts(input, facts, &element);
+    let mut element_facts = facts.clone();
+    element_facts.callback_depth += 1;
+    apply_element_templates(input, &element, &mut element_facts, true);
     validate_unary_callback_application(callback, &element, &element_facts, diagnostics, 0);
 }
 
@@ -3653,55 +3661,113 @@ fn invalidate_captured_callback_mutations(
     mutated
 }
 
-/// Return the facts that hold for one element read from `collection`.
-///
-/// `filter predicate xs` retains values for which `predicate` is true, while
-/// `exclude predicate xs` retains values for which it is false.  Apply that
-/// branch fact to the synthetic collection element used by higher-order
-/// callback checking.  The recursion also handles a chain of filters without
-/// needing to know how the eventual consumer is written (direct `map`, a
-/// composed function, `every?`, and so on).
-fn retained_element_facts(
+/// Collect predicates over an arbitrary output element. Resolve the callable
+/// before consulting its retention semantics, so aliases and partially
+/// applied selectors carry the same facts as the original function.
+fn collection_element_templates(
     collection: &Expression,
     facts: &AbstractState,
-    element: &Expression,
-) -> AbstractState {
+    depth: usize,
+) -> Vec<String> {
+    let mut templates = if facts.element_refinements.is_empty() {
+        Vec::new()
+    } else {
+        facts
+            .element_refinements
+            .get(&canonical_access(collection, facts))
+            .cloned()
+            .unwrap_or_default()
+    };
     let Expression::Apply(items) = collection else {
-        return facts.clone();
+        return templates;
     };
-    let [Expression::Word(op), predicate, input] = items.as_slice() else {
-        return facts.clone();
-    };
-    let Some(retained_when) = facts.collection_refiners.get(op).copied() else {
-        return facts.clone();
-    };
-
-    let input_facts = retained_element_facts(input, facts, element);
-    match predicate {
-        Expression::Word(name) => state_for_branch(
-            &Expression::Apply(vec![Expression::Word(name.clone()), element.clone()]),
-            &input_facts,
-            retained_when,
-        ),
-        Expression::Apply(lambda)
-            if matches!(lambda.first(), Some(Expression::Word(op)) if op == "lambda")
-                && lambda.len() == 3 =>
+    if depth >= 16 || items.is_empty() || items.first().and_then(word) == Some("lambda") {
+        return templates;
+    }
+    // Most bindings are unrelated to transformations. Avoid copying an
+    // entire argument tree for ordinary calls and vector literals.
+    if let Some(name) = items.first().and_then(word) {
+        if name != "cdr"
+            && !facts.collection_refiners.contains_key(name)
+            && !facts.callable_aliases.contains_key(name)
+            && !facts.partial_contract_aliases.contains_key(name)
+            && !facts.value_summaries.contains_key(name)
         {
-            let Some(parameter) = word(&lambda[1]) else {
-                return input_facts;
+            return templates;
+        }
+    }
+    let Some((op, args)) = contract_call_parts(&items[0], &items[1..], facts) else {
+        return templates;
+    };
+    if op == "cdr" {
+        if let Some(input) = args.last() {
+            templates.extend(collection_element_templates(input, facts, depth + 1));
+        }
+    } else if let (Some(retain), [callback, input]) =
+        (facts.collection_refiners.get(&op), args.as_slice())
+    {
+        templates.extend(collection_element_templates(input, facts, depth + 1));
+        if let Some(predicate) = unary_element_predicate_template(callback, facts) {
+            let template = if *retain {
+                predicate.to_lisp()
+            } else {
+                format!("(not {})", predicate.to_lisp())
             };
-            let substitutions = HashMap::from([(parameter, element)]);
-            let expanded = substitute_predicate_body(&lambda[2], &substitutions);
-            state_for_branch(&expanded, &input_facts, retained_when)
+            if !templates.contains(&template) {
+                templates.push(template);
+            }
         }
-        // A partial predicate, such as `(< 0)`, becomes a normal predicate
-        // application after its retained element supplies the final argument.
-        Expression::Apply(partial) if !partial.is_empty() => {
-            let mut call = partial.clone();
-            call.push(element.clone());
-            state_for_branch(&Expression::Apply(call), &input_facts, retained_when)
+    } else if let Some(summary) = facts.value_summaries.get(&op) {
+        // Follow a pure wrapper only when it returns a selector call. A
+        // length-preserving transformation can still replace every value.
+        if let Expression::Apply(body) = &summary.body {
+            if summary.params.len() == args.len()
+                && body.first().and_then(word).is_some_and(|head| {
+                    !summary.params.iter().any(|p| p == head)
+                        && facts
+                            .collection_refiners
+                            .contains_key(&resolved_callable_name(head, facts))
+                })
+            {
+                let substitutions = summary
+                    .params
+                    .iter()
+                    .map(String::as_str)
+                    .zip(&args)
+                    .collect();
+                let result = substitute_predicate_body(&summary.body, &substitutions);
+                templates.extend(collection_element_templates(&result, facts, depth + 1));
+            }
         }
-        _ => input_facts,
+    }
+    templates
+}
+
+/// Checked reads and higher-order calls consume the same universal facts.
+/// Instantiate a template only in the scope of the value being checked.
+fn apply_element_templates(
+    collection: &Expression,
+    element: &Expression,
+    facts: &mut AbstractState,
+    callback_scope: bool,
+) {
+    for template in collection_element_templates(collection, facts, 0) {
+        let Ok(parsed) = crate::parser::build(&template) else {
+            continue;
+        };
+        let substitutions = HashMap::from([(REFINED_ELEMENT_PLACEHOLDER, element)]);
+        let predicate = substitute_predicate_body(single_built_expression(&parsed), &substitutions);
+        *facts = state_for_true_branch(&predicate, facts);
+        if callback_scope {
+            // A callback can require the exact predicate even when its
+            // consequences cannot be reconstructed from scalar intervals.
+            let key = predicate.to_lisp();
+            let dependencies = boolean_condition_dependencies(&predicate, facts);
+            facts
+                .boolean_condition_dependencies
+                .insert(key.clone(), dependencies);
+            facts.boolean_constants.insert(key, true);
+        }
     }
 }
 
@@ -4356,6 +4422,23 @@ fn known_integer_predicate_at_depth(
     };
     if !matches!(op.as_str(), "=" | ">" | ">=" | "<" | "<=") {
         return None;
+    }
+
+    // A disjoint range can exclude a value inside its hull. Re-testing the
+    // same operand must not reintroduce an impossible equality branch.
+    if op == "=" {
+        for (value, bound) in [(left, right), (right, left)] {
+            if let Some(bound) = integer_constant(bound, state) {
+                let key = canonical_scalar(value, state);
+                if state.integer_alternatives.get(&key).is_some_and(|ranges| {
+                    !ranges.is_empty() && ranges.iter().all(|r| {
+                        i64::from(bound) < r.min || i64::from(bound) > r.max
+                    })
+                }) {
+                    return Some(false);
+                }
+            }
+        }
     }
 
     // Path conditions are retained as affine inequalities.  Consult them
@@ -5267,6 +5350,13 @@ fn predicate_truth(
             _ => facts.boolean_constants.get(value).copied(),
         };
     }
+    if facts.callback_depth > 0
+        && matches!(expr, Expression::Apply(_))
+        && !facts.boolean_constants.is_empty()
+        && facts.boolean_constants.get(&expr.to_lisp()) == Some(&true)
+    {
+        return Some(true);
+    }
     if let Some(known) = known_integer_predicate_at_depth(expr, facts, expansion_depth) {
         return Some(known);
     }
@@ -5481,35 +5571,70 @@ fn literal_vector_elements(expr: &Expression) -> Option<&[Expression]> {
         .then_some(&items[1..])
 }
 
-/// Turn a pure unary predicate into a template for one collection element.
-/// The template is only instantiated after a checked `get`, so it never
-/// claims a property for a non-existent element.
+/// Turn a pure unary predicate into a template for a checked read or a
+/// callback argument. It says nothing about the collection's length.
 fn unary_element_predicate_template(
     callback: &Expression,
     facts: &AbstractState,
 ) -> Option<Expression> {
-    let (parameter, body) = match callback {
-        Expression::Apply(items)
-            if matches!(items.first(), Some(Expression::Word(op)) if op == "lambda")
-                && items.len() == 3 =>
-        {
-            (word(&items[1])?.to_string(), items[2].clone())
-        }
-        Expression::Word(name) => {
-            let summary = facts.predicate_summaries.get(name)?;
-            let [parameter] = summary.params.as_slice() else {
+    let placeholder = Expression::Word(REFINED_ELEMENT_PLACEHOLDER.to_string());
+    let predicate = match callback {
+        Expression::Apply(items) if items.first().and_then(word) == Some("lambda") => {
+            let [_, Expression::Word(param), body] = items.as_slice() else {
                 return None;
             };
-            let parsed = crate::parser::build(&summary.body).ok()?;
-            (parameter.clone(), single_built_expression(&parsed).clone())
+            substitute_predicate_body(body, &HashMap::from([(param.as_str(), &placeholder)]))
         }
-        _ => return None,
+        _ => {
+            let (op, arguments) = contract_call_parts(callback, &[placeholder], facts)?;
+            if let Some(summary) = facts
+                .value_summaries
+                .get(&op)
+                .filter(|s| s.params.len() == 1)
+            {
+                let [argument] = arguments.as_slice() else {
+                    return None;
+                };
+                substitute_predicate_body(
+                    &summary.body,
+                    &HashMap::from([(summary.params[0].as_str(), argument)]),
+                )
+            } else {
+                let mut call = vec![Expression::Word(op)];
+                call.extend(arguments);
+                Expression::Apply(call)
+            }
+        }
     };
-    let placeholder = Expression::Word(REFINED_ELEMENT_PLACEHOLDER.to_string());
-    let substitutions = HashMap::from([(parameter.as_str(), &placeholder)]);
-    let body = substitute_predicate_body(&body, &substitutions);
-    (!expression_mentions_mutable_binding(&body, facts) && is_stable_contract_expression(&body))
-        .then_some(body)
+    stable_element_predicate(&predicate, facts, 0).then_some(predicate)
+}
+
+/// Permit user predicates when their definition and arguments reduce to
+/// stable expressions. Preserve the original application for guard analysis.
+fn stable_element_predicate(expr: &Expression, facts: &AbstractState, depth: usize) -> bool {
+    if depth >= 16 {
+        return false;
+    }
+    let Expression::Apply(items) = expr else {
+        return !expression_mentions_mutable_binding(expr, facts);
+    };
+    let Some((head, args)) = items.split_first() else {
+        return false;
+    };
+    let Some(op) = word(head) else { return false };
+    if !args
+        .iter()
+        .all(|arg| stable_element_predicate(arg, facts, depth + 1))
+    {
+        return false;
+    }
+    if is_stable_contract_operator(op) {
+        return true;
+    }
+    let Some(summary) = facts.value_summaries.get(op) else {
+        return false;
+    };
+    summary.params.len() == args.len() && stable_element_predicate(&summary.body, facts, depth + 1)
 }
 
 fn literal_quantifier_truth(
@@ -5583,51 +5708,18 @@ fn apply_element_refinements_to_safe_read(
     if op != "get" || !access_index_is_proven(collection, index, facts, false) {
         return;
     }
-    let key = canonical_access(collection, facts);
-    let templates = facts.element_refinements.get(&key).cloned().unwrap_or_default();
-    for template in templates {
-        let Ok(parsed) = crate::parser::build(&template) else {
-            continue;
-        };
-        let replacement = Expression::Word(name.to_string());
-        let substitutions = HashMap::from([(REFINED_ELEMENT_PLACEHOLDER, &replacement)]);
-        let predicate = substitute_predicate_body(single_built_expression(&parsed), &substitutions);
-        *facts = state_for_branch(&predicate, facts, true);
-    }
+    apply_element_templates(collection, &Expression::Word(name.to_string()), facts, false);
 }
 
-/// Transfer universal facts through collection operations whose result is a
-/// subset/reordering of one input. `cdr` is a core structural operation;
-/// filter/exclude are registered collection refiners, so aliases of those
-/// functions use the same path rather than a spelling-based special case.
-/// More general library functions will use authored preservation contracts.
 fn propagate_element_refinements_to_binding(
     name: &str,
     value: &Expression,
     facts: &mut AbstractState,
 ) {
-    let source = match value {
-        // Typed lowering represents the one-argument spelling `(cdr xs)` as
-        // either `(cdr xs)` or its explicit-count form `(cdr 1 xs)`.
-        Expression::Apply(items)
-            if matches!(items.first(), Some(Expression::Word(op)) if op == "cdr") =>
-        {
-            items.last()
-        }
-        Expression::Apply(items) if items.len() == 3 => {
-            let op = items.first().and_then(word).map(|op| resolved_callable_name(op, facts));
-            op.filter(|op| facts.collection_refiners.contains_key(op))
-                .and_then(|_| items.get(2))
-        }
-        _ => None,
-    };
-    let Some(source) = source else {
-        return;
-    };
-    let source = canonical_access(source, facts);
-    if let Some(predicates) = facts.element_refinements.get(&source).cloned() {
+    let templates = collection_element_templates(value, facts, 0);
+    if !templates.is_empty() {
         let target = canonical_access(&Expression::Word(name.to_string()), facts);
-        facts.element_refinements.insert(target, predicates);
+        facts.element_refinements.insert(target, templates);
     }
 }
 
@@ -5692,11 +5784,62 @@ fn is_canonical_collection_predicate(op: &str, facts: &AbstractState) -> bool {
     }
 }
 
-/// Whether evaluating an expression cannot mutate program state or invoke an
-/// unknown callback. This is intentionally a small core-language set used for
-/// reflexive contract facts only; it is not a replacement for effect
-/// inference. A possible trap is fine here: if evaluation returns, evaluating
-/// the identical expression has the identical value.
+/// Core operators that cannot mutate state or invoke an unknown callback.
+/// A possible trap is fine here. If evaluation returns, repeating it with
+/// identical operands gives the same value.
+fn is_stable_contract_operator(op: &str) -> bool {
+    matches!(
+        op,
+        "+" | "+#"
+            | "+."
+            | "-"
+            | "-#"
+            | "-."
+            | "*"
+            | "*#"
+            | "*."
+            | "/"
+            | "/#"
+            | "/."
+            | "%"
+            | "%."
+            | "="
+            | "=?"
+            | "=#"
+            | "=~"
+            | "=."
+            | "<"
+            | "<#"
+            | "<."
+            | ">"
+            | ">#"
+            | ">."
+            | "<="
+            | "<=#"
+            | "<=."
+            | ">="
+            | ">=#"
+            | ">=."
+            | "not"
+            | "and"
+            | "or"
+            | "if"
+            | "~"
+            | "^"
+            | "|"
+            | "&"
+            | "<<"
+            | ">>"
+            | "length"
+            | "empty?"
+            | "not-empty?"
+            | "in-bounds?"
+            | "Int->Dec"
+            | "Dec->Int"
+            | "char"
+    )
+}
+
 fn is_stable_contract_expression(expr: &Expression) -> bool {
     match expr {
         Expression::Int(_) | Expression::Dec(_) | Expression::Word(_) => true,
@@ -5704,56 +5847,8 @@ fn is_stable_contract_expression(expr: &Expression) -> bool {
             let Some(Expression::Word(op)) = items.first() else {
                 return false;
             };
-            matches!(
-                op.as_str(),
-                "+" | "+#"
-                    | "+."
-                    | "-"
-                    | "-#"
-                    | "-."
-                    | "*"
-                    | "*#"
-                    | "*."
-                    | "/"
-                    | "/#"
-                    | "/."
-                    | "%"
-                    | "%."
-                    | "="
-                    | "=?"
-                    | "=#"
-                    | "=~"
-                    | "=."
-                    | "<"
-                    | "<#"
-                    | "<."
-                    | ">"
-                    | ">#"
-                    | ">."
-                    | "<="
-                    | "<=#"
-                    | "<=."
-                    | ">="
-                    | ">=#"
-                    | ">=."
-                    | "not"
-                    | "and"
-                    | "or"
-                    | "if"
-                    | "~"
-                    | "^"
-                    | "|"
-                    | "&"
-                    | "<<"
-                    | ">>"
-                    | "length"
-                    | "empty?"
-                    | "not-empty?"
-                    | "in-bounds?"
-                    | "Int->Dec"
-                    | "Dec->Int"
-                    | "char"
-            ) && items.iter().skip(1).all(is_stable_contract_expression)
+            is_stable_contract_operator(op)
+                && items.iter().skip(1).all(is_stable_contract_expression)
         }
     }
 }
@@ -6398,6 +6493,7 @@ fn assign_abstract_scalar(name: &str, value: &Expression, facts: &mut AbstractSt
     facts.length_sources.remove(name);
     facts.aliases.remove(name);
     facts.may_aliases.remove(name);
+    facts.element_refinements.remove(name);
     facts.scalar_aliases.remove(name);
     facts.tuple_fields.remove(name);
     facts.counter_entry_values.remove(name);
@@ -6483,7 +6579,6 @@ fn assign_abstract_scalar(name: &str, value: &Expression, facts: &mut AbstractSt
             facts.nonnegative.insert(name.to_string());
         }
     }
-    apply_element_refinements_to_safe_read(name, value, facts);
 }
 
 fn expression_mentions_name(expression: &Expression, name: &str) -> bool {
@@ -6509,6 +6604,7 @@ fn forget_lambda_parameter(expr: &Expression, facts: &mut AbstractState) {
             facts.scalar_aliases.remove(name);
             facts.tuple_fields.remove(name);
             facts.may_aliases.remove(name);
+            facts.element_refinements.remove(name);
             facts.boolean_constants.remove(name);
             facts.boolean_conditions.remove(name);
             facts.boolean_condition_dependencies.remove(name);
@@ -6556,6 +6652,7 @@ fn forget_local_name(name: &str, facts: &mut AbstractState) {
     facts.length_sources.remove(name);
     facts.aliases.remove(name);
     facts.may_aliases.remove(name);
+    facts.element_refinements.remove(name);
     facts.scalar_aliases.remove(name);
     facts.boolean_constants.remove(name);
     facts.boolean_conditions.remove(name);
@@ -10689,13 +10786,37 @@ fn walk_local_sequence(
         if let Some(name) = binding {
             if diagnostics.failed_obligations != before {
                 facts.verified_ensures.remove(name);
+            } else if facts.call_summaries_enabled {
+                register_local_predicate(form, facts);
             }
         }
     }
 }
 
+/// Local predicates are absent from the top-level summary pass.
+fn register_local_predicate(form: &Expression, facts: &mut AbstractState) {
+    let Expression::Apply(items) = form else {
+        return;
+    };
+    let [Expression::Word(op), _, Expression::Apply(lambda)] = items.as_slice() else {
+        return;
+    };
+    if op == "let"
+        && lambda.first().and_then(word) == Some("lambda")
+        && lambda
+            .last()
+            .is_some_and(|body| stable_element_predicate(body, facts, 0))
+    {
+        facts
+            .predicate_summaries
+            .extend(infer_predicate_summaries(&[form]));
+        facts.value_summaries.extend(infer_value_summaries(&[form]));
+    }
+}
+
 fn forget_callable_definition(name: &str, facts: &mut AbstractState) {
     facts.contracts.remove(name);
+    facts.collection_refiners.remove(name);
     facts.verified_ensures.remove(name);
     facts.callable_aliases.remove(name);
     facts.partial_contract_aliases.remove(name);
@@ -11446,6 +11567,9 @@ fn validate_static_bounds_expr(
                             .insert(name.clone(), retained_when);
                     }
                 }
+                // Install the scalar alias before deriving relational facts
+                // so they use the same canonical operand as later reads.
+                apply_element_refinements_to_safe_read(name, &items[2], facts);
                 propagate_element_refinements_to_binding(name, &items[2], facts);
                 if op == "mut" {
                     // Keep the initialization as a one-shot snapshot for
@@ -11464,6 +11588,7 @@ fn validate_static_bounds_expr(
             validate_static_bounds_expr(&items[2], facts, diagnostics);
             if let Expression::Word(name) = &items[1] {
                 assign_abstract_scalar(name, &items[2], facts);
+                apply_element_refinements_to_safe_read(name, &items[2], facts);
                 facts.mutable_bindings.insert(name.clone());
                 // A scalar can be used as a table key, so after an in-place
                 // update we cannot retain a structural membership fact that
@@ -11596,8 +11721,11 @@ fn validate_static_bounds_expr(
                 validate_static_bounds_expr(child, &mut scoped, diagnostics);
             }
         }
-        "map" | "map/i" | "every?" | "some?" | "filter" | "filter/i" | "exclude"
-            if items.len() == 3 =>
+        _ if items.len() == 3
+            && matches!(
+                resolved_callable_name(op, facts).as_str(),
+                "map" | "map/i" | "every?" | "some?" | "filter" | "filter/i" | "exclude"
+            ) =>
         {
             // Each of these functions invokes its first argument once for an
             // element of the second.  Analyse named functions, aliases,

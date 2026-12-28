@@ -9085,6 +9085,75 @@ parse-value"#;
     }
 
     #[test]
+    fn selection_refines_higher_order_callbacks() {
+        fn check(body: &str, helpers: &str, expected: Option<&str>) {
+            let source =
+                format!("; use-strict-warnings!\n{helpers}\n(let f (lambda (xs) {body}))\n(f [1 2 3])");
+            let diagnostics = crate::wasm_api::lsp_diagnostics(source);
+            let items: serde_json::Value = serde_json::from_str(&diagnostics).unwrap();
+            match expected {
+                None => assert!(
+                    items.as_array().unwrap().is_empty(),
+                    "{body}: {diagnostics}"
+                ),
+                Some(message) => assert!(diagnostics.contains(message), "{body}: {diagnostics}"),
+            }
+        }
+
+        check(
+            "(|> xs (select (lambda (x) (*/safe? x x))) (map square))",
+            "",
+            None,
+        );
+        let helpers = r#"
+            (let fits? (lambda (n) (*/safe? n n)))
+            (sig checked (Int -> Int) (requires (*/safe? v v)))
+            (let checked (lambda (v) (* v v)))
+        "#;
+        for body in [
+            "(let keep select) (let ys (keep fits? xs)) (map checked ys)",
+            "(let transform map) (transform checked (select fits? xs))",
+            "(let keep (select fits?)) (map square (keep xs))",
+            "(let ok (lambda (v) (*/safe? v v))) (map square (select ok xs))",
+            "(let ys (select fits? xs)) (if (> (length ys) 0) (do (let n (get 0 ys)) (* n n)) 0)",
+            "(let ys (select (lambda (v) (>= v 0)) xs)) (map square (select (lambda (v) (< v 10)) ys))",
+            "(let ys (exclude (lambda (v) (= v 0)) xs)) (map (/ 12) ys)",
+        ] {
+            check(body, helpers, None);
+        }
+        check(
+            "(map square (kept xs))",
+            "(let kept (lambda (vs) (select (lambda (v) (and (>= v 0) (< v 10))) vs)))",
+            None,
+        );
+        let positive = r#"
+            (sig divide (Int -> Int) (requires (> v 0)))
+            (let divide (lambda (v) (/ 12 v)))
+        "#;
+        check(
+            "(map divide (select (lambda (v) (> v 2)) xs))",
+            positive,
+            None,
+        );
+        check(
+            "(map divide (select (lambda (v) (>= v 0)) xs))",
+            positive,
+            Some("precondition"),
+        );
+        for body in [
+            "(map square (select (lambda (v) (> v 0)) xs))",
+            "(let ys (select fits? xs)) (push! 50000 ys) (map square ys)",
+            "(let ys (select fits? xs)) (let alias ys) (push! 50000 alias) (map square ys)",
+            "(map square (map (lambda (v) 50000) (select fits? xs)))",
+            "(let keep (lambda (p vs) vs)) (map square (keep fits? xs))",
+            "(let transform map) (transform square xs)",
+            "(map (lambda (x) (map square xs)) (select fits? xs))",
+        ] {
+            check(body, helpers, Some("overflow"));
+        }
+    }
+
+    #[test]
     fn test_wasm_lsp_carries_filter_predicates_through_composed_callbacks() {
         let source = "; use-strict-warnings!\n(let solve (comp (map car) (exclude empty?)))\n(solve [[1] [] [3]])";
         let diagnostics_json = crate::wasm_api::lsp_diagnostics(source.to_string());
