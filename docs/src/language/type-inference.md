@@ -108,6 +108,32 @@ Range guarantees can be proved across branches, too:
 precondition is available while checking the recursive body; recursive calls
 are still checked normally, and contracts never remove a runtime safety check.
 
+When termination has independently been established, Calque can use a
+recursive function's verified postcondition as an induction hypothesis for
+its strictly smaller recursive calls. This is ordinary contract composition,
+not a rule for a particular library function. For example, the verifier proves
+that this recursive copy preserves length:
+
+```que
+(sig mycopy
+  ([T] -> [T])
+  (ensures (= (length result) (length xs))))
+
+(letrec mycopy
+  (lambda (xs)
+    (if (empty? xs)
+        []
+        (block
+          (let tail (mycopy (cdr xs)))
+          (cons [(car xs)] tail)))))
+```
+
+The same contract syntax can express relations across multiple arguments—for
+example, a reverse with an accumulator may state that its output length is the
+sum of the input and accumulator lengths. Proving those accumulator-changing
+inductive steps is a planned extension; until then, Calque conservatively
+reports the postcondition as unproven rather than assuming it.
+
 Contracts also follow an immutable function alias, so `(let f singleton)`
 retains the same `requires` and verified `ensures` facts at a direct `(f ...)`
 call.

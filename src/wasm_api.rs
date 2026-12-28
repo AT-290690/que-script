@@ -76,6 +76,7 @@ struct DocAnalysis {
 #[derive(Clone)]
 struct CachedDocAnalysis {
     text: String,
+    includes_static_analysis: bool,
     analysis: DocAnalysis,
 }
 
@@ -185,7 +186,11 @@ fn build_base_environment(
     native_core::build_base_environment(std_defs)
 }
 
-fn analyze_document_text(text: &str, core: &WasmLspCore) -> DocAnalysis {
+fn analyze_document_text(
+    text: &str,
+    core: &WasmLspCore,
+    includes_static_analysis: bool,
+) -> DocAnalysis {
     if text.trim().is_empty() {
         return DocAnalysis {
             diagnostics: Vec::new(),
@@ -253,10 +258,9 @@ fn analyze_document_text(text: &str, core: &WasmLspCore) -> DocAnalysis {
                 diagnostics.extend(make_error_diagnostic(text, error, None, None));
             }
             let analysis_directive = native_core::static_analysis_directive(text);
-            if !matches!(
-                analysis_directive,
-                native_core::StaticAnalysisDirective::Off
-            ) {
+            if includes_static_analysis
+                && !matches!(analysis_directive, native_core::StaticAnalysisDirective::Off)
+            {
                 let analysis_form_count = native_core::desugared_user_form_count(&analysis_source)
                     .unwrap_or(user_form_count);
                 for finding in crate::static_analysis::analyze_user_program_diagnostics_detailed(
@@ -357,17 +361,22 @@ fn analyze_document_text(text: &str, core: &WasmLspCore) -> DocAnalysis {
     }
 }
 
-fn analyze_document_text_cached(text: &str, core: &WasmLspCore) -> DocAnalysis {
+fn analyze_document_text_cached(
+    text: &str,
+    core: &WasmLspCore,
+    includes_static_analysis: bool,
+) -> DocAnalysis {
     DOC_ANALYSIS_CACHE.with(|cell| {
         if let Some(cached) = cell.borrow().as_ref() {
-            if cached.text == text {
+            if cached.text == text && cached.includes_static_analysis == includes_static_analysis {
                 return cached.analysis.clone();
             }
         }
 
-        let analysis = analyze_document_text(text, core);
+        let analysis = analyze_document_text(text, core, includes_static_analysis);
         *cell.borrow_mut() = Some(CachedDocAnalysis {
             text: text.to_string(),
+            includes_static_analysis,
             analysis: analysis.clone(),
         });
         analysis
@@ -377,7 +386,18 @@ fn analyze_document_text_cached(text: &str, core: &WasmLspCore) -> DocAnalysis {
 #[wasm_bindgen]
 pub fn lsp_diagnostics(text: String) -> String {
     with_lsp_core(|core| {
-        let analysis = analyze_document_text_cached(&text, core);
+        let analysis = analyze_document_text_cached(&text, core, true);
+        serde_json::to_string(&analysis.diagnostics).unwrap_or_else(|_| "[]".to_string())
+    })
+}
+
+/// Parser, name-resolution, and type diagnostics without the slower
+/// whole-program static verifier. Editor hosts use this while a document is
+/// actively changing, then request `lsp_diagnostics` after an idle pause.
+#[wasm_bindgen]
+pub fn lsp_fast_diagnostics(text: String) -> String {
+    with_lsp_core(|core| {
+        let analysis = analyze_document_text_cached(&text, core, false);
         serde_json::to_string(&analysis.diagnostics).unwrap_or_else(|_| "[]".to_string())
     })
 }
@@ -397,7 +417,7 @@ fn lsp_completions_with_prefix(
     position: Option<native_core::CorePosition>,
 ) -> String {
     with_lsp_core(|core| {
-        let analysis = analyze_document_text_cached(&text, core);
+        let analysis = analyze_document_text_cached(&text, core, false);
         let prefix = position.and_then(|pos| native_core::symbol_prefix_at_position(&text, pos));
         let mut inferred_signatures: HashMap<String, String> = HashMap::new();
         for (name, signature) in &analysis.symbol_types {
@@ -525,7 +545,7 @@ fn lsp_completions_with_prefix(
 #[wasm_bindgen]
 pub fn lsp_hover(text: String, line: u32, character: u32) -> String {
     with_lsp_core(|core| {
-        let analysis = analyze_document_text_cached(&text, core);
+        let analysis = analyze_document_text_cached(&text, core, false);
         let position = Position { line, character };
 
         if let Some((literal_type, range)) = literal_type_at_position(&text, position) {

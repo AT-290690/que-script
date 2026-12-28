@@ -894,7 +894,7 @@ out)))
            (mut i 0)
            (let len (length xs))
            (while (and (< i len) (not (predicate? (get i xs)))) (alter! i (+ i 1)))
-           (or (= len 0) (> len i)))))
+           (> len i))))
 
 (let every/i? (lambda predicate? xs (do
            (mut i 0)

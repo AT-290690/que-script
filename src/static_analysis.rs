@@ -305,6 +305,14 @@ impl IntInterval {
 }
 
 const MAX_INTERVAL_ALTERNATIVES: usize = 8;
+// Value summaries are expanded to recover useful facts through small pure
+// wrappers (for example, a user-defined `clamp`).  A summary with a
+// conditional body can mention an argument more than once, however, so an
+// unboundedly generous expansion depth turns nested wrappers into an
+// exponential tree during loop fixed-point analysis. One preserves normal
+// composition while bounding the work of a single interval query.  Reaching
+// the limit is conservative: callers simply retain fewer numeric facts.
+const MAX_VALUE_SUMMARY_EXPANSION_DEPTH: usize = 1;
 
 fn normalize_intervals(mut intervals: Vec<IntInterval>) -> Vec<IntInterval> {
     intervals.retain(|interval| interval.min <= interval.max);
@@ -446,6 +454,12 @@ struct AbstractState {
     /// contracts are installed after the bundled library is analysed and are
     /// invalidated by a user binding with the same name.
     collection_refiners: HashMap<String, bool>,
+    /// Universal predicates established for every element of a collection.
+    /// Each expression uses the private placeholder
+    /// `__calque_refined_element`; it is instantiated only after a proven
+    /// safe element read.  Existential `some?` facts deliberately do not
+    /// enter this domain.
+    element_refinements: HashMap<String, Vec<String>>,
     /// Names whose storage can change after a binding.  This distinguishes an
     /// immutable symbolic alias from `(let snapshot mutable-name)`, which is
     /// an eagerly evaluated scalar snapshot.
@@ -688,6 +702,14 @@ fn join_states(left: &AbstractState, right: &AbstractState) -> AbstractState {
             .iter()
             .filter(|(name, behavior)| right.collection_refiners.get(*name) == Some(*behavior))
             .map(|(name, behavior)| (name.clone(), *behavior))
+            .collect(),
+        element_refinements: left
+            .element_refinements
+            .iter()
+            .filter(|(collection, predicates)| {
+                right.element_refinements.get(*collection) == Some(*predicates)
+            })
+            .map(|(collection, predicates)| (collection.clone(), predicates.clone()))
             .collect(),
         mutable_bindings: left
             .mutable_bindings
@@ -2356,7 +2378,9 @@ fn integer_interval_alternatives_at_depth(
                     }
                 }
             }
-            [Expression::Word(op), args @ ..] if expansion_depth < 16 => {
+            [Expression::Word(op), args @ ..]
+                if expansion_depth < MAX_VALUE_SUMMARY_EXPANSION_DEPTH =>
+            {
                 if let Some(summary) = state.value_summaries.get(op) {
                     if summary.params.len() == args.len() {
                         let substitutions: HashMap<&str, &Expression> = summary
@@ -2427,6 +2451,11 @@ fn integer_interval_at_depth(
                     }))
             }
             [Expression::Word(op), left, right] if matches!(op.as_str(), "+" | "-" | "*") => {
+                // Preserve relational facts before falling back to the
+                // Cartesian product of operand ranges.  For `right - left`,
+                // for example, a loop guard may establish both a positive
+                // lower bound and an entry-derived upper bound even when the
+                // individual mutable ranges have widened.
                 if op == "+" {
                     if let Some(midpoint) = safe_midpoint_interval(left, right, state)
                         .or_else(|| safe_midpoint_interval(right, left, state))
@@ -2517,7 +2546,9 @@ fn integer_interval_at_depth(
                 }
                 result
             }
-            [Expression::Word(op), args @ ..] if expansion_depth < 16 => {
+            [Expression::Word(op), args @ ..]
+                if expansion_depth < MAX_VALUE_SUMMARY_EXPANSION_DEPTH =>
+            {
                 if let Some(summary) = state.value_summaries.get(op) {
                     if summary.params.len() == args.len() {
                         let substitutions: HashMap<&str, &Expression> = summary
@@ -4088,7 +4119,16 @@ fn collect_table_guard_facts(expr: &Expression, facts: &mut AbstractState, is_tr
     }
 }
 
-fn known_integer_predicate(expr: &Expression, state: &AbstractState) -> Option<bool> {
+/// The interval-expansion budget belongs to the entire symbolic query, not
+/// just to a single arithmetic expression. In particular, expanding a value
+/// summary often asks whether its conditional guard is known. Resetting the
+/// budget for that guard reintroduced the same summary recursively and made
+/// nested pure conditionals exponential.
+fn known_integer_predicate_at_depth(
+    expr: &Expression,
+    state: &AbstractState,
+    expansion_depth: usize,
+) -> Option<bool> {
     let Expression::Apply(items) = expr else {
         return None;
     };
@@ -4232,8 +4272,8 @@ fn known_integer_predicate(expr: &Expression, state: &AbstractState) -> Option<b
         _ => {}
     }
     let (Some(left), Some(right)) = (
-        integer_interval(left, state),
-        integer_interval(right, state),
+        integer_interval_at_depth(left, state, expansion_depth),
+        integer_interval_at_depth(right, state, expansion_depth),
     ) else {
         return None;
     };
@@ -4376,7 +4416,7 @@ fn predicate_result_state(
             return ((value == "true") == desired).then(|| state.clone());
         }
     }
-    if let Some(known) = known_integer_predicate(expr, state) {
+    if let Some(known) = known_integer_predicate_at_depth(expr, state, expansion_depth) {
         return (known == desired).then(|| state.clone());
     }
     let mut result = state.clone();
@@ -4399,7 +4439,8 @@ fn collect_numeric_guard_facts(
     match items.as_slice() {
         [Expression::Word(op), condition, consequent, alternate] if op == "if" => {
             let mut outcomes = Vec::new();
-            let known_condition = known_integer_predicate(condition, facts);
+            let known_condition =
+                known_integer_predicate_at_depth(condition, facts, expansion_depth);
             if known_condition != Some(false) {
                 let mut true_path = facts.clone();
                 collect_numeric_guard_facts(condition, &mut true_path, true, expansion_depth);
@@ -4857,6 +4898,7 @@ fn state_for_branch(expr: &Expression, facts: &AbstractState, is_true: bool) -> 
     let mut next = facts.clone();
     if is_true {
         record_length_equality_fact(expr, &mut next);
+        record_universal_element_refinements(expr, &mut next);
     }
     // A true emptiness test supplies an exact, not merely lower-bound, vector
     // length. This is needed to prove the empty branch of shape-preserving
@@ -4942,12 +4984,22 @@ fn predicate_truth(
             _ => facts.boolean_constants.get(value).copied(),
         };
     }
-    if let Some(known) = known_integer_predicate(expr, facts) {
+    if let Some(known) = known_integer_predicate_at_depth(expr, facts, expansion_depth) {
         return Some(known);
     }
     let Expression::Apply(items) = expr else {
         return None;
     };
+    // Quantifiers have a small, shared logical meaning which is independent
+    // of the implementation strategy used by the collection library.  Do
+    // this before ordinary predicate-summary expansion: expanding `every?`
+    // into its loop loses the relationship between its callback and the
+    // elements of a literal vector.
+    if let [Expression::Word(op), callback, collection] = items.as_slice() {
+        if matches!(op.as_str(), "every?" | "some?") && is_canonical_quantifier(op, facts) {
+            return literal_quantifier_truth(op, callback, collection, facts, expansion_depth);
+        }
+    }
     // A user binding may shadow a predicate supplied by the library. Expand
     // an inferred definition before applying any spelling-based refinement:
     // `(let empty? (lambda (xs) false))` must not be treated as Calque's
@@ -5002,7 +5054,8 @@ fn predicate_truth(
             let affine_equal = matches!(
                 (affine_expression(&left_length, facts), affine_expression(&right_length, facts)),
                 (Some(left), Some(right)) if left == right
-            );
+            ) || (affine_comparison_is_proven(&left_length, &right_length, "<=", facts)
+                && affine_comparison_is_proven(&right_length, &left_length, "<=", facts));
             (lengths_known_equal(&left[1], &right[1], facts) || affine_equal).then_some(true)
         }
         // A parameter is stable for the duration of a single call.  The same
@@ -5112,6 +5165,186 @@ fn predicate_truth(
             }
         }
         _ => None,
+    }
+}
+
+const REFINED_ELEMENT_PLACEHOLDER: &str = "__calque_refined_element";
+
+/// The standard library implements these as loops, but their *logical*
+/// meaning is fixed.  A user binding with the same spelling must not inherit
+/// that meaning.  With no visible definition the core operation is used;
+/// with a definition, require the exact bundled implementation shape.
+fn is_canonical_quantifier(name: &str, facts: &AbstractState) -> bool {
+    let Some(summary) = facts.predicate_summaries.get(name) else {
+        return matches!(name, "every?" | "some?");
+    };
+    let expected = match name {
+        "every?" => "(do (mut i 0) (let len (length xs)) (while (and (< i len) (predicate? (get i xs))) (alter! i (+ i 1))) (not (> len i)))",
+        "some?" => "(do (mut i 0) (let len (length xs)) (while (and (< i len) (not (predicate? (get i xs)))) (alter! i (+ i 1))) (> len i))",
+        _ => return false,
+    };
+    let Ok(parsed) = crate::parser::build(expected) else {
+        return false;
+    };
+    summary.params == ["predicate?", "xs"]
+        && summary.body == single_built_expression(&parsed).to_lisp()
+}
+
+fn literal_vector_elements(expr: &Expression) -> Option<&[Expression]> {
+    let Expression::Apply(items) = expr else {
+        return None;
+    };
+    matches!(items.first().and_then(word), Some("vector" | "integers" | "bools" | "decimals" | "strings"))
+        .then_some(&items[1..])
+}
+
+/// Turn a pure unary predicate into a template for one collection element.
+/// The template is only instantiated after a checked `get`, so it never
+/// claims a property for a non-existent element.
+fn unary_element_predicate_template(
+    callback: &Expression,
+    facts: &AbstractState,
+) -> Option<Expression> {
+    let (parameter, body) = match callback {
+        Expression::Apply(items)
+            if matches!(items.first(), Some(Expression::Word(op)) if op == "lambda")
+                && items.len() == 3 =>
+        {
+            (word(&items[1])?.to_string(), items[2].clone())
+        }
+        Expression::Word(name) => {
+            let summary = facts.predicate_summaries.get(name)?;
+            let [parameter] = summary.params.as_slice() else {
+                return None;
+            };
+            let parsed = crate::parser::build(&summary.body).ok()?;
+            (parameter.clone(), single_built_expression(&parsed).clone())
+        }
+        _ => return None,
+    };
+    let placeholder = Expression::Word(REFINED_ELEMENT_PLACEHOLDER.to_string());
+    let substitutions = HashMap::from([(parameter.as_str(), &placeholder)]);
+    let body = substitute_predicate_body(&body, &substitutions);
+    (!expression_mentions_mutable_binding(&body, facts) && is_stable_contract_expression(&body))
+        .then_some(body)
+}
+
+fn literal_quantifier_truth(
+    quantifier: &str,
+    callback: &Expression,
+    collection: &Expression,
+    facts: &AbstractState,
+    expansion_depth: usize,
+) -> Option<bool> {
+    let template = unary_element_predicate_template(callback, facts)?;
+    let elements = literal_vector_elements(collection)?;
+    let mut unknown = false;
+    for element in elements {
+        let substitutions = HashMap::from([(REFINED_ELEMENT_PLACEHOLDER, element)]);
+        let predicate = substitute_predicate_body(&template, &substitutions);
+        match predicate_truth(&predicate, facts, expansion_depth + 1) {
+            Some(value) if quantifier == "every?" && !value => return Some(false),
+            Some(value) if quantifier == "some?" && value => return Some(true),
+            Some(_) => {}
+            None => unknown = true,
+        }
+    }
+    match quantifier {
+        "every?" => (!unknown).then_some(true),
+        "some?" => (!unknown).then_some(false),
+        _ => None,
+    }
+}
+
+/// Record universal facts from the true side of a condition.  `and` is
+/// handled structurally so contracts can combine a size precondition and an
+/// element refinement in the natural way.
+fn record_universal_element_refinements(expr: &Expression, facts: &mut AbstractState) {
+    let Expression::Apply(items) = expr else {
+        return;
+    };
+    if matches!(items.first(), Some(Expression::Word(op)) if op == "and") {
+        for term in &items[1..] {
+            record_universal_element_refinements(term, facts);
+        }
+        return;
+    }
+    let [Expression::Word(op), callback, collection] = items.as_slice() else {
+        return;
+    };
+    if op != "every?" || !is_canonical_quantifier(op, facts) {
+        return;
+    }
+    let Some(template) = unary_element_predicate_template(callback, facts) else {
+        return;
+    };
+    let key = canonical_access(collection, facts);
+    let entry = facts.element_refinements.entry(key).or_default();
+    let template = template.to_lisp();
+    if !entry.contains(&template) {
+        entry.push(template);
+    }
+}
+
+fn apply_element_refinements_to_safe_read(
+    name: &str,
+    value: &Expression,
+    facts: &mut AbstractState,
+) {
+    let Expression::Apply(items) = value else {
+        return;
+    };
+    let [Expression::Word(op), index, collection] = items.as_slice() else {
+        return;
+    };
+    if op != "get" || !access_index_is_proven(collection, index, facts, false) {
+        return;
+    }
+    let key = canonical_access(collection, facts);
+    let templates = facts.element_refinements.get(&key).cloned().unwrap_or_default();
+    for template in templates {
+        let Ok(parsed) = crate::parser::build(&template) else {
+            continue;
+        };
+        let replacement = Expression::Word(name.to_string());
+        let substitutions = HashMap::from([(REFINED_ELEMENT_PLACEHOLDER, &replacement)]);
+        let predicate = substitute_predicate_body(single_built_expression(&parsed), &substitutions);
+        *facts = state_for_branch(&predicate, facts, true);
+    }
+}
+
+/// Transfer universal facts through collection operations whose result is a
+/// subset/reordering of one input. `cdr` is a core structural operation;
+/// filter/exclude are registered collection refiners, so aliases of those
+/// functions use the same path rather than a spelling-based special case.
+/// More general library functions will use authored preservation contracts.
+fn propagate_element_refinements_to_binding(
+    name: &str,
+    value: &Expression,
+    facts: &mut AbstractState,
+) {
+    let source = match value {
+        // Typed lowering represents the one-argument spelling `(cdr xs)` as
+        // either `(cdr xs)` or its explicit-count form `(cdr 1 xs)`.
+        Expression::Apply(items)
+            if matches!(items.first(), Some(Expression::Word(op)) if op == "cdr") =>
+        {
+            items.last()
+        }
+        Expression::Apply(items) if items.len() == 3 => {
+            let op = items.first().and_then(word).map(|op| resolved_callable_name(op, facts));
+            op.filter(|op| facts.collection_refiners.contains_key(op))
+                .and_then(|_| items.get(2))
+        }
+        _ => None,
+    };
+    let Some(source) = source else {
+        return;
+    };
+    let source = canonical_access(source, facts);
+    if let Some(predicates) = facts.element_refinements.get(&source).cloned() {
+        let target = canonical_access(&Expression::Word(name.to_string()), facts);
+        facts.element_refinements.insert(target, predicates);
     }
 }
 
@@ -5399,30 +5632,44 @@ fn apply_table_mutation(items: &[Expression], facts: &mut AbstractState) {
 /// every collection fact instead. This is the counterpart to the exact
 /// updates in `apply_vector_mutation` for a definitely-known receiver.
 fn invalidate_collection_length_relations(vector: &str, facts: &mut AbstractState) {
-    let length = format!("(length {vector})");
-    facts.integer_constants.remove(&length);
-    facts.integer_ranges.remove(&length);
-    facts.integer_alternatives.remove(&length);
-    facts.nonzero.remove(&length);
-    facts.scalar_aliases.retain(|_, value| value != &length);
+    // Facts are recorded in canonical scalar form. An immutable binding such
+    // as `xs` may therefore appear as `(length (vector 1))`, rather than the
+    // surface spelling `(length xs)`. Remove both identities when `xs` is
+    // structurally changed.
+    let surface_length = format!("(length {vector})");
+    let length_expression = Expression::Apply(vec![
+        Expression::Word("length".to_string()),
+        Expression::Word(vector.to_string()),
+    ]);
+    let canonical_length = canonical_scalar(&length_expression, facts);
+    let lengths = HashSet::from([surface_length, canonical_length]);
+    facts.integer_constants.retain(|name, _| !lengths.contains(name));
+    facts.integer_ranges.retain(|name, _| !lengths.contains(name));
+    facts
+        .integer_alternatives
+        .retain(|name, _| !lengths.contains(name));
+    facts.nonzero.retain(|name| !lengths.contains(name));
+    facts
+        .scalar_aliases
+        .retain(|_, value| !lengths.contains(value));
     facts
         .leq_pairs
-        .retain(|(left, right)| left != &length && right != &length);
+        .retain(|(left, right)| !lengths.contains(left) && !lengths.contains(right));
     facts
         .affine_upper_bounds
-        .retain(|terms, _| !terms.0.iter().any(|(atom, _)| atom == &length));
+        .retain(|terms, _| !terms.0.iter().any(|(atom, _)| lengths.contains(atom)));
     facts
         .product_upper_safe
-        .retain(|(left, right)| left != &length && right != &length);
+        .retain(|(left, right)| !lengths.contains(left) && !lengths.contains(right));
     facts
         .product_lower_safe
-        .retain(|(left, right)| left != &length && right != &length);
+        .retain(|(left, right)| !lengths.contains(left) && !lengths.contains(right));
     facts
         .division_overflow_safe
-        .retain(|(left, right)| left != &length && right != &length);
+        .retain(|(left, right)| !lengths.contains(left) && !lengths.contains(right));
     facts
         .arithmetic_safe
-        .retain(|expression| !expression.contains(&length));
+        .retain(|expression| !lengths.iter().any(|length| expression.contains(length)));
 }
 
 fn invalidate_possible_collection_mutation(vector: &str, facts: &mut AbstractState) {
@@ -5464,6 +5711,12 @@ fn invalidate_possible_collection_mutation(vector: &str, facts: &mut AbstractSta
     facts
         .length_sources
         .retain(|_, source| source != vector && !source.starts_with(&nested_prefix));
+    // A universal element property is valid only until a possible alias can
+    // change the collection.  This includes projections stored inside the
+    // collection: their facts are just as stale after a structural write.
+    facts
+        .element_refinements
+        .retain(|name, _| name != vector && !name.starts_with(&nested_prefix));
     invalidate_collection_length_relations(vector, facts);
 }
 
@@ -5494,6 +5747,15 @@ fn apply_vector_mutation(items: &[Expression], facts: &mut AbstractState) {
     // erase those invariants on each `push!`.  The stronger invalidation is
     // required only for *other* collections that this receiver may alias.
     forget_length_equalities_for(&xs, facts);
+    // Shrinking invalidates old lower-bound and equality facts. In particular
+    // a guard such as `0 < length(xs)` must not survive `(pop! xs)`: a later
+    // `(get 0 xs)` could otherwise be accepted after the vector became
+    // empty. Appends and replacements take the precise update path below;
+    // loop analysis deliberately maintains their newly established length
+    // relations as it builds an output vector.
+    if matches!(op.as_str(), "pop!" | "pop-val!" | "empty!") {
+        invalidate_collection_length_relations(&xs, facts);
+    }
     // A cached `(length xs)` is a scalar snapshot, not a live view. Remove
     // only its expansion alias before resizing `xs`, so later affine
     // reasoning continues to see the saved scalar value instead of silently
@@ -5516,6 +5778,14 @@ fn apply_vector_mutation(items: &[Expression], facts: &mut AbstractState) {
         op.as_str(),
         "push!" | "set!" | "pop!" | "pop-val!" | "empty!"
     ) {
+        // Even a replacement (`set!`) can introduce an element that violates
+        // an `every?` predicate, so no primitive vector mutation preserves a
+        // universal element refinement by default.  Do this only for an
+        // actual mutator: this helper is also reached while traversing normal
+        // calls such as `get` and `cdr`.
+        facts
+            .element_refinements
+            .retain(|name, _| name != &xs && !name.starts_with(&nested_prefix));
         facts.known_table_keys.clear();
     }
 
@@ -5668,6 +5938,9 @@ fn apply_vector_mutation(items: &[Expression], facts: &mut AbstractState) {
         let vector = canonical_access(argument, facts);
         let nested_prefix = "(get ".to_string();
         facts
+            .element_refinements
+            .retain(|name, _| name != &vector && !name.starts_with(&nested_prefix));
+        facts
             .fixed_lengths
             .retain(|name, _| name != &vector && !name.starts_with(&nested_prefix));
         facts
@@ -5796,6 +6069,7 @@ fn assign_abstract_scalar(name: &str, value: &Expression, facts: &mut AbstractSt
             facts.nonnegative.insert(name.to_string());
         }
     }
+    apply_element_refinements_to_safe_read(name, value, facts);
 }
 
 fn expression_mentions_name(expression: &Expression, name: &str) -> bool {
@@ -10438,6 +10712,7 @@ fn validate_static_bounds_expr(
                             .insert(name.clone(), retained_when);
                     }
                 }
+                propagate_element_refinements_to_binding(name, &items[2], facts);
                 if op == "mut" {
                     // Keep the initialization as a one-shot snapshot for
                     // counted-loop summaries. It is cleared by the first
@@ -13184,6 +13459,66 @@ mod tests {
     }
 
     #[test]
+    fn structural_induction_composes_through_immutable_locals() {
+        let source = r#"
+            (do
+              (let empty? (lambda (xs) (= (length xs) 0)))
+              (sig mycopy
+                ([T] -> [T])
+                (ensures (= (length result) (length xs))))
+              (letrec mycopy
+                (lambda (xs)
+                  (if (empty? xs)
+                      []
+                      (block
+                        (let tail (mycopy (cdr xs)))
+                        (cons [(car xs)] tail)))))
+              (mycopy [1 2]))
+        "#;
+        assert_eq!(analyze(source, 4), Ok(()));
+    }
+
+    #[test]
+    fn structural_induction_does_not_trust_an_incorrect_accumulator_relation() {
+        let source = r#"
+            (do
+              (let empty? (lambda (xs) (= (length xs) 0)))
+              (sig discard-into
+                ([T] -> [T] -> [T])
+                (ensures (= (length result) (+ (length xs) (length acc)))))
+              (letrec discard-into
+                (lambda (xs acc)
+                  (if (empty? xs)
+                      acc
+                      (discard-into (cdr xs) acc))))
+              (discard-into [1 2] []))
+        "#;
+        let error = analyze(source, 4)
+            .expect_err("a recursive contract must prove its inductive step");
+        assert!(error.contains("postcondition not proven"), "{error}");
+    }
+
+    #[test]
+    fn structural_induction_is_conservative_for_accumulator_relations() {
+        let source = r#"
+            (do
+              (let empty? (lambda (xs) (= (length xs) 0)))
+              (sig reverse-into
+                ([T] -> [T] -> [T])
+                (ensures (= (length result) (+ (length xs) (length acc)))))
+              (letrec reverse-into
+                (lambda (xs acc)
+                  (if (empty? xs)
+                      acc
+                      (reverse-into (cdr xs) (cons [(car xs)] acc)))))
+              (reverse-into [1 2] []))
+        "#;
+        let error = analyze(source, 4)
+            .expect_err("accumulator induction is not implemented yet");
+        assert!(error.contains("postcondition not proven"), "{error}");
+    }
+
+    #[test]
     fn recursive_postconditions_are_not_assumed_without_a_termination_proof() {
         let source = r#"
             (do
@@ -13333,6 +13668,106 @@ mod tests {
               (f true [7]))
         "#;
         assert_eq!(analyze(safe_source, 2), Ok(()));
+    }
+
+    #[test]
+    fn collection_quantifiers_evaluate_literal_vectors_and_refine_safe_reads() {
+        let valid = r#"
+            (do
+              (let every? (lambda predicate? xs (do
+                (mut i 0)
+                (let len (length xs))
+                (while (and (< i len) (predicate? (get i xs))) (alter! i (+ i 1)))
+                (not (> len i)))))
+              (sig scaled
+                ([Int] -> Int)
+                (requires
+                  (and (> (length xs) 0)
+                       (every? (lambda (h) (and (>= h 0) (<= h 10000))) xs))))
+              (let scaled
+                (lambda (xs)
+                  (let h (get 0 xs))
+                  (* h 10000)))
+              (scaled [1 2]))
+        "#;
+        assert_eq!(analyze(valid, 3), Ok(()));
+
+        let invalid = valid.replace("(scaled [1 2])", "(scaled [-1 2])");
+        assert!(analyze(&invalid, 3)
+            .expect_err("a violating literal must fail every? precondition")
+            .contains("precondition definitely false"));
+
+        let quantifiers = r#"
+            (do
+              (let every? (lambda predicate? xs (do
+                (mut i 0)
+                (let len (length xs))
+                (while (and (< i len) (predicate? (get i xs))) (alter! i (+ i 1)))
+                (not (> len i)))))
+              (let some? (lambda predicate? xs (do
+                (mut i 0)
+                (let len (length xs))
+                (while (and (< i len) (not (predicate? (get i xs)))) (alter! i (+ i 1)))
+                (> len i))))
+              (if (every? (lambda (x) (> x 0)) []) 1 (get 9 [0]))
+              (if (some? (lambda (x) (= x 2)) [1 2]) 1 (get 9 [0]))
+              (if (some? (lambda (x) (= x 2)) [1]) (get 9 [0]) 1)
+              (if (some? (lambda (x) (> x 9)) []) (get 9 [0]) 1))
+        "#;
+        assert_eq!(analyze(quantifiers, 4), Ok(()));
+    }
+
+    #[test]
+    fn collection_element_refinements_are_invalidated_by_mutation_and_aliases() {
+        let source = r#"
+            (do
+              (let every? (lambda predicate? xs (do
+                (mut i 0)
+                (let len (length xs))
+                (while (and (< i len) (predicate? (get i xs))) (alter! i (+ i 1)))
+                (not (> len i)))))
+              (sig scaled
+                ([Int] -> Int)
+                (requires
+                  (and (> (length xs) 0)
+                       (every? (lambda (h) (and (>= h 0) (<= h 10000))) xs))))
+              (let scaled
+                (lambda (xs)
+                  (let h (get 0 xs))
+                  (* h 10000)))
+              (let xs [1])
+              (let alias xs)
+              (if (every? (lambda (h) (and (>= h 0) (<= h 10000))) xs)
+                  (block (set! 0 -1 alias) (scaled xs))
+                  0))
+        "#;
+        assert!(analyze(source, 5)
+            .expect_err("mutation through an alias must invalidate every? facts")
+            .contains("precondition not proven"));
+    }
+
+    #[test]
+    fn universal_element_refinements_survive_structural_tail() {
+        let source = r#"
+            (do
+              (let every? (lambda predicate? xs (do
+                (mut i 0)
+                (let len (length xs))
+                (while (and (< i len) (predicate? (get i xs))) (alter! i (+ i 1)))
+                (not (> len i)))))
+              (sig tail-scaled
+                ([Int] -> Int)
+                (requires
+                  (and (>= (length xs) 2)
+                       (every? (lambda (h) (and (>= h 0) (<= h 10000))) xs))))
+              (let tail-scaled
+                (lambda (xs)
+                  (let ys (cdr xs))
+                  (let h (get 0 ys))
+                  (* h 10000)))
+              (tail-scaled [1 2]))
+        "#;
+        assert_eq!(analyze(source, 3), Ok(()));
     }
 
     #[test]
@@ -14825,6 +15260,22 @@ mod tests {
             analyze(through_alias, 4).is_err(),
             "a callable alias of a mutator must invalidate vector proofs"
         );
+    }
+
+    #[test]
+    fn shrinking_a_vector_kills_relational_nonempty_guards() {
+        let numeric_guard =
+            "(let xs [1]) (if (> (length xs) 0) (block (pop! xs) (get 0 xs)) 0)";
+        assert!(analyze(numeric_guard, 2)
+            .expect_err("pop! must invalidate a prior length comparison")
+            .contains("index not proven safe"));
+
+        let predicate_guard = "(let empty? (lambda (xs) (= (length xs) 0))) \
+            (let xs [1]) \
+            (if (not (empty? xs)) (block (pop! xs) (get 0 xs)) -1)";
+        assert!(analyze(predicate_guard, 2)
+            .expect_err("equivalent nonempty guards must reject after pop!")
+            .contains("index not proven safe"));
     }
 
     #[test]
