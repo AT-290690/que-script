@@ -6063,6 +6063,58 @@ fn expression_is_nonnegative(expr: &Expression, facts: &AbstractState) -> bool {
     }
 }
 
+/// Translate affine facts through a non-wrapping self update. A fact is about
+/// the value before an assignment, whereas the binding denotes the value
+/// afterwards. For `x := x + delta`, substitute `old-x = new-x - delta`.
+/// This is a general abstract-state transfer, not knowledge of any loop.
+fn affine_bounds_after_self_update(
+    name: &str,
+    value: &Expression,
+    facts: &AbstractState,
+) -> HashMap<AffineTerms, i64> {
+    let delta = match value {
+        Expression::Apply(items) => match items.as_slice() {
+            [Expression::Word(op), Expression::Word(variable), step]
+                if variable == name && op == "+" =>
+            {
+                integer_constant(step, facts).map(i64::from)
+            }
+            [Expression::Word(op), step, Expression::Word(variable)]
+                if variable == name && op == "+" =>
+            {
+                integer_constant(step, facts).map(i64::from)
+            }
+            [Expression::Word(op), Expression::Word(variable), step]
+                if variable == name && op == "-" =>
+            {
+                integer_constant(step, facts).map(|value| -i64::from(value))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(delta) = delta else {
+        return HashMap::new();
+    };
+    // Relations are mathematical facts; preserve them only if the concrete
+    // assignment is itself known not to wrap.
+    if !integer_interval(value, facts).is_some_and(|range| range.fits_i32()) {
+        return HashMap::new();
+    }
+    facts
+        .affine_upper_bounds
+        .iter()
+        .filter_map(|(terms, bound)| {
+            let coefficient = terms
+                .0
+                .iter()
+                .find_map(|(atom, coefficient)| (atom == name).then_some(*coefficient))?;
+            let bound = bound.checked_add(coefficient.checked_mul(delta)?)?;
+            Some((terms.clone(), bound))
+        })
+        .collect()
+}
+
 fn assign_abstract_scalar(name: &str, value: &Expression, facts: &mut AbstractState) {
     let remains_nonnegative = expression_is_nonnegative(value, facts);
     let constant = integer_constant(value, facts);
@@ -6076,6 +6128,7 @@ fn assign_abstract_scalar(name: &str, value: &Expression, facts: &mut AbstractSt
         )
     });
     let remains_nonzero = divisor_is_proven_nonzero(value, facts);
+    let transferred_affine_bounds = affine_bounds_after_self_update(name, value, facts);
     facts.safe_pairs.retain(|(_, index)| index != name);
     // Rebinding a scalar can change any nested arithmetic expression that
     // mentioned it. Keeping only provably fresh facts is not worth risking a
@@ -6118,6 +6171,13 @@ fn assign_abstract_scalar(name: &str, value: &Expression, facts: &mut AbstractSt
     facts
         .affine_upper_bounds
         .retain(|terms, _| !terms.0.iter().any(|(atom, _)| atom == name));
+    for (terms, bound) in transferred_affine_bounds {
+        facts
+            .affine_upper_bounds
+            .entry(terms)
+            .and_modify(|known| *known = (*known).min(bound))
+            .or_insert(bound);
+    }
     facts
         .product_upper_safe
         .retain(|(left, right)| left != name && right != name);
@@ -16520,6 +16580,39 @@ mod tests {
         assert!(analyze(missing_lower_bound, 1)
             .expect_err("a relational gap alone does not bound right away from Int::MIN")
             .contains("underflow"));
+    }
+
+    #[test]
+    fn affine_facts_transfer_through_nonwrapping_self_updates() {
+        let safe = r#"
+            (let shrink-gap
+              (lambda (initial-left initial-right)
+                (block
+                  (mut left initial-left)
+                  (mut right initial-right)
+                  (if (and (>= left 0) (< left right))
+                    (block
+                      (alter! right (- right 1))
+                      (- right left))
+                    0))))
+        "#;
+        assert_eq!(analyze(safe, 1), Ok(()));
+
+        let unsafe_update = r#"
+            (let shrink-gap
+              (lambda (initial-left initial-right)
+                (block
+                  (mut left initial-left)
+                  (mut right initial-right)
+                  (if (and (>= left 0) (< left right))
+                    (block
+                      (alter! right -2147483648)
+                      (- right left))
+                    0))))
+        "#;
+        let error = analyze(unsafe_update, 1)
+            .expect_err("an arbitrary reassignment must not retain the old relation");
+        assert!(error.contains("overflow") || error.contains("underflow"), "{error}");
     }
 
     #[test]
