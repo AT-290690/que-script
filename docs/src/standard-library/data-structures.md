@@ -85,9 +85,30 @@ the result.
 ## Heap and deque
 
 `Heap/*` implements a mutable binary heap using a caller-supplied comparison
-predicate. `Que/*` provides a deque-like structure backed by vectors, with
-operations such as `Que/push!`, `Que/prepend!`, `Que/first`, `Que/last`, and
-`Que/deque!`.
+predicate.
+
+`(Que/new)` creates a fresh empty deque. The compiler infers the element
+type from use. When migrating, drop the default argument from both
+`Que/new` and `Vector->Que`. For example, `(Vector->Que [1 2 3])` starts
+with three elements. `(Que->Vector q)` returns a fresh vector in logical
+order, including `[]` for an empty deque.
+
+- `Que/append!`, `Que/push!` and `Que/enque!` add at the back.
+  `Que/prepend!` adds at the front.
+- `Que/deque!` and `Que/tail!` remove the front. `Que/pop!` removes the back.
+  Removing from an empty deque does nothing. `Que/empty!` clears both sides.
+- `Que/first` and `Que/peek` read the front. `Que/last` reads the back.
+  These require a nonempty deque. Check `Que/empty?` before reading.
+- For length *n*, `Que/get` accepts indices from 0 through *n* − 1.
+  `Que/at` also accepts −*n* through −1, with −1 denoting the last element.
+  Invalid reads, including empty reads, trap with bounds checks enabled.
+
+The logical sequence is the reversed left vector followed by the right
+vector. `(Que/reverse! q)` exchanges the two references in O(1) time and
+returns unit. Length and indexed reads also take O(1) time. End operations
+take amortized O(1) time with dynamic vectors. A removal from an exhausted
+side lazily redistributes roughly half the elements to each side. An
+explicit `Que/balance!` can cost O(n), as can either conversion.
 
 These structures favor explicit mutation and predictable representation over
 hidden GC behavior. Use the public namespace functions rather than relying on

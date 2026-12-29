@@ -2904,6 +2904,199 @@ xs
         run_program_output_with_std_and_opts_unlocked(src, enable_optimizer)
     }
 
+    #[test]
+    fn queue_reverse_exchanges_owned_vectors() {
+        let src = r#"(do
+                (let q (Vector->Que [0 1 2 3 4]))
+                (let left (get 0 q))
+                (let right (get 1 q))
+                (Que/reverse! q)
+                (push! 5 left)
+                (push! 6 right)
+                (Que->Vector q))"#;
+        for opt in [false, true] {
+            assert_eq!(
+                run_program_output_with_std_and_opts(src, opt),
+                "[6 4 3 2 1 0 5]"
+            );
+            let wat = compile_std_program_to_wat(src, opt);
+            let swap = named_wat_function(&wat, "v_Que_slash_reverse_bang_");
+            assert_eq!(swap.matches("call $vec_set_i32").count(), 2, "{swap}");
+            assert!(
+                !swap.contains("loop") && !swap.contains("vec_new") && !swap.contains("copy"),
+                "{swap}"
+            );
+        }
+    }
+
+    #[test]
+    fn queue_fresh_polymorphic_storage() {
+        let src = r#"(do
+                (let a (Que/new))
+                (let b (Que/new))
+                (let c (Que/new))
+                (let d (Que/new))
+                (Que/push! 1 a)
+                (Que/push! 'x' b)
+                (Que/push! "hi" c)
+                (Que/push! [3 4] d)
+                (Que/prepend! [1 2] d)
+                (Que/reverse! d)
+                (Que/pop! d)
+                {(Que->Vector a) {(Que/first b) {(Que/first c) (Que->Vector d)}}})"#;
+        for opt in [false, true] {
+            assert_eq!(
+                run_program_output_with_std_and_opts(src, opt),
+                r#"{ [1] { (char 120) { "hi" [[3 4]] } } }"#
+            );
+        }
+        let crate::parser::Expression::Apply(items) = crate::baked::load_ast() else {
+            panic!("expected std definitions");
+        };
+        let invalid = "(do (let q (Que/new)) (Que/append! 7 q) (Que/push! true q) q)";
+        let expr = crate::parser::merge_std_and_program(invalid, items[1..].to_vec()).unwrap();
+        let err = crate::wat::compile_program_to_wat_with_opts(&expr, false).unwrap_err();
+        assert!(err.contains("Bool") && err.contains("Int"), "{err}");
+    }
+
+    #[test]
+    fn queue_constructor_captured_by_callback_is_fresh_per_call() {
+        let src = r#"(map (lambda n (do
+            (let q (Que/new))
+            (Que/append! n q)
+            (Que->Vector q))) [1 2 3])"#;
+        for opt in [false, true] {
+            assert_eq!(run_program_output_with_std_and_opts(src, opt), "[[1] [2] [3]]");
+        }
+    }
+
+    #[test]
+    fn queue_round_trip_and_balance() {
+        let src = r#"(do
+                (let round-trip (lambda xs (do
+                    (let q (Vector->Que xs))
+                    (let before (Que->Vector q))
+                    (Que/balance! q)
+                    [before (Que->Vector q)])))
+                [(round-trip []) (round-trip [0]) (round-trip [0 1])
+                 (round-trip [0 1 2]) (round-trip [0 1 2 3]) (round-trip [0 1 2 3 4])])"#;
+        assert_eq!(run_program_output_with_std_and_opts(src, true),
+                "[[[] []] [[0] [0]] [[0 1] [0 1]] [[0 1 2] [0 1 2]] [[0 1 2 3] [0 1 2 3]] [[0 1 2 3 4] [0 1 2 3 4]]]");
+    }
+
+    #[test]
+    fn queue_checked_bounds_and_parentheses() {
+        let _lock = runtime_exec_lock()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let _bounds = ScopedEnvVar::set("QUE_BOUNDS_CHECK", "1");
+        for read in [
+            "(Que/first q)",
+            "(Que/last q)",
+            "(Que/get 0 q)",
+            "(Que/at -1 q)",
+            "(Que/get -1 full)",
+            "(Que/get 2 full)",
+            "(Que/at -3 full)",
+        ] {
+            let src = format!(
+                "(do (let full (Vector->Que [1 2])) (let q (Vector->Que [3])) (Que/empty! q) {read})"
+            );
+            let err = run_program_error_with_std_unlocked(&src, false);
+            assert!(
+                err.contains("unreachable") || err.contains("bounds"),
+                "{read}: {err}"
+            );
+        }
+        assert_eq!(
+            run_program_output_with_std_and_opts_unlocked(
+                include_str!("../examples/demo/06-queue-parentheses.que"),
+                true
+            ),
+            "[true true false false]"
+        );
+    }
+
+    #[test]
+    fn queue_mixed_operations_match_vector_model() {
+        // Empty and singleton transitions, double reversal and opposite-end drains.
+        let mut ops = vec![
+            4, 2, 3, 0, 4, 2, 0, 3, 1, 2, 1, 3, 0, 0, 0, 1, 0, 4, 4, 4, 1, 0, 2, 3, 6,
+        ];
+        for (add, remove) in [(0, 2), (1, 3)] {
+            ops.extend([add; 17]);
+            ops.extend([4, 4]);
+            ops.extend([remove; 17]);
+        }
+        let mut seed = 12345u32;
+        for _ in 0..256 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ops.push([0, 0, 0, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 6][(seed >> 16) as usize % 14]);
+        }
+        let mut model = Vec::new();
+        let mut trace = Vec::new();
+        for (i, &op) in ops.iter().enumerate() {
+            match op {
+                0 => model.push(i),
+                1 => model.insert(0, i),
+                2 if !model.is_empty() => {
+                    model.remove(0);
+                }
+                3 => {
+                    model.pop();
+                }
+                4 => model.reverse(),
+                6 => model.clear(),
+                _ => {}
+            }
+            trace.push(model.len());
+            trace.extend_from_slice(&model);
+            for &v in &model {
+                trace.extend([v, v]);
+            }
+            if !model.is_empty() {
+                trace.extend([model[0], *model.last().unwrap()]);
+            }
+        }
+        let src = r#"(do
+                (let ops OPS)
+                (let q (Que/new))
+                (let trace [])
+                (mut i 0)
+                (while (< i (length ops)) (do
+                    (let op (get i ops))
+                    (cond
+                        (= op 0) (Que/append! i q)
+                        (= op 1) (Que/prepend! i q)
+                        (= op 2) (Que/deque! q)
+                        (= op 3) (Que/pop! q)
+                        (= op 4) (Que/reverse! q)
+                        (= op 5) (do (Que/balance! q) nil)
+                        (Que/empty! q))
+                    (let n (Que/length q))
+                    (push! n trace)
+                    (let xs (Que->Vector q))
+                    (mut j 0)
+                    (while (< j (length xs)) (do
+                        (push! (get j xs) trace)
+                        (alter! j (+ j 1))))
+                    (alter! j 0)
+                    (while (< j n) (do
+                        (push! (Que/get j q) trace)
+                        (push! (Que/at (- j n) q) trace)
+                        (alter! j (+ j 1))))
+                    (if (Que/empty? q) nil (do
+                        (push! (Que/first q) trace)
+                        (push! (Que/last q) trace)))
+                    (alter! i (+ i 1))))
+                trace)"#
+            .replace("OPS", &format!("{ops:?}").replace(',', ""));
+        let expected = format!("{trace:?}").replace(',', "");
+        for opt in [false, true] {
+            assert_eq!(run_program_output_with_std_and_opts(&src, opt), expected);
+        }
+    }
+
     fn assert_std_program_output_matches_with_and_without_optimizer(src: &str) {
         let output_no_opts = run_program_output_with_std_and_opts(src, false);
         let output_with_opts = run_program_output_with_std_and_opts(src, true);
@@ -6875,6 +7068,18 @@ out"#,
             "closure runtime should not depend on sign-bit tagging anymore, got:\n{}",
             wat
         );
+    }
+
+    include!("../tests/fixtures/first_class_functions.rs");
+
+    #[test]
+    fn first_class_functions_preserve_call_and_capture_semantics() {
+        for &(name, source, expected) in FIRST_CLASS_FUNCTIONS {
+            for opt in [false, true] {
+                let actual = run_program_output_with_std_and_opts(source, opt);
+                assert_eq!(actual, expected, "{name} (opt={opt})");
+            }
+        }
     }
 
     #[test]
@@ -14419,7 +14624,7 @@ image
         (let y (first xs))
         (let x (get 1 xs))
         (let visited (buckets 8))
-        (let queue (Que/new [Int]))
+        (let queue (Que/new))
         (let current (get y x matrix))
         (Set/add! (yx->key y x) visited)
         (Que/enque! [ y x ] queue)
@@ -14445,7 +14650,7 @@ image
         (let y (first xs))
         (let x (get 1 xs))
         (let visited (buckets 8))
-        (let queue (Que/new [Int]))
+        (let queue (Que/new))
         (let current (get y x matrix))
         (let root-key (yx->key y x))
         (Table/set! root-key 1 visited)
@@ -14663,7 +14868,7 @@ D:=,=,=,+,=,=,=,+,=,=")
             ),
             (
                 r#"(let palindrome? (lambda str (do
-    (let q (Que/new '0'))
+    (let q (Que/new))
     (let s [])
 
     (for (lambda x (do
@@ -15432,7 +15637,7 @@ L82")
 (let part1 (lambda input (do
   (integer total 0)
   (let visited [[] [] [] [] [] [] [] [] []])
-  (let queue (Que/new [Int]))
+  (let queue (Que/new))
   (let start (points (lambda x (=# x 'S')) input))
   (Que/enque! (get 0 start) queue)
   (while (Que/not-empty? queue) (do
@@ -15449,7 +15654,7 @@ L82")
   (get total))))
 (let part2 (lambda input (do
   (integer total 0)
-  (let queue (Que/new [Int]))
+  (let queue (Que/new))
   (let start (first (points (lambda x (=# x 'S')) input)))
   (Que/enque! [(get 0 start) (get 1 start) 1] queue)
   (while (Que/not-empty? queue) (do

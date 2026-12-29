@@ -1120,6 +1120,13 @@ fn typed_apply_child(
 fn function_ownership_signature(typ: &Type, parameter_count: usize) -> (Vec<bool>, &Type) {
     let mut params = Vec::new();
     let mut current = typ;
+    if parameter_count == 0 {
+        if let Type::Function(input, result) = typ {
+            if matches!(**input, Type::Unit) {
+                return (params, result);
+            }
+        }
+    }
     for _ in 0..parameter_count {
         let Type::Function(parameter, result) = current else {
             break;
@@ -1893,6 +1900,9 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
             arities.insert(*arity);
         }
         for function in self.functions.values() {
+            // The type encodes () -> T with a Unit arrow. Dispatch using the
+            // actual parameter list, including zero-argument function tags.
+            arities.insert(function.params.len());
             for arity in function.param_callable_arity.iter().flatten() {
                 arities.insert(*arity);
             }
@@ -4372,7 +4382,7 @@ mod tests {
     #[test]
     fn direct_c_keeps_integer_queue_storage_scalar() {
         let program = r#"(do
-            (let q (Vector->Que 0 (range 1 20)))
+            (let q (Vector->Que (range 1 20)))
             (mut acc 0)
             (while (not (Que/empty? q))
               (+= acc (Que/first q))
@@ -4391,8 +4401,8 @@ mod tests {
         .unwrap();
         let c = compile_program_to_c_typed(&typed).unwrap();
 
-        // Que/new stores its backing vector and its data vector together.
-        // The outer pair owns vectors, while the empty data vector for an
+        // Que/new stores the left and right vectors together.
+        // The outer pair owns vectors, while both inner vectors for an
         // Int queue must remain scalar storage.  Mixing those layouts makes
         // deque! read reference-count bits as queue elements and can loop.
         assert!(c.contains("q_vec_new_cap_refs(2)"), "{c}");
@@ -4402,8 +4412,8 @@ mod tests {
     #[test]
     fn direct_c_specializes_mixed_queue_element_layouts() {
         let program = r#"(do
-            (let a (Vector->Que 0 [1]))
-            (let b (Vector->Que [0] [[4 5] [6 7]]))
+            (let a (Vector->Que [1]))
+            (let b (Vector->Que [[4 5] [6 7]]))
             (let v (Que/first b))
             (sum v))"#;
         let std = crate::baked::load_ast();

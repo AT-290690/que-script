@@ -1417,7 +1417,7 @@ fn compile_borrowed_top_level_cached_ref(
     ctx: &Ctx<'_>,
     scratch_slot: usize,
 ) -> Option<String> {
-    if ctx.locals.contains_key(name) || name == "ARGV" {
+    if ctx.locals.contains_key(name) || name == "ARGV" || ctx.fn_ids.contains_key(name) {
         return None;
     }
     if let Some(slot) = ctx.locals.get(&format!("__borrowed_top_level::{name}")) {
@@ -1561,6 +1561,28 @@ fn function_parts(typ: &Type) -> (Vec<Type>, Type) {
             }
         }
     }
+}
+
+/// Only consume arrows belonging to this lambda. Further arrows describe
+/// the returned callable. A nullary lambda has a Unit arrow but no Wasm argument.
+fn lambda_parts(typ: &Type, arity: usize) -> (Vec<Type>, Type) {
+    let mut params = Vec::with_capacity(arity);
+    let mut result = typ;
+    if arity == 0 {
+        if let Type::Function(input, output) = typ {
+            if matches!(**input, Type::Unit) {
+                result = output;
+            }
+        }
+    }
+    for _ in 0..arity {
+        let Type::Function(input, output) = result else {
+            break;
+        };
+        params.push((**input).clone());
+        result = output;
+    }
+    (params, result.clone())
 }
 
 /// Module exports use the first embedding ABI. It marshals concrete scalar,
@@ -16555,7 +16577,27 @@ fn compile_call(node: &TypedExpression, op: &str, ctx: &Ctx<'_>) -> Result<Strin
         return Err(format!("Unknown function '{}'", op));
     };
     let args = &node.children[1..];
-    if params.is_empty() && !args.is_empty() {
+    // A value getter returns a callable, whereas a nullary lambda already
+    // invokes its body. This distinction also applies to calls with no args.
+    let stored_callable = params.is_empty()
+        && !ctx.fn_ids.contains_key(op)
+        && !ctx.extern_names.contains(op)
+        && matches!(ret_ty, Type::Function(_, _));
+    if stored_callable || (params.is_empty() && !args.is_empty()) {
+        // The cache keeps the closure alive. Drop the getter's extra owner
+        // before dispatch. Immediate function tags need no reference count.
+        let callee = if stored_callable {
+            let slot = ctx.tmp_i32 + 1;
+            format!(
+                "call ${}\nlocal.tee {slot}\ncall $rc_release\ndrop\nlocal.get {slot}",
+                ident(op)
+            )
+        } else {
+            format!("call ${}", ident(op))
+        };
+        if args.is_empty() {
+            return Ok(format!("{callee}\ncall $apply0_i32"));
+        }
         let (ret_params, _ret_final) = function_parts(&ret_ty);
         if !ret_params.is_empty() && args.len() < ret_params.len() {
             let total = ret_params.len();
@@ -16575,9 +16617,7 @@ fn compile_call(node: &TypedExpression, op: &str, ctx: &Ctx<'_>) -> Result<Strin
                 clo_local
             ));
             out.push(format!(
-                "local.get {}\ni32.const 0\ncall ${}\ncall $closure_set_fun\ndrop",
-                clo_local,
-                ident(op)
+                "local.get {clo_local}\ni32.const 0\n{callee}\ncall $closure_set_fun\ndrop"
             ));
             for (i, arg) in args.iter().enumerate() {
                 let nested_ctx = Ctx {
@@ -16635,7 +16675,7 @@ fn compile_call(node: &TypedExpression, op: &str, ctx: &Ctx<'_>) -> Result<Strin
         }
         if !ret_params.is_empty() && args.len() > ret_params.len() {
             let (initial_args, rest_args) = args.split_at(ret_params.len());
-            let mut out = vec![format!("call ${}", ident(op))];
+            let mut out = vec![callee];
             for arg in initial_args {
                 out.push(compile_expr(arg, ctx)?);
             }
@@ -16646,7 +16686,7 @@ fn compile_call(node: &TypedExpression, op: &str, ctx: &Ctx<'_>) -> Result<Strin
             }
             return Ok(out.join("\n"));
         }
-        let mut out = vec![format!("call ${}", ident(op))];
+        let mut out = vec![callee];
         for arg in args {
             out.push(compile_expr(arg, ctx)?);
         }
@@ -16959,7 +16999,7 @@ fn compile_capture_value(cap: &str, ctx: &Ctx<'_>) -> Result<(String, &'static s
     } else if cap == "ARGV" {
         Ok(("call $__argv_get".to_string(), "$closure_set_ref"))
     } else if let Some((ps, ret)) = ctx.fn_sigs.get(cap) {
-        if ps.is_empty() {
+        if ps.is_empty() && !ctx.fn_ids.contains_key(cap) {
             Ok((
                 format!("call ${}", ident(cap)),
                 if is_managed_local_type(ret) {
@@ -17085,7 +17125,7 @@ fn compile_expr(node: &TypedExpression, ctx: &Ctx<'_>) -> Result<String, String>
                     // `(let clear empty!)` does.
                     Ok(format!("i32.const {}", tag))
                 } else if let Some((params, _ret)) = ctx.fn_sigs.get(w) {
-                    if params.is_empty() {
+                    if params.is_empty() && !ctx.fn_ids.contains_key(w) {
                         Ok(format!("call ${}", ident(w)))
                     } else if let Some(id) = ctx.fn_ids.get(w) {
                         Ok(format!("i32.const {}", id))
@@ -17530,8 +17570,13 @@ fn non_owning_borrowed_local_names(
             .typ
             .as_ref()
             .is_some_and(|typ| is_managed_local_type(typ) && !matches!(typ, Type::Var(_)));
-        let projection_from_live_root = projection_root_name(&rhs.expr)
-            .is_some_and(|root| live_roots.contains(root) && root != name);
+        // Replacing a vector slot can release its old value before the
+        // projected local's last use. Keep an owning reference in that case.
+        let projection_from_live_root = projection_root_name(&rhs.expr).is_some_and(|root| {
+            live_roots.contains(root)
+                && root != name
+                && !expr_mutates_vector_name_except_self(&body.expr, root, None)
+        });
         if concrete_managed
             && projection_from_live_root
             && !expr_returns_name(&body.expr, name)
@@ -17676,9 +17721,9 @@ fn collect_call_specializations(
     // or partial application. Its inferred type is the only sound information
     // we have in that case, so keep the existing conservative accounting.
     if let Expression::Word(name) = &node.expr {
-        if top_defs.contains_key(name) {
+        if let Some(def) = top_defs.get(name) {
             if let Some(typ @ Type::Function(_, _)) = node.typ.as_ref() {
-                let (params, ret) = function_parts(typ);
+                let (params, ret) = lambda_parts(typ, lambda_syntax_arity(&def.expr));
                 record_call_specialization(name, params, ret, out);
             }
         }
@@ -17717,14 +17762,8 @@ fn propagate_direct_call_specializations(
             let Some(declared_type) = def.node.typ.as_ref() else {
                 continue;
             };
-            let (mut declared_params, declared_ret) = function_parts(declared_type);
-            let arity = lambda_syntax_arity(&def.expr);
-            if arity == 0 && declared_params.len() == 1 && matches!(declared_params[0], Type::Unit)
-            {
-                declared_params.clear();
-            } else {
-                declared_params.truncate(arity);
-            }
+            let (declared_params, declared_ret) =
+                lambda_parts(declared_type, lambda_syntax_arity(&def.expr));
             if declared_params.len() != spec_params.len() {
                 continue;
             }
@@ -18029,7 +18068,7 @@ fn compile_lambda_func(
                 lambda_node
                     .typ
                     .as_ref()
-                    .map(function_parts)
+                    .map(|typ| lambda_parts(typ, body_idx - 1))
                     .and_then(|(ps, _)| ps.get(i).cloned())
                     .ok_or_else(|| format!("Missing param type for '{}' arg {}", name, i))?
             };
@@ -18044,13 +18083,13 @@ fn compile_lambda_func(
         lambda_node
             .typ
             .as_ref()
-            .map(function_parts)
+            .map(|typ| lambda_parts(typ, body_idx - 1))
             .map(|(_, ret)| ret)
             .ok_or_else(|| format!("Missing lambda return type for '{}'", name))?
     };
     let mut subst = HashMap::new();
     if let Some(decl_fn_ty) = lambda_node.typ.as_ref() {
-        let (decl_ps, decl_ret) = function_parts(decl_fn_ty);
+        let (decl_ps, decl_ret) = lambda_parts(decl_fn_ty, params.len());
         for ((_, spec_t), decl_t) in params.iter().zip(decl_ps.iter()) {
             collect_type_subst(decl_t, spec_t, &mut subst);
         }
@@ -18383,7 +18422,7 @@ fn compile_lambda_func(
     out.push_str(&format!("    {}\n", body_code.replace('\n', "\n    ")));
     out.push_str(&format!("    local.set {}\n", ret_slot));
     if ret_is_ref
-        && returns_projected_ref_from_managed_local(
+        && returns_borrow_from_managed_local(
             &body_node.expr,
             &managed_ref_slot_names(&ctx.locals, &ref_slots),
         )
@@ -18558,7 +18597,7 @@ fn compile_closure_func(
     out.push_str(&format!("    {}\n", body_code.replace('\n', "\n    ")));
     out.push_str(&format!("    local.set {}\n", ret_slot));
     if ret_is_ref
-        && returns_projected_ref_from_managed_local(
+        && returns_borrow_from_managed_local(
             &body_node.expr,
             &managed_ref_slot_names(&ctx.locals, &ref_slots),
         )
@@ -18647,10 +18686,7 @@ fn managed_ref_slot_names(
         .collect()
 }
 
-fn returns_projected_ref_from_managed_local(
-    expr: &Expression,
-    managed_names: &HashSet<String>,
-) -> bool {
+fn returns_borrow_from_managed_local(expr: &Expression, managed_names: &HashSet<String>) -> bool {
     let Expression::Apply(items) = expr else {
         return false;
     };
@@ -18660,17 +18696,17 @@ fn returns_projected_ref_from_managed_local(
     match head.as_str() {
         "do" | "block" => items
             .last()
-            .map(|last| returns_projected_ref_from_managed_local(last, managed_names))
+            .map(|last| returns_borrow_from_managed_local(last, managed_names))
             .unwrap_or(false),
         "if" => items
             .iter()
             .skip(2)
-            .any(|branch| returns_projected_ref_from_managed_local(branch, managed_names)),
+            .any(|branch| returns_borrow_from_managed_local(branch, managed_names)),
         "cond" => items
             .iter()
             .skip(1)
             .step_by(2)
-            .any(|branch| returns_projected_ref_from_managed_local(branch, managed_names)),
+            .any(|branch| returns_borrow_from_managed_local(branch, managed_names)),
         "car" | "cdr" | "fst" | "snd" => items
             .get(1)
             .map(|target| expr_reads_from_managed_local(target, managed_names))
@@ -18679,7 +18715,9 @@ fn returns_projected_ref_from_managed_local(
             .get(1)
             .map(|target| expr_reads_from_managed_local(target, managed_names))
             .unwrap_or(false),
-        _ => false,
+        // A dynamic call can borrow from its closure environment. As with
+        // a vector projection, the owner here is a local about to be released.
+        _ => managed_names.contains(head),
     }
 }
 
@@ -19212,13 +19250,7 @@ fn compile_program_to_wat_build_typed_with_opts(
                 .typ
                 .as_ref()
                 .ok_or_else(|| format!("Missing type for def '{}'", name))?;
-            let (mut decl_ps, decl_ret) = function_parts(t);
-            let syn_arity = lambda_syntax_arity(&def.expr);
-            if syn_arity == 0 && decl_ps.len() == 1 && matches!(decl_ps[0], Type::Unit) {
-                decl_ps.clear();
-            } else if decl_ps.len() >= syn_arity {
-                decl_ps.truncate(syn_arity);
-            }
+            let (decl_ps, decl_ret) = lambda_parts(t, lambda_syntax_arity(&def.expr));
             match call_specs.get(name) {
                 Some(CallSpecialization::Unique(spec_ps, spec_ret))
                     if spec_ps.len() == decl_ps.len() =>
@@ -19385,26 +19417,14 @@ fn compile_program_to_wat_build_typed_with_opts(
             next_lambda_idx += 1;
             lambda_names.insert(key.clone(), name.clone());
             if let Some(t) = node.typ.as_ref() {
-                let (mut ps, ret) = function_parts(t);
-                let syn_arity = lambda_syntax_arity(&node.expr);
-                if syn_arity == 0 && ps.len() == 1 && matches!(ps[0], Type::Unit) {
-                    ps.clear();
-                } else if ps.len() >= syn_arity {
-                    ps.truncate(syn_arity);
-                }
+                let (ps, ret) = lambda_parts(t, lambda_syntax_arity(&node.expr));
                 fn_sigs.insert(name.clone(), (ps, ret));
             }
         } else {
             let name = format!("__closure_lambda{}", next_closure_idx);
             next_closure_idx += 1;
             if let Some(t) = node.typ.as_ref() {
-                let (mut ps, ret) = function_parts(t);
-                let syn_arity = lambda_syntax_arity(&node.expr);
-                if syn_arity == 0 && ps.len() == 1 && matches!(ps[0], Type::Unit) {
-                    ps.clear();
-                } else if ps.len() >= syn_arity {
-                    ps.truncate(syn_arity);
-                }
+                let (ps, ret) = lambda_parts(t, lambda_syntax_arity(&node.expr));
                 let direct_only = direct_main_lambdas
                     .values()
                     .any(|candidate| candidate.expr.to_lisp() == key);
@@ -19551,7 +19571,13 @@ fn compile_program_to_wat_build_typed_with_opts(
     let mut fn_ids: HashMap<String, i32> = HashMap::new();
     let mut next_fn_id = 100i32;
     for (name, (ps, _ret)) in &fn_sigs {
-        if !ps.is_empty() {
+        // A nullary lambda is callable even when captured by another
+        // closure. Zero-argument getters for top-level values are not.
+        let nullary_lambda = ps.is_empty() && top_defs.get(name).is_some_and(|def| {
+            matches!(&def.expr, Expression::Apply(items)
+                if matches!(items.first(), Some(Expression::Word(op)) if op == "lambda"))
+        });
+        if !ps.is_empty() || nullary_lambda {
             fn_ids.insert(name.clone(), next_fn_id);
             next_fn_id += 1;
         }

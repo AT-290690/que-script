@@ -156,7 +156,8 @@ prefer the non-raw name unless you are extending the library itself.
 - Deques: `Que/new`, `Que/length`, `Que/empty?`, `Que/not-empty?`,
   `Que/get`, `Que/at`, `Que/peek`, `Que/first`, `Que/last`, `Que/append!`,
   `Que/enque!`, `Que/push!`, `Que/prepend!`, `Que/pop!`, `Que/tail!`,
-  `Que/deque!`, and `Que/empty!`.
+  `Que/deque!`, `Que/empty!`, `Que/reverse!`, `Que/balance?`, `Que/balance!`,
+  `Vector->Que`, and `Que->Vector`.
 - Matrices: `Matrix/new`, `Matrix/in-bounds?`, `Matrix/for/i`, and
   `Matrix->String`. `neighborhood/*` constants provide common coordinate
   kernels.

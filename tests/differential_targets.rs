@@ -248,3 +248,39 @@ fn generated_programs_match_across_debug_opt_and_native_c() {
     assert_same("division-by-zero", source, &debug, &optimized, &native);
     assert_eq!(debug, Outcome::Failure(FailureKind::RuntimeTrap));
 }
+
+include!("fixtures/first_class_functions.rs");
+
+#[test]
+#[ignore = "requires Wasmtime and a C compiler; run scripts/test-differential.sh"]
+fn first_class_functions_match_expected_values_across_backends() {
+    let compiler = compiler();
+    let temp = TempDir::new("functions");
+    for &(name, program, expected) in FIRST_CLASS_FUNCTIONS {
+        let source = temp.0.join(format!("{name}.que"));
+        fs::write(&source, program).unwrap();
+        let expected = Outcome::Value(expected.to_owned());
+        for mode in ["--checked", "--opt"] {
+            assert_eq!(
+                run_wasm(&compiler, &source, mode),
+                expected,
+                "{name} {mode}"
+            );
+        }
+        let binary = temp.0.join(name);
+        let compiled = Command::new(&compiler)
+            .arg("compile-c")
+            .arg(&source)
+            .arg("--out")
+            .arg(&binary)
+            .output()
+            .expect("direct C compiler should start");
+        assert!(
+            compiled.status.success(),
+            "{name}: {}",
+            text(&compiled.stderr)
+        );
+        let result = Command::new(binary).output().expect("direct C should run");
+        assert_eq!(outcome(result), expected, "{name} direct C");
+    }
+}
