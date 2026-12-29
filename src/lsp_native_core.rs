@@ -887,6 +887,12 @@ fn block_source_name(name: &str) -> &str {
 }
 
 fn friendly_generated_name(name: &str) -> Option<&str> {
+    if name
+        .strip_prefix("__static_analysis_element_")
+        .is_some_and(|suffix| suffix.parse::<usize>().is_ok())
+    {
+        return Some("element");
+    }
     let block_name = block_source_name(name);
     if block_name != name {
         return Some(block_name);
@@ -1546,8 +1552,27 @@ pub fn diagnostic_ranges_in_user_form(
     let Some(form_end) = position_to_byte_offset(text, form_range.end) else {
         return Vec::new();
     };
+    // Named callbacks carry a call prefix because the collection argument
+    // may be supplied by a pipeline. Highlight the whole written stage.
+    let callback_prefix =
+        snippet.starts_with('(') && snippet.contains(' ') && !snippet.ends_with(')');
     let ranges: Vec<CoreRange> = infer_error_ranges(text, message, None, Some(snippet))
         .into_iter()
+        .filter_map(|mut range| {
+            if callback_prefix {
+                let start = position_to_byte_offset(text, range.start)?;
+                let end = position_to_byte_offset(text, range.end)?;
+                if text.get(start..end) == Some(snippet) {
+                    // A longer callback name can share this spelling.
+                    if !text[end..].starts_with(|c: char| c.is_whitespace() || c == ')') {
+                        return None;
+                    }
+                    let close = find_matching_surface_list_end_byte(text, start)?;
+                    range.end = byte_offset_to_position(text, close + 1);
+                }
+            }
+            Some(range)
+        })
         .filter(|range| {
             let Some(start) = position_to_byte_offset(text, range.start) else {
                 return false;

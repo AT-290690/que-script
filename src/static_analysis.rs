@@ -2991,6 +2991,25 @@ fn validate_unary_callback_application(
                 validate_static_bounds_expr(callback, &mut facts.clone(), diagnostics);
                 return;
             };
+            // An eta-expanded callback must check the same summary and
+            // preconditions as the bare function, with the same element facts.
+            // General call analysis deliberately expands fewer summaries.
+            if let Expression::Apply(call) = &lambda[2] {
+                if let [callee @ Expression::Word(name), Expression::Word(arg)] = call.as_slice() {
+                    if arg == parameter && name != parameter {
+                        diagnostics.push_diagnostic_origin(lambda[2].to_lisp());
+                        validate_unary_callback_application(
+                            callee,
+                            argument,
+                            facts,
+                            diagnostics,
+                            expansion_depth + 1,
+                        );
+                        diagnostics.pop_diagnostic_origin();
+                        return;
+                    }
+                }
+            }
             let substitutions = HashMap::from([(parameter, argument)]);
             let expanded = substitute_predicate_body(&lambda[2], &substitutions);
             validate_static_bounds_expr(&expanded, &mut facts.clone(), diagnostics);

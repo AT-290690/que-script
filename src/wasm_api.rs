@@ -910,23 +910,30 @@ fn make_error_diagnostic(
         .collect()
 }
 
+fn static_analysis_ranges(
+    text: &str,
+    finding: &crate::static_analysis::StaticAnalysisDiagnostic,
+) -> Vec<TextRange> {
+    native_core::static_analysis_diagnostic_ranges_for_origin(
+        text,
+        &finding.message,
+        finding.user_form_index,
+        finding.source_occurrence,
+        finding.source_snippet.as_deref(),
+    )
+    .into_iter()
+    .map(from_core_range)
+    .collect()
+}
+
 fn make_static_analysis_diagnostic(
     text: &str,
     finding: crate::static_analysis::StaticAnalysisDiagnostic,
     is_error: bool,
 ) -> Vec<JsonDiagnostic> {
-    let message = finding.message;
-    let source_occurrence = finding.source_occurrence;
-    let source_snippet = finding.source_snippet;
-    let snippet = native_core::static_analysis_diagnostic_snippet(&message);
-    let display_message = native_core::static_analysis_diagnostic_summary(&message);
-    let precise_ranges = native_core::static_analysis_diagnostic_ranges_for_origin(
-        text,
-        &message,
-        finding.user_form_index,
-        source_occurrence,
-        source_snippet.as_deref(),
-    );
+    let precise_ranges = static_analysis_ranges(text, &finding);
+    let snippet = native_core::static_analysis_diagnostic_snippet(&finding.message);
+    let display_message = native_core::static_analysis_diagnostic_summary(&finding.message);
     let mut diagnostics = if precise_ranges.is_empty() {
         make_error_diagnostic(text, display_message.clone(), None, snippet.as_deref())
     } else {
@@ -935,7 +942,7 @@ fn make_static_analysis_diagnostic(
             .map(|range| JsonDiagnostic {
                 message: display_message.clone(),
                 severity: if is_error { "error" } else { "warning" }.to_string(),
-                range: to_json_range(from_core_range(range)),
+                range: to_json_range(range),
             })
             .collect()
     };
@@ -1017,6 +1024,18 @@ fn format_basic_debug_error_report(
     message: &str,
     scope: Option<&InferErrorScope>,
 ) -> String {
+    let ranges = infer_error_ranges(source_text, message, scope, None);
+    format_debug_error_report(phase, source_text, message, scope, &ranges)
+}
+
+#[cfg(feature = "compiler")]
+fn format_debug_error_report(
+    phase: &str,
+    source_text: &str,
+    message: &str,
+    scope: Option<&InferErrorScope>,
+    ranges: &[TextRange],
+) -> String {
     let mut out = Vec::new();
     out.push(format!("debug.phase: {}", phase));
     out.push(format!("debug.error: {}", message));
@@ -1025,7 +1044,6 @@ fn format_basic_debug_error_report(
         "debug.location_explainer: location[i] ranges are in the original source file (not desugared), 1-based line:column; i=0 is the primary match.".to_string()
     );
 
-    let ranges = infer_error_ranges(source_text, message, scope, None);
     if ranges.is_empty() {
         out.push("location: <unresolved>".to_string());
     } else {
@@ -1080,9 +1098,11 @@ pub fn wat(program: String) -> *const u8 {
             match parser::merge_std_and_program(&program, definitions) {
                 Ok(wrapped_ast) => {
                     let analysis_source = strip_comment_bodies_preserve_newlines(&program);
-                    let user_form_count = parse_user_exprs_for_symbol_collection(&analysis_source)
-                        .as_ref()
-                        .map(|exprs| exprs.len())
+                    let user_form_count = native_core::desugared_user_form_count(&analysis_source)
+                        .or_else(|| {
+                            parse_user_exprs_for_symbol_collection(&analysis_source)
+                                .map(|exprs| exprs.len())
+                        })
                         .unwrap_or_else(|| top_level_form_ranges(&program).len());
                     let infer_result = infer_with_builtins_typed_lsp(
                         &wrapped_ast,
@@ -1101,9 +1121,13 @@ pub fn wat(program: String) -> *const u8 {
                                     user_form_count,
                                 );
                                 if let Some(finding) = findings.first() {
+                                    let mut ranges = static_analysis_ranges(&program, finding);
+                                    if ranges.is_empty() {
+                                        ranges = infer_error_ranges(&program, &finding.message, None, None);
+                                    }
                                     return format!(
                                         "3\n{}",
-                                        format_basic_debug_error_report(
+                                        format_debug_error_report(
                                             "static-analysis",
                                             &program,
                                             &format!(
@@ -1113,6 +1137,7 @@ pub fn wat(program: String) -> *const u8 {
                                                 native_core::static_analysis_diagnostic_summary(&finding.message),
                                             ),
                                             None,
+                                            &ranges,
                                         )
                                     );
                                 }

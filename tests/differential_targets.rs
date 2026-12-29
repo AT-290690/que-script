@@ -253,6 +253,38 @@ include!("fixtures/first_class_functions.rs");
 include!("fixtures/ownership.rs");
 
 #[test]
+fn strict_callback_diagnostics_match_the_written_call() {
+    for (callback, target) in [
+        ("square", "(map square)"),
+        ("(lambda (n) (square n))", "(square n)"),
+    ] {
+        let source =
+            format!("(let f (lambda (xs) (|> xs (filter even?) (map {callback})))) (f [2])");
+        let check = |program: &str| {
+            Command::new(env!("CARGO_BIN_EXE_que"))
+                .args(["--eval", program, "--strict-debug", "--emit", "types"])
+                .output()
+                .expect("native compiler should start")
+        };
+        let unsafe_call = check(&source);
+        let diagnostic = text(&unsafe_call.stderr);
+        let column = source.find(target).unwrap() + 1;
+        assert!(!unsafe_call.status.success());
+        assert!(
+            diagnostic.contains(&format!(":1:{column}: Int overflow")),
+            "{diagnostic}"
+        );
+        assert!(
+            diagnostic.lines().any(|line| line.trim() == target),
+            "{diagnostic}"
+        );
+
+        let guarded = check(&source.replace("even?", "(lambda (v) (*/safe? v v))"));
+        assert!(guarded.status.success(), "{}", text(&guarded.stderr));
+    }
+}
+
+#[test]
 #[ignore = "requires Wasmtime and a C compiler; run scripts/test-differential.sh"]
 fn first_class_functions_match_expected_values_across_backends() {
     check_programs(FIRST_CLASS_FUNCTIONS);

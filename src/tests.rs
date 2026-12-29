@@ -8847,6 +8847,44 @@ parse-value"#;
     }
 
     #[test]
+    fn pipeline_callback_safety_survives_forwarding_lambdas() {
+        for (callback, target) in [
+            ("square", "(map square)"),
+            ("(lambda (x) (square x))", "(square x)"),
+        ] {
+            for (mode, severity) in [("warnings", "warning"), ("errors", "error")] {
+                let source = format!(
+                    r#"; use-strict-{mode}!
+(let input "1 2 3 4 5 6 7 8")
+
+(|> input
+  (split " ")
+  (map String->Integer)
+  (filter even?)
+  (map {callback}) ; unsafe
+  (sum))"#
+                );
+                let json = crate::wasm_api::lsp_diagnostics(source.clone());
+                let items: serde_json::Value = serde_json::from_str(&json).unwrap();
+                assert_eq!(items.as_array().unwrap().len(), 1, "{json}");
+                assert_eq!(items[0]["severity"], severity);
+                assert!(json.contains("Int overflow/underflow"), "{json}");
+                let column = source.lines().nth(7).unwrap().find(target).unwrap();
+                assert_eq!(
+                    items[0]["range"],
+                    serde_json::json!({
+                        "start": {"line": 7, "character": column},
+                        "end": {"line": 7, "character": column + target.len()}
+                    }),
+                    "{json}"
+                );
+                let safe = source.replace("even?", "(lambda (v) (*/safe? v v))");
+                assert_eq!(crate::wasm_api::lsp_diagnostics(safe), "[]");
+            }
+        }
+    }
+
+    #[test]
     fn test_wasm_lsp_maps_higher_order_callback_warnings_to_each_map_call() {
         let source = "; use-strict-warnings!\n(block\n  (map car [[1] []])\n  (map car [[2] []]))";
         let diagnostics_json = crate::wasm_api::lsp_diagnostics(source.to_string());
