@@ -107,10 +107,20 @@ def workloads():
 (run {n})"""
                 yield f"selected-{kind}-{mode}/{n:05}", (source, str(5 * n))
 
-        # Both source arities have the same inferred function type.
-        for kind, callback in [
-            ("binary", "(lambda (a b) x)"),
-            ("curried", "(lambda (a) (lambda (b) x))"),
+        # The type erases stage boundaries. Use distinct argument weights
+        # to catch reordering and alternate the selected closure each time.
+        weighted = "(+ (get 0 x) (* a 100) (* b 10) c)"
+        for kind, callback, args, read, average in [
+            ("binary", "(lambda (a b) x)", "1 2", "(get 0 row)", 5),
+            ("curried", "(lambda (a) (lambda (b) x))", "1 2", "(get 0 row)", 5),
+            ("flat", "(lambda (a b c) x)", "1 2 3", "(get 0 row)", 5),
+            ("grouped", "(lambda (a) (lambda (b c) x))", "1 2 3", "(get 0 row)", 5),
+            ("triple", "(lambda (a) (lambda (b) (lambda (c) x)))", "1 2 3", "(get 0 row)", 5),
+            ("four", "(lambda (a) (lambda (b) (lambda (c) (lambda (d) x))))",
+             "1 2 3 4", "(get 0 row)", 5),
+            ("allocated", f"(lambda (a) (lambda (b) (lambda (c) [{weighted}])))",
+             "1 2 3", "(get 0 row)", 128),
+            ("scalar", f"(lambda (a b) (lambda (c) {weighted}))", "1 2 3", "row", 128),
         ]:
             source = f"""(let make (lambda (x) {callback}))
 (let run (lambda (n)
@@ -118,12 +128,12 @@ def workloads():
   (mut i 0)
   (mut total 0)
   (while (< i n)
-    (let row ((get (% i 2) fs) 1 2))
-    (alter! total (+ total (get 0 row)))
+    (let row ((get (% i 2) fs) {args}))
+    (alter! total (+ total {read}))
     (alter! i (+ i 1)))
   total))
 (run {n})"""
-            yield f"selected-{kind}/{n:05}", (source, str(5 * n))
+            yield f"selected-{kind}/{n:05}", (source, str(average * n))
 
         source = f"""(let run (lambda (count)
   (let rows [])

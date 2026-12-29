@@ -3,6 +3,29 @@ use crate::parser::{DecimalLiteral, Expression};
 use crate::types::Type;
 use std::collections::{HashMap, HashSet};
 
+/// Argument counts at which a direct chain of returned lambdas can
+/// stop. Function types alone erase the grouping of source parameters.
+/// A zero-argument lambda requires an explicit call, so stop before it.
+pub(crate) fn curried_arities(
+    mut count: usize,
+    mut body: &Expression,
+) -> impl Iterator<Item = usize> + '_ {
+    std::iter::from_fn(move || {
+        let Expression::Apply(items) = body else {
+            return None;
+        };
+        let [Expression::Word(op), params @ .., next] = items.as_slice() else {
+            return None;
+        };
+        if count == 0 || op != "lambda" || params.is_empty() {
+            return None;
+        }
+        count += params.len();
+        body = next;
+        Some(count)
+    })
+}
+
 const MAX_INLINE_BODY_COST: usize = 16;
 const DEFAULT_SMALL_SCALAR_HELPER_INLINE_BODY_COST: usize = 32;
 const MAX_SMALL_SCALAR_HELPER_INLINE_BODY_COST: usize = 512;

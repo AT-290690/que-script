@@ -116,10 +116,35 @@ class DebugRc(unittest.TestCase):
                     self.check_closure_program(program, expected, max_live=2)
 
     def test_runtime_selected_closures_keep_their_captures(self):
+        peaks = {
+            "selected-curried": 6, "selected-grouped": 6, "selected-scalar": 6,
+            "selected-triple": 7, "selected-four": 8, "selected-allocated": 8,
+        }
         for name, (program, expected) in workloads():
             if name.startswith("selected-") and name.endswith("/10000"):
                 with self.subTest(workload=name):
-                    self.check_closure_program(program, expected, max_live=6 if name.startswith("selected-curried/") else 5)
+                    bound = peaks.get(name.split("/")[0], 5)
+                    self.check_closure_program(program, expected, max_live=bound)
+
+    def test_one_call_site_selects_flat_or_curried_workers(self):
+        # The flat worker borrows its capture. The other creates a vector
+        # after two intermediate calls. Each pair contributes 3 + 130.
+        self.check_closure_program(
+            """(let flat (lambda (x) (lambda (a b c) x)))
+(let staged (lambda (x) (lambda (a) (lambda (b) (lambda (c) [(+ (get 0 x) (* a 100) (* b 10) c)])))))
+(let run (lambda (n)
+  (let fs [(flat [3]) (staged [7])])
+  (mut i 0)
+  (mut total 0)
+  (while (< i n)
+    (let row ((get (% i 2) fs) 1 2 3))
+    (alter! total (+ total (get 0 row)))
+    (alter! i (+ i 1)))
+  total))
+(run 10000)""",
+            "665000",
+            max_live=8,
+        )
 
     def test_forwarding_preserves_scope_order_and_repeated_calls(self):
         for program, expected in [

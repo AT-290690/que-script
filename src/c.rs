@@ -1957,42 +1957,47 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
     /// arity.  The type checker has already verified the richer argument and
     /// result types; direct C uses Que's uniform i32 value ABI here.
     fn emit_apply_trampolines(&self) -> String {
-        // A binary call can also select a unary worker returning a
-        // second unary lambda. The first worker transfers its result.
-        let curried = |f: &FunctionDef| {
-            f.params.len() == 1
-                && f.returns_managed
-                && matches!(parse_lambda(&f.body), Ok(Some(inner)) if inner.params.len() == 1)
-        };
-        let mut arities = BTreeSet::new();
-        if self
+        let mut arities: BTreeSet<_> = self.callable_bindings.values().copied().collect();
+        for function in self
             .functions
             .values()
             .chain(self.closures.iter().map(|c| &c.function))
-            .any(curried)
         {
-            arities.insert(2);
+            // The type encodes () -> T with a Unit arrow. Dispatch using
+            // actual parameter lists, including zero-argument tags.
+            let first = function.params.len();
+            arities.insert(first);
+            arities.extend(function.param_callable_arity.iter().flatten().copied());
+            if function.returns_managed {
+                for total in crate::op::curried_arities(first, &function.body) {
+                    arities.insert(total);
+                    arities.insert(total - first);
+                }
+            }
         }
-        let curried_case = |tag: i32, call: String| {
-            format!("    case {tag}: {{ int32_t next = {call}; int32_t result = q_apply_1(next, q_arg_1); q_vec_release(next); return result; }}\n")
+        // Smaller dispatchers are emitted first. A literal lambda transfers
+        // its intermediate closure to us until the remaining call completes.
+        let curried_case = |arity: usize,
+                            tag: i32,
+                            function: &FunctionDef,
+                            name: &str,
+                            closure: bool| {
+            let first = function.params.len();
+            if !function.returns_managed
+                || !crate::op::curried_arities(first, &function.body).any(|n| n == arity)
+            {
+                return String::new();
+            }
+            let env = if closure { "q_callable, " } else { "" };
+            let args = |range: std::ops::Range<usize>| {
+                range
+                    .map(|i| format!("q_arg_{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let rest = arity - first;
+            format!("    case {tag}: {{\n      int32_t next = {name}({env}{});\n      int32_t result = q_apply_{rest}(next, {});\n      q_vec_release(next);\n      return result;\n    }}\n", args(0..first), args(first..arity))
         };
-        for arity in self.callable_bindings.values() {
-            arities.insert(*arity);
-        }
-        for function in self.functions.values() {
-            // The type encodes () -> T with a Unit arrow. Dispatch using the
-            // actual parameter list, including zero-argument function tags.
-            arities.insert(function.params.len());
-            for arity in function.param_callable_arity.iter().flatten() {
-                arities.insert(*arity);
-            }
-        }
-        for closure in &self.closures {
-            arities.insert(closure.function.params.len());
-            for arity in closure.function.param_callable_arity.iter().flatten() {
-                arities.insert(*arity);
-            }
-        }
         let mut out = String::new();
         for arity in arities {
             let params = (0..arity)
@@ -2021,10 +2026,13 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
                         "      case {tag}: return {}({closure_values});\n",
                         closure.name,
                     ));
-                } else if arity == 2 && curried(&closure.function) {
+                } else {
                     out.push_str(&curried_case(
+                        arity,
                         tag as i32,
-                        format!("{}(q_callable, q_arg_0)", closure.name),
+                        &closure.function,
+                        &closure.name,
+                        true,
                     ));
                 }
             }
@@ -2037,10 +2045,13 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
                         "    case {tag}: return {}({values});\n",
                         self.c_functions[name]
                     ));
-                } else if arity == 2 && curried(function) {
+                } else {
                     out.push_str(&curried_case(
+                        arity,
                         *tag as i32,
-                        format!("{}(q_arg_0)", self.c_functions[name]),
+                        function,
+                        &self.c_functions[name],
+                        false,
                     ));
                 }
             }

@@ -2,7 +2,7 @@ use crate::infer::{EffectFlags, TypedExpression};
 use crate::parser::{DecimalLiteral, Expression};
 use crate::types::Type;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Clone, Default)]
@@ -2940,10 +2940,10 @@ fn lambda_syntax_arity(expr: &Expression) -> usize {
 }
 
 fn collect_apply_arities_from_code(code: &str, out: &mut HashSet<usize>) {
-    if code.contains("call $__selected_apply2") {
-        out.extend([1, 2]);
-    }
-    let needle = "call $apply";
+    collect_call_arities(code, "call $apply", out);
+}
+
+fn collect_call_arities(code: &str, needle: &str, out: &mut HashSet<usize>) {
     let mut rest = code;
     while let Some(pos) = rest.find(needle) {
         let after = &rest[pos + needle.len()..];
@@ -17056,24 +17056,32 @@ fn emit_selected_result_helper(
     defs: &HashMap<String, ClosureDef>,
     ids: &HashMap<String, i32>,
     tags: &HashMap<String, i32>,
-    binary: bool,
+    mut selected: HashSet<usize>,
 ) -> String {
     // Heap closures and immediate function tags share the same id space.
     // Mixed closure workers already acquire their borrowed branch.
-    let mut owned = std::collections::BTreeSet::new();
-    let mut curried = std::collections::BTreeSet::new();
+    let mut owned = BTreeSet::new();
+    let mut curried = BTreeMap::<usize, BTreeMap<usize, BTreeSet<i32>>>::new();
     for lambda in lambdas {
         let Some((params, body)) = lambda_params_and_body(lambda) else {
             continue;
         };
         let key = lambda.expr.to_lisp();
-        if params.len() == 1 && lambda_params_and_body(body).is_some_and(|(ps, _)| ps.len() == 1) {
+        if lambda_params_and_body(body).is_some() {
             if let Some(id) = defs
                 .get(&key)
                 .and_then(|def| ids.get(&def.name))
                 .or_else(|| tags.get(&key))
             {
-                curried.insert(*id);
+                let first = params.len();
+                for total in crate::op::curried_arities(first, &body.expr) {
+                    curried
+                        .entry(total)
+                        .or_default()
+                        .entry(first)
+                        .or_default()
+                        .insert(*id);
+                }
             }
             continue;
         }
@@ -17104,28 +17112,55 @@ fn emit_selected_result_helper(
         }
     }
     out.push_str("    local.get $value call $rc_retain drop local.get $value)\n");
-    if binary {
-        // Only a literal returned lambda guarantees an owned intermediate.
-        // Protect the leaf result before releasing that intermediate.
-        out.push_str("  (func $__selected_apply2 (param $f i32) (param $a i32) (param $b i32) (result i32) (local $id i32) (local $mid i32)\n");
-        if !curried.is_empty() {
+    // Generate only the requested arities and their shorter suffixes.
+    // Each stage keeps its intermediate alive until the leaf result has
+    // acquired an owner, including when it aliases an earlier capture.
+    while let Some(arity) = selected.iter().max().copied() {
+        selected.remove(&arity);
+        out.push_str(&format!(
+            "  (func $__selected_apply{arity}_i32 (param $f i32)"
+        ));
+        for i in 0..arity {
+            out.push_str(&format!(" (param $a{i} i32)"));
+        }
+        out.push_str(" (param $own i32) (result i32) (local $id i32) (local $mid i32)\n");
+        let args = |range: std::ops::Range<usize>| {
+            range
+                .map(|i| format!("local.get $a{i} "))
+                .collect::<String>()
+        };
+        if let Some(groups) = curried.get(&arity) {
             out.push_str("    local.get $f call $is_closure_ptr if (result i32) local.get $f call $closure_fn else local.get $f end local.set $id\n");
-            for (index, id) in curried.into_iter().enumerate() {
-                out.push_str(&format!("    local.get $id i32.const {id} i32.eq\n"));
-                if index > 0 {
-                    out.push_str("    i32.or\n");
+            for (&first, ids) in groups {
+                for (index, id) in ids.iter().enumerate() {
+                    out.push_str(&format!("    local.get $id i32.const {id} i32.eq\n"));
+                    if index > 0 {
+                        out.push_str("    i32.or\n");
+                    }
                 }
-            }
-            out.push_str(
-                "    if
-      local.get $f local.get $a call $apply1_i32 local.set $mid
-      local.get $mid local.get $b call $apply1_i32
-      local.get $mid call $__selected_result
+                let rest = arity - first;
+                selected.insert(rest);
+                out.push_str(&format!(
+                    "    if
+      local.get $f {}call $apply{first}_i32 local.set $mid
+      local.get $mid {}local.get $own call $__selected_apply{rest}_i32
       local.get $mid call $rc_release drop return
     end\n",
-            );
+                    args(0..first),
+                    args(first..arity)
+                ));
+            }
         }
-        out.push_str("    local.get $f local.get $a local.get $b call $apply2_i32 local.get $f call $__selected_result)\n");
+        out.push_str(&format!(
+            "    local.get $f {}call $apply{arity}_i32
+    local.set $mid
+    local.get $own if (result i32)
+      local.get $mid local.get $f call $__selected_result
+    else
+      local.get $mid
+    end)\n",
+            args(0..arity)
+        ));
     }
     out
 }
@@ -17286,9 +17321,17 @@ fn compile_dynamic_call(
     for arg in initial {
         out.push(compile_expr(arg, arg_ctx)?);
     }
-    let selected_binary = selected && arity == 2 && rest.is_empty();
-    if selected_binary {
-        out.push("call $__selected_apply2".to_string());
+    // Scalar leaves need the same staged dispatch without any retain.
+    let scalar = node
+        .typ
+        .as_ref()
+        .is_some_and(|ty| !is_managed_local_type(ty));
+    let selected_chain = (selected || scalar) && arity >= 2 && rest.is_empty();
+    if selected_chain {
+        out.push(format!(
+            "i32.const {}\ncall $__selected_apply{arity}_i32",
+            i32::from(selected)
+        ));
     } else {
         out.push(format!("call $apply{arity}_i32"));
     }
@@ -17296,7 +17339,7 @@ fn compile_dynamic_call(
         out.push(compile_expr(arg, arg_ctx)?);
         out.push("call $apply1_i32".to_string());
     }
-    if selected && !selected_binary {
+    if selected && !selected_chain {
         out.push(format!("local.get {slot}\ncall $__selected_result"));
     }
     if release_callee {
@@ -20580,6 +20623,28 @@ fn compile_program_to_wat_build_typed_with_opts(
         ));
     }
 
+    let mut emitted_funcs_body = String::new();
+    for func in &emitted_funcs {
+        emitted_funcs_body.push_str(func);
+    }
+    let mut selected = HashSet::new();
+    for code in [&main_func, &emitted_funcs_body] {
+        collect_call_arities(code, "call $__selected_apply", &mut selected);
+    }
+    if !selected.is_empty()
+        || main_func.contains("call $__selected_result")
+        || emitted_funcs_body.contains("call $__selected_result")
+    {
+        let helpers = emit_selected_result_helper(
+            &lambda_nodes,
+            &closure_defs,
+            &fn_ids,
+            &lambda_ids,
+            selected,
+        );
+        collect_apply_arities_from_code(&helpers, &mut apply_arities);
+        emitted_funcs_body.push_str(&helpers);
+    }
     let runtime_body = emit_vector_runtime(
         debug_rc,
         &fn_ids,
@@ -20591,24 +20656,6 @@ fn compile_program_to_wat_build_typed_with_opts(
     );
     let (generic_runtime_body, apply_runtime_body) =
         split_generic_runtime_and_apply_runtime(&runtime_body);
-    let mut emitted_funcs_body = String::new();
-    for func in &emitted_funcs {
-        emitted_funcs_body.push_str(func);
-    }
-    let selected_binary = main_func.contains("call $__selected_apply2")
-        || emitted_funcs_body.contains("call $__selected_apply2");
-    if selected_binary
-        || main_func.contains("call $__selected_result")
-        || emitted_funcs_body.contains("call $__selected_result")
-    {
-        emitted_funcs_body.push_str(&emit_selected_result_helper(
-            &lambda_nodes,
-            &closure_defs,
-            &fn_ids,
-            &lambda_ids,
-            selected_binary,
-        ));
-    }
     let module_export_decls = module_exports
         .iter()
         .map(|export| {
