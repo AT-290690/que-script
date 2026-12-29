@@ -1,0 +1,1 @@
+(let run (lambda (n) (let f (lambda () n)) (f))) (run 7)

@@ -1,0 +1,6 @@
+(sig fresh (() -> [[T]]))
+(let fresh (lambda () [[] []]))
+(let put! (lambda (x q)  (push! x (get 0 q))))
+(let q (fresh))
+(put! [7] q)
+(get 0 (get 0 q))

@@ -1,0 +1,1 @@
+(let make (lambda (x) (lambda () x))) (let f (make [7])) (let x [3]) {(f) x}

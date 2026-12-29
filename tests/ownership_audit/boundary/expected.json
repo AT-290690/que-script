@@ -1,0 +1,22 @@
+{
+  "alias-choice": "[[1]]",
+  "alias-control": "[[1]]",
+  "alias-helper": "[[1]]",
+  "alias-id": "[[1]]",
+  "alias-pop": "[[1]]",
+  "collision-scalar": "{ 8 3 }",
+  "collision-vector": "{ [7] [3] }",
+  "factory-invoke": "7",
+  "layout-0-0-0": "[7]",
+  "layout-0-0-1": "[7]",
+  "layout-0-1-0": "[7]",
+  "layout-0-1-1": "[7]",
+  "layout-1-0-0": "[7]",
+  "layout-1-0-1": "[7]",
+  "layout-1-1-0": "[7]",
+  "layout-1-1-1": "[7]",
+  "local-capture": "7",
+  "map-inner": "[[1]]",
+  "mapped-call": "7",
+  "projection-return": "[1]"
+}

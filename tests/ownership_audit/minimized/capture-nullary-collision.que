@@ -1,0 +1,5 @@
+(let make (lambda (n) (let x [n]) (lambda () x)))
+(let f (make 7))
+(let x (f))
+(push! 3 x)
+(f)

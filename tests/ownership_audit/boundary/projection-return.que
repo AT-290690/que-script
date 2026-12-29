@@ -1,0 +1,1 @@
+(let id (lambda (x) x)) (let f (lambda () (let a [[1]]) (id (get 0 a)))) (f)

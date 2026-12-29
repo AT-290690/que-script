@@ -1,0 +1,1 @@
+(let f (lambda (q) (let r q) (let x (get 0 q)) (pop! r) [x])) (f [[1]])
