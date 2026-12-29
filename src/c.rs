@@ -52,6 +52,7 @@ struct TypedTopDef {
 /// a product holding the captured Que values.
 #[derive(Clone)]
 struct ClosureDef {
+    owner: Option<String>,
     name: String,
     function: FunctionDef,
     captures: Vec<CaptureDef>,
@@ -189,6 +190,7 @@ struct Emitter {
     function_tags: HashMap<String, i32>,
     callable_bindings: HashMap<String, usize>,
     lambda_types: HashMap<String, Type>,
+    scoped_lambda_types: HashMap<String, HashMap<String, Type>>,
     closures: Vec<ClosureDef>,
     closure_ids: HashMap<String, usize>,
     records: BTreeMap<String, RecordDef>,
@@ -231,6 +233,7 @@ struct Emitter {
     /// classification for each optimized primitive occurrence.
     table_key_refs_expressions: HashMap<String, bool>,
     binding_types: HashMap<String, Type>,
+    lambda_scope: Option<String>,
     current_function: Option<String>,
     local_id: usize,
 }
@@ -331,6 +334,7 @@ pub(crate) fn compile_program_to_c_with_rc(
     let mut function_returns_managed = HashMap::new();
     let mut function_params_managed = HashMap::new();
     let mut lambda_types = HashMap::new();
+    let mut scoped_lambda_types = HashMap::new();
     collect_ownership_hints(
         &optimized,
         &mut binding_managed,
@@ -367,6 +371,7 @@ pub(crate) fn compile_program_to_c_with_rc(
         &optimized,
         &typed_definitions,
         &typed_aliases,
+        &partial_calls,
         &mut call_specializations,
     );
     for _ in 0..16 {
@@ -379,7 +384,9 @@ pub(crate) fn compile_program_to_c_with_rc(
                 continue;
             };
             for (params, result) in &specializations.0 {
-                let (declared_params, declared_result) = function_parts(declared_type);
+                let (declared_params, _) = function_parts(declared_type);
+                let (_, declared_result) =
+                    function_ownership_signature(declared_type, params.len());
                 if declared_params.len() < params.len() {
                     continue;
                 }
@@ -387,12 +394,13 @@ pub(crate) fn compile_program_to_c_with_rc(
                 for (declared, concrete) in declared_params.iter().zip(params) {
                     collect_type_subst(declared, concrete, &mut subst);
                 }
-                collect_type_subst(&declared_result, result, &mut subst);
+                collect_type_subst(declared_result, result, &mut subst);
                 let specialized = specialize_typed_expr(&definition.node, &subst);
                 collect_call_specializations(
                     &specialized,
                     &typed_definitions,
                     &typed_aliases,
+                    &partial_calls,
                     &mut call_specializations,
                 );
             }
@@ -425,6 +433,7 @@ pub(crate) fn compile_program_to_c_with_rc(
         &optimized,
         &typed_definitions,
         &typed_aliases,
+        &partial_calls,
         &function_variants,
     );
     let (mut all_functions, rewritten_records, main_items) = split_program(&rewritten.expr)?;
@@ -438,7 +447,8 @@ pub(crate) fn compile_program_to_c_with_rc(
             continue;
         };
         for (params, result) in &specializations.0 {
-            let (declared_params, declared_result) = function_parts(declared_type);
+            let (declared_params, _) = function_parts(declared_type);
+            let (_, declared_result) = function_ownership_signature(declared_type, params.len());
             if declared_params.len() < params.len() {
                 continue;
             }
@@ -446,7 +456,7 @@ pub(crate) fn compile_program_to_c_with_rc(
             for (declared, concrete) in declared_params.iter().zip(params) {
                 collect_type_subst(declared, concrete, &mut subst);
             }
-            collect_type_subst(&declared_result, result, &mut subst);
+            collect_type_subst(declared_result, result, &mut subst);
             let specialized = specialize_typed_expr(&definition.node, &subst);
             let emitted_name = function_variants
                 .get(name)
@@ -457,6 +467,7 @@ pub(crate) fn compile_program_to_c_with_rc(
                 &specialized,
                 &typed_definitions,
                 &typed_aliases,
+                &partial_calls,
                 &function_variants,
             );
             collect_scoped_binding_vector_layouts(
@@ -480,7 +491,7 @@ pub(crate) fn compile_program_to_c_with_rc(
                 &mut binding_types,
                 &mut function_returns_managed,
                 &mut function_params_managed,
-                &mut lambda_types,
+                scoped_lambda_types.entry(emitted_name.clone()).or_default(),
                 &mut records,
                 &mut enums,
             );
@@ -561,6 +572,7 @@ pub(crate) fn compile_program_to_c_with_rc(
         function_tags,
         callable_bindings,
         lambda_types,
+        scoped_lambda_types,
         closures: Vec::new(),
         closure_ids: HashMap::new(),
         records,
@@ -577,6 +589,7 @@ pub(crate) fn compile_program_to_c_with_rc(
         tuple_field_refs_expressions,
         table_key_refs_expressions,
         binding_types,
+        lambda_scope: None,
         current_function: None,
         local_id: 0,
     };
@@ -839,35 +852,58 @@ fn resolve_top_level_alias(name: &str, aliases: &HashMap<String, String>) -> Str
     current
 }
 
+// Direct calls and partials must agree on the eventual worker signature.
+// In a lowered partial the operator precedes the callable. The unsupplied
+// parameter types are still present on the result's function arrows.
+fn concrete_call(
+    node: &TypedExpression,
+    definitions: &HashMap<String, TypedTopDef>,
+    aliases: &HashMap<String, String>,
+    partials: &[(String, PartialCall)],
+) -> Option<(usize, String, Vec<Type>, Type)> {
+    let Expression::Apply(items) = &node.expr else {
+        return None;
+    };
+    let Expression::Word(op) = items.first()? else {
+        return None;
+    };
+    let index = usize::from(partials.iter().any(|(name, _)| name == op));
+    let Expression::Word(name) = items.get(index)? else {
+        return None;
+    };
+    let name = resolve_top_level_alias(name, aliases);
+    let function = parse_lambda(&definitions.get(&name)?.expr).ok()??;
+    let mut params = node
+        .children
+        .get(index + 1..)?
+        .iter()
+        .map(|arg| arg.typ.clone())
+        .collect::<Option<Vec<_>>>()?;
+    let mut result = node.typ.as_ref()?;
+    if index == 1 {
+        while params.len() < function.params.len() {
+            let Type::Function(input, output) = result else {
+                return None;
+            };
+            params.push((**input).clone());
+            result = output;
+        }
+    }
+    (params.len() == function.params.len()).then(|| (index, name, params, result.clone()))
+}
+
 fn collect_call_specializations(
     node: &TypedExpression,
     definitions: &HashMap<String, TypedTopDef>,
     aliases: &HashMap<String, String>,
+    partials: &[(String, PartialCall)],
     out: &mut HashMap<String, CallSpecializations>,
 ) {
-    if let Expression::Apply(items) = &node.expr {
-        if let Some(Expression::Word(name)) = items.first() {
-            let name = resolve_top_level_alias(name, aliases);
-            if let Some(definition) = definitions.get(&name) {
-                if let Ok(Some(function)) = parse_lambda(&definition.expr) {
-                    let supplied = node.children.len().saturating_sub(1);
-                    if supplied == function.params.len() {
-                        let params = node
-                            .children
-                            .iter()
-                            .skip(1)
-                            .map(|child| child.typ.clone())
-                            .collect::<Option<Vec<_>>>();
-                        if let (Some(params), Some(result)) = (params, node.typ.clone()) {
-                            record_call_specialization(&name, params, result, out);
-                        }
-                    }
-                }
-            }
-        }
+    if let Some((_, name, params, result)) = concrete_call(node, definitions, aliases, partials) {
+        record_call_specialization(&name, params, result, out);
     }
     for child in &node.children {
-        collect_call_specializations(child, definitions, aliases, out);
+        collect_call_specializations(child, definitions, aliases, partials, out);
     }
 }
 
@@ -887,12 +923,13 @@ fn rewrite_specialized_calls(
     node: &TypedExpression,
     definitions: &HashMap<String, TypedTopDef>,
     aliases: &HashMap<String, String>,
+    partials: &[(String, PartialCall)],
     variants: &HashMap<String, HashMap<String, String>>,
 ) -> TypedExpression {
     let children = node
         .children
         .iter()
-        .map(|child| rewrite_specialized_calls(child, definitions, aliases, variants))
+        .map(|child| rewrite_specialized_calls(child, definitions, aliases, partials, variants))
         .collect::<Vec<_>>();
     let mut expr = node.expr.clone();
     if let Expression::Apply(items) = &node.expr {
@@ -901,29 +938,14 @@ fn rewrite_specialized_calls(
                 .iter()
                 .map(|child| child.expr.clone())
                 .collect::<Vec<_>>();
-            if let Some(Expression::Word(name)) = items.first() {
-                let resolved = resolve_top_level_alias(name, aliases);
-                if let (Some(definition), Some(target)) =
-                    (definitions.get(&resolved), variants.get(&resolved))
+            if let Some((index, name, params, result)) =
+                concrete_call(node, definitions, aliases, partials)
+            {
+                if let Some(variant) = variants
+                    .get(&name)
+                    .and_then(|v| v.get(&call_signature_key(&params, &result)))
                 {
-                    if let Ok(Some(function)) = parse_lambda(&definition.expr) {
-                        let supplied = node.children.len().saturating_sub(1);
-                        let params = node
-                            .children
-                            .iter()
-                            .skip(1)
-                            .map(|child| child.typ.clone())
-                            .collect::<Option<Vec<_>>>();
-                        if supplied == function.params.len() {
-                            if let (Some(params), Some(result)) = (params, node.typ.clone()) {
-                                if let Some(variant) =
-                                    target.get(&call_signature_key(&params, &result))
-                                {
-                                    rewritten_items[0] = Expression::Word(variant.clone());
-                                }
-                            }
-                        }
-                    }
+                    rewritten_items[index] = Expression::Word(variant.clone());
                 }
             }
             expr = Expression::Apply(rewritten_items);
@@ -1335,7 +1357,8 @@ impl Emitter {
             callable: self.callable_bindings.clone(),
             vector_ptrs: HashMap::new(),
         };
-        for function in self.functions.clone().into_values() {
+        for (name, function) in self.functions.clone() {
+            self.lambda_scope = Some(name);
             let mut env = root.clone();
             for (index, parameter) in function.params.iter().enumerate() {
                 env.locals
@@ -1350,6 +1373,7 @@ impl Emitter {
             }
             self.collect_closures_in_expression(&function.body, &mut env)?;
         }
+        self.lambda_scope = None;
         let mut main_env = root;
         for item in main_items {
             // The root already maps top-level bindings to their global slots.
@@ -1484,7 +1508,11 @@ impl Emitter {
             .map(|capture| capture.name.as_str())
             .collect::<Vec<_>>()
             .join("\u{1f}");
-        format!("{}\u{1e}{names}", lambda.to_lisp())
+        format!(
+            "{}\u{1e}{}\u{1e}{names}",
+            self.lambda_scope.as_deref().unwrap_or_default(),
+            lambda.to_lisp()
+        )
     }
 
     fn closure_captures(&self, function: &FunctionDef, env: &Env) -> Vec<CaptureDef> {
@@ -1509,8 +1537,18 @@ impl Emitter {
             .collect()
     }
 
+    // Identical lambda source can require different ownership in each
+    // concrete specialization of its enclosing function.
+    fn lambda_type(&self, owner: Option<&str>, lambda: &Expression) -> Option<&Type> {
+        let key = lambda.to_lisp();
+        owner
+            .and_then(|name| self.scoped_lambda_types.get(name))
+            .and_then(|types| types.get(&key))
+            .or_else(|| self.lambda_types.get(&key))
+    }
+
     fn configure_lambda_function(&self, lambda: &Expression, function: &mut FunctionDef) {
-        if let Some(typ) = self.lambda_types.get(&lambda.to_lisp()) {
+        if let Some(typ) = self.lambda_type(self.lambda_scope.as_deref(), lambda) {
             let (params, result) = function_ownership_signature(typ, function.params.len());
             function.param_managed = params;
             function.param_callable_arity =
@@ -1532,6 +1570,7 @@ impl Emitter {
         let index = self.closures.len();
         self.closure_ids.insert(key, index);
         self.closures.push(ClosureDef {
+            owner: self.lambda_scope.clone(),
             name: Self::closure_c_name(index),
             function,
             captures,
@@ -1929,6 +1968,7 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
                 "static int32_t {c_name}({}) {{\n",
                 params.join(", ")
             ));
+            self.lambda_scope = Some(name.clone());
             let previous_function = self.current_function.replace(name.clone());
             self.scoped_vector_layout_offsets.clear();
             let body = self.emit_returning(
@@ -1939,12 +1979,15 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
                 1,
             );
             self.current_function = previous_function;
+            self.lambda_scope = None;
             out.push_str(&body?);
             out.push_str("}\n\n");
         }
 
         for closure in self.closures.clone() {
+            self.lambda_scope = closure.owner.clone();
             out.push_str(&self.emit_closure_definition(&closure)?);
+            self.lambda_scope = None;
             out.push_str("\n");
         }
 
@@ -3467,7 +3510,12 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
         while let Expression::Apply(forms) = lambda {
             match forms.first() {
                 Some(Expression::Word(op)) if op == "lambda" && forms.len() == arity + 2 => {
-                    return self.lambda_types.get(&lambda.to_lisp()).is_some_and(|typ| {
+                    let owner = if name == "lambda" {
+                        self.lambda_scope.as_deref()
+                    } else {
+                        Some(name.as_str())
+                    };
+                    return self.lambda_type(owner, lambda).is_some_and(|typ| {
                         is_managed_type(function_ownership_signature(typ, arity).1)
                     });
                 }
@@ -4523,6 +4571,7 @@ mod tests {
             function_tags: HashMap::from([("fib".into(), 0)]),
             callable_bindings: HashMap::new(),
             lambda_types: HashMap::new(),
+            scoped_lambda_types: HashMap::new(),
             closures: Vec::new(),
             closure_ids: HashMap::new(),
             records,
@@ -4539,6 +4588,7 @@ mod tests {
             tuple_field_refs_expressions: HashMap::new(),
             table_key_refs_expressions: HashMap::new(),
             binding_types: HashMap::new(),
+            lambda_scope: None,
             current_function: None,
             local_id: 0,
         };
@@ -4613,6 +4663,7 @@ mod tests {
             function_tags: HashMap::new(),
             callable_bindings: HashMap::new(),
             lambda_types: HashMap::new(),
+            scoped_lambda_types: HashMap::new(),
             closures: Vec::new(),
             closure_ids: HashMap::new(),
             records,
@@ -4629,6 +4680,7 @@ mod tests {
             tuple_field_refs_expressions: HashMap::new(),
             table_key_refs_expressions: HashMap::new(),
             binding_types: HashMap::new(),
+            lambda_scope: None,
             current_function: None,
             local_id: 0,
         };

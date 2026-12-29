@@ -78,7 +78,7 @@ class DebugRc(unittest.TestCase):
                         "by_type": {"vector": 2, "closure": 1, "record": 1},
                     })
 
-    def check_closure_program(self, program, expected, max_live=None):
+    def check_closure_program(self, program, expected, max_live=None, *, check_balance=False):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "case.que"
             source.write_text(program)
@@ -92,6 +92,10 @@ class DebugRc(unittest.TestCase):
                         result = invoke(QUE, source, "--" + mode, "--debug-rc")
                     self.assertEqual(result.stdout.strip(), expected)
                     stats = parse_rc(result.stderr)
+                    if check_balance:
+                        # Releasing a borrowed alias twice can leave zero
+                        # live objects despite an ownership error.
+                        self.assertEqual(stats["allocations"] + stats["retains"], stats["releases"])
                     if max_live is not None:
                         self.assertEqual(stats["live"], 0)
                         self.assertLessEqual(stats["peak_live"], max_live)
@@ -114,6 +118,13 @@ class DebugRc(unittest.TestCase):
             if name.startswith("indirect-"):
                 with self.subTest(workload=name):
                     self.check_closure_program(program, expected, max_live=2)
+
+    def test_multiple_captures_and_polymorphic_callbacks(self):
+        for name, (program, expected) in workloads():
+            if name.startswith(("captures-", "polymorphic-")) and name.endswith("/10000"):
+                with self.subTest(workload=name):
+                    bound = 3 if name.startswith("polymorphic-") else 5
+                    self.check_closure_program(program, expected, max_live=bound, check_balance=True)
 
     def test_partial_callbacks_survive_repeated_calls(self):
         for name, (program, expected) in workloads():

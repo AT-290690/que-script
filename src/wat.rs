@@ -16095,38 +16095,56 @@ fn compile_call_with_owned_argument_cleanup(
     let result_slot = ctx.tmp_i32;
     let first_arg_slot = ctx.tmp_i32 + usize::from(ret_managed);
     let eval_ctx = Ctx {
-        fn_sigs: ctx.fn_sigs,
-        fn_ids: ctx.fn_ids,
-        extern_names: ctx.extern_names,
-        lambda_ids: ctx.lambda_ids,
-        closure_defs: ctx.closure_defs,
-        lambda_bindings: ctx.lambda_bindings,
-        current_function: ctx.current_function,
-        locals: ctx.locals.clone(),
-        local_types: ctx.local_types.clone(),
-        materialized_scalar_local_slots: ctx.materialized_scalar_local_slots.clone(),
-        hoisted_scalar_vec_data_slots: ctx.hoisted_scalar_vec_data_slots.clone(),
-        proven_scalar_vec_min_lengths: ctx.proven_scalar_vec_min_lengths.clone(),
-        definitely_materialized_top_level_scalar_names: ctx
-            .definitely_materialized_top_level_scalar_names,
-        proven_scalar_index_loads: ctx.proven_scalar_index_loads,
-        nonnegative_int_locals: ctx.nonnegative_int_locals,
         tmp_i32: first_arg_slot + args.len(),
+        ..ctx.clone()
     };
-
+    // A single polymorphic factory worker cannot distinguish an integer
+    // from a reference at runtime. When the entire body is a closure over
+    // its parameters, construct it here with the call site's capture types.
+    let factory = ctx.fn_sigs.get(op).and_then(|(signature, _)| {
+        if !signature.iter().any(|ty| matches!(ty, Type::Var(_))) {
+            return None;
+        }
+        let (params, body) = lambda_params_and_body(ctx.lambda_bindings.get(op)?)?;
+        let closure = ctx.closure_defs.get(&body.expr.to_lisp())?;
+        if params.len() != args.len() || !closure.captures.iter().all(|cap| params.contains(cap)) {
+            return None;
+        }
+        let types = args
+            .iter()
+            .map(|arg| arg.typ.as_ref().filter(|ty| !matches!(ty, Type::Var(_))))
+            .collect::<Option<Vec<_>>>()?;
+        Some((params, types, body))
+    });
     let mut out = Vec::new();
     let mut release_slots = Vec::new();
     for (idx, arg) in args.iter().enumerate() {
         let av = compile_expr(arg, &eval_ctx)?;
-        if should_release_set_rhs(arg, ctx.lambda_bindings) {
-            let slot = first_arg_slot + idx;
-            out.push(format!("{av}\nlocal.tee {}", slot));
-            release_slots.push((slot, rc_release_for_opt_type(arg.typ.as_ref())));
+        let slot = first_arg_slot + idx;
+        let release = should_release_set_rhs(arg, ctx.lambda_bindings);
+        if factory.is_some() {
+            out.push(format!("{av}\nlocal.set {slot}"));
+        } else if release {
+            out.push(format!("{av}\nlocal.tee {slot}"));
         } else {
             out.push(av);
         }
+        if release {
+            release_slots.push((slot, rc_release_for_opt_type(arg.typ.as_ref())));
+        }
     }
-    out.push(format!("call ${}", ident(op)));
+    if let Some((params, types, body)) = factory {
+        let mut capture_ctx = eval_ctx;
+        for (idx, (name, ty)) in params.into_iter().zip(types).enumerate() {
+            capture_ctx
+                .locals
+                .insert(name.clone(), first_arg_slot + idx);
+            capture_ctx.local_types.insert(name, ty.clone());
+        }
+        out.push(compile_lambda_literal(body, &capture_ctx)?);
+    } else {
+        out.push(format!("call ${}", ident(op)));
+    }
     if ret_managed {
         out.push(format!("local.set {}", result_slot));
     }
@@ -16659,6 +16677,42 @@ fn compile_serde_call(node: &TypedExpression, op: &str, ctx: &Ctx<'_>) -> Result
     unreachable!("serialize and deserialize always use the guest codec")
 }
 
+// Slot zero holds the callable. Store each supplied argument using its
+// concrete call-site type, since a polymorphic parameter can be either an
+// integer or a managed handle in two calls to the same worker.
+fn emit_partial_arguments(
+    out: &mut Vec<String>,
+    args: &[TypedExpression],
+    params: &[Type],
+    ctx: &Ctx<'_>,
+) -> Result<(), String> {
+    let closure = ctx.tmp_i32;
+    let temp = closure + 1;
+    let nested = Ctx {
+        tmp_i32: temp + 1,
+        ..ctx.clone()
+    };
+    for (i, arg) in args.iter().enumerate() {
+        let ty = arg
+            .typ
+            .as_ref()
+            .filter(|ty| !matches!(ty, Type::Var(_)))
+            .unwrap_or(&params[i]);
+        let store = closure_store_op_for_type_wat(ty);
+        let value = compile_expr(arg, &nested)?;
+        out.push(format!("local.get {closure}\ni32.const {}\n{value}", i + 1));
+        if store != "$closure_set" && should_release_set_rhs(arg, ctx.lambda_bindings) {
+            let release = rc_release_for_opt_type(Some(ty));
+            out.push(format!(
+                "local.tee {temp}\ncall {store}\ndrop\nlocal.get {temp}\ncall {release}\ndrop"
+            ));
+        } else {
+            out.push(format!("call {store}\ndrop"));
+        }
+    }
+    Ok(())
+}
+
 fn compile_call(node: &TypedExpression, op: &str, ctx: &Ctx<'_>) -> Result<String, String> {
     if op == "serialize" || op == "deserialize" {
         return compile_serde_call(node, op, ctx);
@@ -16721,7 +16775,6 @@ fn compile_call(node: &TypedExpression, op: &str, ctx: &Ctx<'_>) -> Result<Strin
                 .get(&helper_name)
                 .ok_or_else(|| format!("Missing dynamic partial helper '{}'", helper_name))?;
             let clo_local = ctx.tmp_i32;
-            let tmp_local = ctx.tmp_i32 + 1;
             let mut out = Vec::new();
             out.push(format!(
                 "i32.const {}\ni32.const {}\ncall $closure_new\nlocal.set {}",
@@ -16732,57 +16785,7 @@ fn compile_call(node: &TypedExpression, op: &str, ctx: &Ctx<'_>) -> Result<Strin
             out.push(format!(
                 "local.get {clo_local}\ni32.const 0\n{callee}\ncall $closure_set_fun\ndrop"
             ));
-            for (i, arg) in args.iter().enumerate() {
-                let nested_ctx = Ctx {
-                    fn_sigs: ctx.fn_sigs,
-                    fn_ids: ctx.fn_ids,
-                    extern_names: ctx.extern_names,
-                    lambda_ids: ctx.lambda_ids,
-                    closure_defs: ctx.closure_defs,
-                    lambda_bindings: ctx.lambda_bindings,
-                    current_function: ctx.current_function,
-                    locals: ctx.locals.clone(),
-                    local_types: ctx.local_types.clone(),
-                    materialized_scalar_local_slots: ctx.materialized_scalar_local_slots.clone(),
-                    hoisted_scalar_vec_data_slots: ctx.hoisted_scalar_vec_data_slots.clone(),
-                    proven_scalar_vec_min_lengths: ctx.proven_scalar_vec_min_lengths.clone(),
-                    definitely_materialized_top_level_scalar_names: ctx
-                        .definitely_materialized_top_level_scalar_names,
-                    proven_scalar_index_loads: ctx.proven_scalar_index_loads,
-                    nonnegative_int_locals: ctx.nonnegative_int_locals,
-                    tmp_i32: ctx.tmp_i32 + 2,
-                };
-                let av = compile_expr(arg, &nested_ctx)?;
-                let idx = i + 1;
-                let store_op = closure_store_op_for_type_wat(&ret_params[i]);
-                let release_arg = should_release_set_rhs(arg, ctx.lambda_bindings);
-                if store_op != "$closure_set" {
-                    if release_arg {
-                        out.push(
-                            format!(
-                                "local.get {}\ni32.const {}\n{}\nlocal.tee {}\ncall {}\ndrop\nlocal.get {}\ncall {}\ndrop",
-                                clo_local,
-                                idx,
-                                av,
-                                tmp_local,
-                                store_op,
-                                tmp_local,
-                                rc_release_for_opt_type(arg.typ.as_ref())
-                            )
-                        );
-                    } else {
-                        out.push(format!(
-                            "local.get {}\ni32.const {}\n{}\ncall {}\ndrop",
-                            clo_local, idx, av, store_op
-                        ));
-                    }
-                } else {
-                    out.push(format!(
-                        "local.get {}\ni32.const {}\n{}\ncall $closure_set\ndrop",
-                        clo_local, idx, av
-                    ));
-                }
-            }
+            emit_partial_arguments(&mut out, args, &ret_params, ctx)?;
             out.push(format!("local.get {}", clo_local));
             return Ok(out.join("\n"));
         }
@@ -16833,7 +16836,6 @@ fn compile_call(node: &TypedExpression, op: &str, ctx: &Ctx<'_>) -> Result<Strin
             ));
         };
         let clo_local = ctx.tmp_i32;
-        let tmp_local = ctx.tmp_i32 + 1;
         let mut out = Vec::new();
         out.push(format!(
             "i32.const {}\ni32.const {}\ncall $closure_new\nlocal.set {}",
@@ -16845,57 +16847,7 @@ fn compile_call(node: &TypedExpression, op: &str, ctx: &Ctx<'_>) -> Result<Strin
             "local.get {}\ni32.const 0\n{}\ncall $closure_set_fun\ndrop",
             clo_local, fn_ptr
         ));
-        for (i, arg) in args.iter().enumerate() {
-            let nested_ctx = Ctx {
-                fn_sigs: ctx.fn_sigs,
-                fn_ids: ctx.fn_ids,
-                extern_names: ctx.extern_names,
-                lambda_ids: ctx.lambda_ids,
-                closure_defs: ctx.closure_defs,
-                lambda_bindings: ctx.lambda_bindings,
-                current_function: ctx.current_function,
-                locals: ctx.locals.clone(),
-                local_types: ctx.local_types.clone(),
-                materialized_scalar_local_slots: ctx.materialized_scalar_local_slots.clone(),
-                hoisted_scalar_vec_data_slots: ctx.hoisted_scalar_vec_data_slots.clone(),
-                proven_scalar_vec_min_lengths: ctx.proven_scalar_vec_min_lengths.clone(),
-                definitely_materialized_top_level_scalar_names: ctx
-                    .definitely_materialized_top_level_scalar_names,
-                proven_scalar_index_loads: ctx.proven_scalar_index_loads,
-                nonnegative_int_locals: ctx.nonnegative_int_locals,
-                tmp_i32: ctx.tmp_i32 + 2,
-            };
-            let av = compile_expr(arg, &nested_ctx)?;
-            let idx = i + 1;
-            let store_op = closure_store_op_for_type_wat(&params[i]);
-            let release_arg = should_release_set_rhs(arg, ctx.lambda_bindings);
-            if store_op != "$closure_set" {
-                if release_arg {
-                    out.push(
-                        format!(
-                            "local.get {}\ni32.const {}\n{}\nlocal.tee {}\ncall {}\ndrop\nlocal.get {}\ncall {}\ndrop",
-                            clo_local,
-                            idx,
-                            av,
-                            tmp_local,
-                            store_op,
-                            tmp_local,
-                            rc_release_for_opt_type(arg.typ.as_ref())
-                        )
-                    );
-                } else {
-                    out.push(format!(
-                        "local.get {}\ni32.const {}\n{}\ncall {}\ndrop",
-                        clo_local, idx, av, store_op
-                    ));
-                }
-            } else {
-                out.push(format!(
-                    "local.get {}\ni32.const {}\n{}\ncall $closure_set\ndrop",
-                    clo_local, idx, av
-                ));
-            }
-        }
+        emit_partial_arguments(&mut out, args, &params, ctx)?;
         out.push(format!("local.get {}", clo_local));
         return Ok(out.join("\n"));
     }
@@ -17279,57 +17231,7 @@ fn compile_dynamic_call(
         if should_release_set_rhs(f_node, ctx.lambda_bindings) {
             out.push(format!("local.get {tmp_local}\ncall $rc_release\ndrop"));
         }
-        for (i, arg) in args.iter().enumerate() {
-            let nested_ctx = Ctx {
-                fn_sigs: ctx.fn_sigs,
-                fn_ids: ctx.fn_ids,
-                extern_names: ctx.extern_names,
-                lambda_ids: ctx.lambda_ids,
-                closure_defs: ctx.closure_defs,
-                lambda_bindings: ctx.lambda_bindings,
-                current_function: ctx.current_function,
-                locals: ctx.locals.clone(),
-                local_types: ctx.local_types.clone(),
-                materialized_scalar_local_slots: ctx.materialized_scalar_local_slots.clone(),
-                hoisted_scalar_vec_data_slots: ctx.hoisted_scalar_vec_data_slots.clone(),
-                proven_scalar_vec_min_lengths: ctx.proven_scalar_vec_min_lengths.clone(),
-                definitely_materialized_top_level_scalar_names: ctx
-                    .definitely_materialized_top_level_scalar_names,
-                proven_scalar_index_loads: ctx.proven_scalar_index_loads,
-                nonnegative_int_locals: ctx.nonnegative_int_locals,
-                tmp_i32: ctx.tmp_i32 + 2,
-            };
-            let av = compile_expr(arg, &nested_ctx)?;
-            let idx = i + 1;
-            let store_op = closure_store_op_for_type_wat(&head_params[i]);
-            let release_arg = should_release_set_rhs(arg, ctx.lambda_bindings);
-            if store_op != "$closure_set" {
-                if release_arg {
-                    out.push(
-                        format!(
-                            "local.get {}\ni32.const {}\n{}\nlocal.tee {}\ncall {}\ndrop\nlocal.get {}\ncall {}\ndrop",
-                            clo_local,
-                            idx,
-                            av,
-                            tmp_local,
-                            store_op,
-                            tmp_local,
-                            rc_release_for_opt_type(arg.typ.as_ref())
-                        )
-                    );
-                } else {
-                    out.push(format!(
-                        "local.get {}\ni32.const {}\n{}\ncall {}\ndrop",
-                        clo_local, idx, av, store_op
-                    ));
-                }
-            } else {
-                out.push(format!(
-                    "local.get {}\ni32.const {}\n{}\ncall $closure_set\ndrop",
-                    clo_local, idx, av
-                ));
-            }
-        }
+        emit_partial_arguments(&mut out, args, &head_params, ctx)?;
         out.push(format!("local.get {}", clo_local));
         return Ok(out.join("\n"));
     }

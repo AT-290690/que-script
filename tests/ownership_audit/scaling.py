@@ -214,6 +214,54 @@ def workloads():
 (run {n})"""
             yield f"partial-{kind}/{n:05}", (source, str(expected))
 
+        # Capture independent owners, the same owner twice, or a closure
+        # that in turn owns a vector.
+        pair = "(let make (lambda (x y) (lambda (n) (+ (get 0 x) (get 0 y) n))))"
+        for kind, defs, setup, expected in [
+            ("pair", pair, "(let f (make [i] [3]))", n * (n + 8)),
+            ("alias", pair, "(let xs [i]) (let f (make xs xs))", n * (2 * n + 1)),
+            ("nested", "(let make (lambda (x y) (lambda (a) (lambda (b) (+ (get 0 x) (get 0 y) a b)))))",
+             "(let f ((make [i] [3]) 2))", n * (n + 12)),
+            ("callback", """(let inc (lambda (y) (lambda (n) (+ (get 0 y) n))))
+(let make (lambda (x fn) (lambda (n) (+ (get 0 x) (fn n)))))""",
+             "(let f (make [i] (inc [3])))", n * (n + 8)),
+        ]:
+            source = f"""{defs}
+(let run (lambda (count)
+  (mut i 0)
+  (mut total 0)
+  (while (< i count)
+    {setup}
+    (alter! total (+ total (f 1) (f 2)))
+    (alter! i (+ i 1)))
+  total))
+(run {n})"""
+            yield f"captures-{kind}/{n:05}", (source, str(expected))
+
+        # Use one generic definition at two concrete types. Even an integer
+        # in the heap address range must never be retained as a reference.
+        for kind, defs, call in [
+            ("partial", "(let first (lambda (x y) x))", "first"),
+            ("forward", """(let first (lambda (x y) x))
+(let bind (lambda (f x) (f x)))""", "bind first"),
+            ("factory", "(let make (lambda (x) (lambda (n) x)))", "make"),
+        ]:
+            source = f"""{defs}
+(let run (lambda (count)
+  (mut i 0)
+  (mut total 0)
+  (while (< i count)
+    (let f ({call} (+ i 65536)))
+    (let g ({call} [i]))
+    (let a (g 1))
+    (push! 3 a)
+    (let b (g 2))
+    (alter! total (+ total (f 1) (get 0 a) (get 1 b)))
+    (alter! i (+ i 1)))
+  total))
+(run {n})"""
+            yield f"polymorphic-{kind}/{n:05}", (source, str(n * (n + 65538)))
+
         source = f"""(let run (lambda (count)
   (let rows [])
   (mut i 0)

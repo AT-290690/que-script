@@ -6,6 +6,7 @@ use super::*;
 #[derive(Clone, Copy)]
 enum Shape {
     Factory(usize),
+    Function(usize),
     Identity,
     Invoke(usize),
     InvokeResult(usize),
@@ -39,7 +40,7 @@ fn classify(expr: &Expression, scope: &Scope) -> Option<Shape> {
         return Some(Shape::Identity);
     }
     let Expression::Apply(call) = body else {
-        return None;
+        return Some(Shape::Function(params.len()));
     };
     // A wrapper may delegate to an earlier wrapper. Resolve it at the
     // definition site, before a caller can shadow the delegated name.
@@ -68,7 +69,7 @@ fn classify(expr: &Expression, scope: &Scope) -> Option<Shape> {
             _ => break,
         }
     }
-    None
+    Some(Shape::Function(params.len()))
 }
 
 type Scope = HashMap<String, Shape>;
@@ -97,7 +98,12 @@ fn apply_wrapper(node: &TypedExpression, scope: &Scope) -> Option<TypedExpressio
                 if matches!(scope.get(name), Some(Shape::Factory(arity)) if *arity + 1 == n));
             let lookup = matches!(&first.expr, Expression::Apply(items)
                 if matches!(items.first(), Some(Expression::Word(op)) if op == "get" || op == "if"));
-            if !factory && !lookup && !factory_call(&first.expr, scope) {
+            // Expose the concrete argument types before either backend
+            // builds the environment of a partially applied function.
+            let partial = n > 1
+                && matches!(&first.expr, Expression::Word(name)
+                if matches!(scope.get(name), Some(Shape::Function(arity) | Shape::Factory(arity)) if n <= *arity));
+            if !partial && !factory && !lookup && !factory_call(&first.expr, scope) {
                 return None;
             }
             args.to_vec()

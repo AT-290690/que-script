@@ -390,3 +390,35 @@ counters at 10,000 iterations. Eight replay and 30 follow-up cases timed
 out during concurrent builds and passed on single-worker retries. None of
 the 655 programs showed an increase in exit counts against the preceding
 helper checkpoint.
+
+### Multiple captures and polymorphic callbacks
+
+Four workloads capture two distinct vectors, the same vector twice, two
+vectors in nested callbacks, or a vector alongside another closure. Three
+more instantiate the same definition with an integer and a vector, using
+a direct partial, a forwarding helper or a closure factory. The integer
+starts at 65,536 to exercise values in the Wasm heap address range. The
+vector is mutated through one result and read again through a second call.
+
+The original C factory reused one closure worker for both concrete types,
+leaving 9,999 objects live after 10,000 iterations of the single-read probe.
+A direct partial could instead release a borrowed vector twice while
+reporting zero live objects. The focused tests now check the reference
+balance for these workloads as well as the final object count.
+
+| Captures or callback | Peak live objects |
+| --- | ---: |
+| Same vector twice | 2 |
+| Two vectors | 3 |
+| Vector and callback | 4 |
+| Nested callbacks | 5 |
+| Polymorphic direct partial, forwarded partial or factory | 3 |
+
+All 792 scaling checks passed across 264 programs with release compiler
+SHA-256 `fa98c3c5c63d5a8301bfff0bb5c90778b0f98e6158cb9e40d9b9017b7ec49ddc`.
+For the seven new workloads all three modes agreed at every size from 10
+to 10,000 iterations. Each finished with zero live objects and releases
+equal to allocations plus retains. The Wasm factory coverage is for a
+directly returned closure capturing parameters. Factories with arbitrary
+intervening computations and unresolved higher-order calls need separate
+coverage.
