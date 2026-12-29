@@ -314,7 +314,7 @@ pub(crate) fn compile_program_to_c_with_rc(
     print_result: bool,
     debug_rc: bool,
 ) -> Result<String, String> {
-    let mut optimized = crate::op::optimize_typed_ast(typed);
+    let mut optimized = crate::op::prepare_for_codegen(typed, !crate::op::optimizations_disabled());
     let result_type = optimized.typ.clone().unwrap_or(Type::Unit);
     let (declared, mut records, _) = split_program(&optimized.expr)?;
     let mut partial_calls = Vec::new();

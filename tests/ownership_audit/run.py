@@ -16,6 +16,7 @@ from generate import BASELINE, ROOT, load_suite
 
 REPO = ROOT.parents[1]
 MODES = ("checked", "opt", "c")
+UNOPTIMIZED = ("wasm-no-opt", "c-no-opt")
 
 
 def digest(path):
@@ -70,6 +71,13 @@ def parse_rc(stderr):
 
 def execute(compiler, path, mode, env, debug_rc):
     flags = ["--debug-rc"] if debug_rc else []
+    if mode in UNOPTIMIZED:
+        env = dict(env, QUE_DEBUG_DISABLE_OPTS="1")
+        mode = mode.removesuffix("-no-opt")
+    if mode == "wasm":
+        # Explicit --checked resets the optimisation profile.
+        env = dict(env, QUE_DEVIRTUALIZE="off", QUE_OPT_PROOF_CODEGEN="0")
+        return invoke([compiler, path, *flags], env, "wasm")
     if mode != "c":
         return invoke([compiler, path, "--" + mode, *flags], env, "wasm")
     with tempfile.TemporaryDirectory() as tmp:
@@ -90,6 +98,8 @@ def run(label=None, cases=None, negative=None):
     parser.add_argument(
         "--debug-rc", action="store_true", help="Collect and validate managed object counters"
     )
+    parser.add_argument("--unoptimized", action="store_true",
+                        help="Run Wasm and C without the typed optimiser")
     parser.add_argument("--jobs", type=int, default=3)
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument(
@@ -108,6 +118,7 @@ def run(label=None, cases=None, negative=None):
             choices=sorted(set(BASELINE["suite_sha256"]) - {"followup"}),
         )
     args = parser.parse_args()
+    modes = UNOPTIMIZED if args.unoptimized else MODES
     if cases is None:
         if not re.fullmatch(r"[a-zA-Z0-9_.-]+", args.label):
             parser.error("use a run label without path separators")
@@ -175,6 +186,7 @@ def run(label=None, cases=None, negative=None):
         "library": digest(lib),
         "system": platform.platform(),
         "debug_rc": args.debug_rc,
+        "modes": modes,
         "wasmtime": subprocess.check_output(
             ["wasmtime", "--version"], text=True
         ).strip(),
@@ -193,11 +205,16 @@ def run(label=None, cases=None, negative=None):
             "expected": expected[name],
             "source_sha256": digest(path),
         }
-        for mode in MODES:
+        for mode in modes:
             result = execute(compiler, path, mode, env, args.debug_rc)
             if result["status"] == "ok" and args.debug_rc:
                 try:
-                    result["rc"] = parse_rc(result["stderr"])
+                    rc = result["rc"] = parse_rc(result["stderr"])
+                    # Scaling programs return scalars with no cached owners.
+                    if label == "scaling" and (
+                        rc["live"] or rc["allocations"] + rc["retains"] != rc["releases"]
+                    ):
+                        result["status"] = "unbalanced-rc"
                 except ValueError as error:
                     result.update(status="invalid-rc", reason=str(error))
             if result["status"] == "ok" and result["stdout"] != expected[name]:
@@ -213,7 +230,7 @@ def run(label=None, cases=None, negative=None):
     ):
         for record in pool.map(check, tasks):
             print(json.dumps(record), file=log, flush=True)
-            for mode in MODES:
+            for mode in modes:
                 status = record[mode]["status"]
                 if label == "scaling" and "rc" in record[mode]:
                     rc = record[mode]["rc"]
@@ -254,7 +271,7 @@ def run(label=None, cases=None, negative=None):
         summary["groups"] = Counter(groups.get(name, "pass") for name in selected)
     (folder / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(
-        len(tasks) * len(MODES),
+        len(tasks) * len(modes),
         "backend checks,",
         len(controls),
         "negative controls,",

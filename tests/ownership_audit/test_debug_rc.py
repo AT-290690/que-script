@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from run import MODES, REPO, parse_rc
+from run import MODES, REPO, UNOPTIMIZED, execute, parse_rc
 from scaling import workloads
 
 QUE = REPO / "target/release/que"
@@ -78,20 +78,19 @@ class DebugRc(unittest.TestCase):
                         "by_type": {"vector": 2, "closure": 1, "record": 1},
                     })
 
-    def check_closure_program(self, program, expected, max_live=None, *, check_balance=False):
+    def check_closure_program(
+        self, program, expected, max_live=None, *, check_balance=False, modes=MODES
+    ):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("QUE_")}
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "case.que"
             source.write_text(program)
-            binary = Path(tmp) / "case"
-            for mode in MODES:
+            for mode in modes:
                 with self.subTest(mode=mode):
-                    if mode == "c":
-                        invoke(QUE, "compile-c", source, "--out", binary, "--debug-rc")
-                        result = invoke(binary)
-                    else:
-                        result = invoke(QUE, source, "--" + mode, "--debug-rc")
-                    self.assertEqual(result.stdout.strip(), expected)
-                    stats = parse_rc(result.stderr)
+                    result = execute(QUE, source, mode, env, True)
+                    self.assertEqual(result["status"], "ok", result)
+                    self.assertEqual(result["stdout"], expected)
+                    stats = parse_rc(result["stderr"])
                     if check_balance:
                         # Releasing a borrowed alias twice can leave zero
                         # live objects despite an ownership error.
@@ -99,6 +98,33 @@ class DebugRc(unittest.TestCase):
                     if max_live is not None:
                         self.assertEqual(stats["live"], 0)
                         self.assertLessEqual(stats["peak_live"], max_live)
+
+    def test_ownership_without_typed_optimisation(self):
+        programs = dict(workloads())
+        for kind, peak in [
+            ("indirect-invoke-capture", 2),
+            ("layered-lookup-fresh", 4),
+            ("partial-escape", 8),
+            ("polymorphic-forward", 3),
+            ("retained", 102),
+        ]:
+            with self.subTest(workload=kind):
+                program, expected = programs[kind + "/00100"]
+                self.check_closure_program(
+                    program, expected, peak, check_balance=True, modes=UNOPTIMIZED
+                )
+
+    def test_push_preserves_borrowed_rows_without_typed_optimisation(self):
+        self.check_closure_program(
+            """(let run (lambda (x)
+  (let row [x])
+  (let rows [])
+  (push! row rows)
+  (push! [1] rows)
+  (+ (get 0 row) (get 0 (get 0 rows)) (get 0 (get 1 rows)))))
+(run 9)""",
+            "19", 3, check_balance=True, modes=UNOPTIMIZED,
+        )
 
     def test_loop_closures_are_released_each_iteration(self):
         for name, (program, expected) in workloads():

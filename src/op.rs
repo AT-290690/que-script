@@ -248,12 +248,25 @@ fn restore_data_last_core_forms(node: &TypedExpression) -> TypedExpression {
 
 mod forwarding;
 
+pub(crate) fn optimizations_disabled() -> bool {
+    std::env::var("QUE_DEBUG_DISABLE_OPTS").as_deref() == Ok("1")
+}
+
 pub fn optimize_typed_ast(node: &TypedExpression) -> TypedExpression {
-    if std::env::var("QUE_DEBUG_DISABLE_OPTS").ok().as_deref() == Some("1") {
+    if optimizations_disabled() {
         return node.clone();
     }
+    prepare_for_codegen(node, true)
+}
+
+pub(crate) fn prepare_for_codegen(node: &TypedExpression, optimize: bool) -> TypedExpression {
+    // Both backends need the owner of an immediately invoked callback visible
+    // even when optional inlining and dead code elimination are disabled.
+    if !optimize {
+        return forwarding::lower(node.clone(), false);
+    }
     let legacy = lower_data_last_core_forms(node);
-    restore_data_last_core_forms(&forwarding::simplify(optimize_typed_ast_legacy(&legacy)))
+    restore_data_last_core_forms(&forwarding::lower(optimize_typed_ast_legacy(&legacy), true))
 }
 
 // WAT lowering keeps top-level function bodies in the optimizer's private

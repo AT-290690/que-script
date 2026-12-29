@@ -16903,6 +16903,18 @@ fn compile_call(node: &TypedExpression, op: &str, ctx: &Ctx<'_>) -> Result<Strin
         for arg in args {
             out.push(compile_expr(arg, ctx)?);
         }
+        // The vector retains its element. Keep the result on the stack
+        // while dropping the caller's reference to a fresh argument.
+        if op == "push!" && args.len() == 2 && should_release_set_rhs(&args[1], ctx.lambda_bindings)
+        {
+            out.push(format!("local.tee {}", ctx.tmp_i32));
+            out.push("call $apply2_i32".into());
+            out.push(emit_release_fresh_owned_temp(
+                ctx.tmp_i32,
+                args[1].typ.as_ref(),
+            ));
+            return Ok(out.join("\n"));
+        }
         out.push(format!("call $apply{}_i32", args.len()));
         return Ok(out.join("\n"));
     }
@@ -19389,12 +19401,8 @@ fn compile_program_to_wat_build_typed_with_opts(
     // carried a captured closure, so validating only the optimized tree can
     // accidentally turn a definite rejection into a leaking program.
     validate_rc_cycles_typed(typed_ast)?;
-    let optimized_typed_ast = if enable_optimizer {
-        Some(crate::op::optimize_typed_ast(typed_ast))
-    } else {
-        None
-    };
-    let source_typed_ast = optimized_typed_ast.as_ref().unwrap_or(typed_ast);
+    let enable_optimizer = enable_optimizer && !crate::op::optimizations_disabled();
+    let source_typed_ast = &crate::op::prepare_for_codegen(typed_ast, enable_optimizer);
     // The analyzer and lowerer inspect the exact same optimized tree. Proven
     // facts may remove debug checks; unknown or conflicting occurrences keep
     // the conservative runtime guard.

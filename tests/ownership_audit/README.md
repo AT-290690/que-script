@@ -422,3 +422,21 @@ equal to allocations plus retains. The Wasm factory coverage is for a
 directly returned closure capturing parameters. Factories with arbitrary
 intervening computations and unresolved higher-order calls need separate
 coverage.
+
+### Ownership with typed optimisation disabled
+
+Run `python3 tests/ownership_audit/scaling.py --unoptimized --debug-rc`
+to exercise Wasm and C with `QUE_DEBUG_DISABLE_OPTS=1`. The Wasm run also
+disables devirtualisation and proof-based code generation. The native C
+compiler keeps its usual flags. Both backends still lower forwarding
+wrappers so that ownership of immediately invoked callbacks is visible.
+
+The 264 scalar-returning programs cover 66 workloads at four sizes. With
+`--debug-rc`, scaling fails if any object remains live at exit or if releases
+differ from allocations plus retains. Other suites can return managed
+values or hold cached globals and do not impose this exit condition.
+
+At 10,000 iterations, both backends peaked at eight live objects for
+`partial-escape` and three for `polymorphic-forward`. The `retained` workload
+keeps each row until the collection goes out of scope, peaking at 10,001
+objects. All three workloads finished at zero.

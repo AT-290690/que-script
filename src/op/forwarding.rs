@@ -244,8 +244,8 @@ fn visit(node: &mut TypedExpression, scope: &Scope, local: bool) -> bool {
     changed
 }
 
-pub(super) fn simplify(mut root: TypedExpression) -> TypedExpression {
-    if visit(&mut root, &Scope::new(), false) {
+pub(super) fn lower(mut root: TypedExpression, prune: bool) -> TypedExpression {
+    if visit(&mut root, &Scope::new(), false) && prune {
         dead_code_eliminate_top_level_defs(&root)
     } else {
         root
