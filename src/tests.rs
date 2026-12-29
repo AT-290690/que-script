@@ -3648,6 +3648,26 @@ xs
         assert_eq!(output, "{ BigInt{ digits [1]} BigInt{ digits [4]} }");
     }
 
+    fn assert_std_integer_division_trap(source: &str) {
+        // Other runtime tests change the process-wide guard setting.
+        let _lock = runtime_exec_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (guard, expected) in [
+            ("0", "divide by zero"),
+            ("1", "integer divide/modulo by zero (QUE_DIV_ZERO_CHECK)"),
+        ] {
+            let _div_zero = ScopedEnvVar::set("QUE_DIV_ZERO_CHECK", guard);
+            for enable_optimizer in [false, true] {
+                let error = run_program_error_with_std_unlocked(source, enable_optimizer);
+                assert!(
+                    error.contains(expected),
+                    "{source} (guard={guard}, optimizer={enable_optimizer}): expected {expected}, got {error}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_runtime_bigint_unsigned_underflow_and_zero_division_trap() {
         let underflow = r#"(BigInt/sub BigInt/zero BigInt/one)"#;
@@ -3655,13 +3675,7 @@ xs
         let signed_division_by_zero =
             r#"(SignedBigInt/div (SignedBigInt/new "12") SignedBigInt/zero)"#;
         for source in [underflow, division_by_zero, signed_division_by_zero] {
-            for enable_optimizer in [false, true] {
-                let error = run_program_error_with_std_unlocked(source, enable_optimizer);
-                assert!(
-                    error.contains("divide by zero"),
-                    "expected explicit arithmetic trap, got: {error}"
-                );
-            }
+            assert_std_integer_division_trap(source);
         }
     }
 
@@ -3680,13 +3694,7 @@ xs
         );
 
         let division_by_zero = r#"(StructBigDec/div (StructBigDec/from-int 12) StructBigDec/zero)"#;
-        for enable_optimizer in [false, true] {
-            let error = run_program_error_with_std_unlocked(division_by_zero, enable_optimizer);
-            assert!(
-                error.contains("divide by zero"),
-                "expected StructBigDec zero-divisor trap, got: {error}"
-            );
-        }
+        assert_std_integer_division_trap(division_by_zero);
     }
 
     #[test]
