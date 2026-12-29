@@ -7070,6 +7070,18 @@ out"#,
         );
     }
 
+    include!("../tests/fixtures/ownership.rs");
+
+    #[test]
+    fn ownership_regressions_preserve_expected_values() {
+        for &(name, source, expected) in OWNERSHIP_CASES {
+            for opt in [false, true] {
+                let actual = run_program_output_with_std_and_opts(source, opt);
+                assert_eq!(actual, expected, "{name} (opt={opt})");
+            }
+        }
+    }
+
     include!("../tests/fixtures/first_class_functions.rs");
 
     #[test]

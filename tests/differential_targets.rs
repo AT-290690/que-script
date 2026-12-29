@@ -250,13 +250,24 @@ fn generated_programs_match_across_debug_opt_and_native_c() {
 }
 
 include!("fixtures/first_class_functions.rs");
+include!("fixtures/ownership.rs");
 
 #[test]
 #[ignore = "requires Wasmtime and a C compiler; run scripts/test-differential.sh"]
 fn first_class_functions_match_expected_values_across_backends() {
+    check_programs(FIRST_CLASS_FUNCTIONS);
+}
+
+#[test]
+#[ignore = "requires Wasmtime and a C compiler; run scripts/test-differential.sh"]
+fn ownership_regressions_match_across_backends() {
+    check_programs(OWNERSHIP_CASES);
+}
+
+fn check_programs(programs: &[(&str, &str, &str)]) {
     let compiler = compiler();
     let temp = TempDir::new("functions");
-    for &(name, program, expected) in FIRST_CLASS_FUNCTIONS {
+    for &(name, program, expected) in programs {
         let source = temp.0.join(format!("{name}.que"));
         fs::write(&source, program).unwrap();
         let expected = Outcome::Value(expected.to_owned());

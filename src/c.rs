@@ -395,6 +395,9 @@ pub fn compile_program_to_c_typed_with_output(
             function_returns_managed.insert(emitted_name.clone(), is_managed_type(result));
 
             if emitted_name != *name {
+                if let Some(typ) = &specialized.typ {
+                    binding_types.insert(emitted_name.clone(), typ.clone());
+                }
                 let function = parse_lambda(&specialized.expr)?.ok_or_else(|| {
                     "direct C backend: specialized definition is not a lambda".to_string()
                 })?;
@@ -920,8 +923,15 @@ fn collect_scoped_vector_layouts(
     function: &str,
     out: &mut HashMap<String, Vec<bool>>,
 ) {
-    fn visit(node: &TypedExpression, layouts: &mut HashMap<String, Vec<bool>>) {
-        if let (Expression::Apply(items), Some(Type::List(item))) = (&node.expr, node.typ.as_ref())
+    fn visit(
+        node: &TypedExpression,
+        expected: Option<&Type>,
+        layouts: &mut HashMap<String, Vec<bool>>,
+    ) {
+        // Sibling empty vectors may still have distinct inference variables.
+        // Their enclosing homogeneous vector fixes the type of every element.
+        if let (Expression::Apply(items), Some(Type::List(item))) =
+            (&node.expr, expected.or(node.typ.as_ref()))
         {
             if matches!(items.first(), Some(Expression::Word(head)) if matches!(head.as_str(), "vector" | "string"))
                 && !contains_unresolved_type(item)
@@ -930,15 +940,21 @@ fn collect_scoped_vector_layouts(
                     .entry(node.expr.to_lisp())
                     .or_default()
                     .push(is_managed_type(item));
+                for index in 1..items.len() {
+                    if let Some(child) = typed_apply_child(node, items.len(), index) {
+                        visit(child, Some(item), layouts);
+                    }
+                }
+                return;
             }
         }
         for child in &node.children {
-            visit(child, layouts);
+            visit(child, None, layouts);
         }
     }
 
     let mut layouts = HashMap::new();
-    visit(node, &mut layouts);
+    visit(node, None, &mut layouts);
     for (expression, occurrences) in layouts {
         out.insert(format!("{function}\u{1f}{expression}"), occurrences);
     }
@@ -1238,7 +1254,10 @@ impl Emitter {
         }
         let mut main_env = root;
         for item in main_items {
-            self.collect_closures_in_expression(item, &mut main_env)?;
+            // The root already maps top-level bindings to their global slots.
+            // Only nested bindings should introduce a new lexical local.
+            let value = binding_parts(item).map_or(item, |(_, rhs)| rhs);
+            self.collect_closures_in_expression(value, &mut main_env)?;
         }
         Ok(())
     }
@@ -1378,7 +1397,12 @@ impl Emitter {
         }
         names
             .into_iter()
-            .filter(|name| env.locals.contains_key(name) && !self.globals.contains_key(name))
+            .filter(|name| {
+                env.locals.get(name).is_some_and(|local| {
+                    // A parameter or local may shadow a top-level binding.
+                    self.globals.get(name) != Some(local)
+                })
+            })
             .map(|name| CaptureDef {
                 callable_arity: env.callable.get(&name).copied(),
                 managed: env.managed.get(&name).copied().unwrap_or(false),
@@ -2407,23 +2431,21 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
         indent: usize,
     ) -> Result<String, String> {
         if let Some((name, rhs)) = binding_parts(expression) {
-            if parse_lambda(rhs)?.is_some() {
-                return Err(format!(
-                    "direct C backend: local function '{}' is not supported yet; bind it at top level",
-                    name
-                ));
-            }
+            let lambda = parse_lambda(rhs)?;
+            let value = self.emit_binding_value(expression, name, rhs, env)?;
             let c_name = self.fresh_local(name);
-            let managed = self.binding_managed_for(expression, name);
+            let managed = lambda.is_some() || self.binding_managed_for(expression, name);
+            let acquire = managed && !self.is_fresh_managed(rhs, env);
             env.locals.insert(name.to_string(), c_name.clone());
             env.managed.insert(name.to_string(), managed);
-            if let Some(arity) = self.callable_bindings.get(name) {
-                env.callable.insert(name.to_string(), *arity);
+            if let Some(arity) = lambda
+                .map(|f| f.params.len())
+                .or_else(|| self.callable_bindings.get(name).copied())
+            {
+                env.callable.insert(name.to_string(), arity);
             } else {
                 env.callable.remove(name);
             }
-            let value = self.emit_binding_value(expression, name, rhs, env)?;
-            let acquire = managed && !self.is_fresh_managed(rhs, env);
             let value = if acquire {
                 format!("q_vec_retain({value})")
             } else {

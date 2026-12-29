@@ -1563,6 +1563,21 @@ fn function_parts(typ: &Type) -> (Vec<Type>, Type) {
     }
 }
 
+// A returned thunk begins another invocation. Use the same boundary when
+// registering partial-application helpers and when dispatching calls.
+fn callable_parameters(typ: &Type) -> Vec<Type> {
+    let mut params = Vec::new();
+    let mut current = typ;
+    while let Type::Function(input, result) = current {
+        if matches!(**input, Type::Unit) {
+            break;
+        }
+        params.push((**input).clone());
+        current = result;
+    }
+    params
+}
+
 /// Only consume arrows belonging to this lambda. Further arrows describe
 /// the returned callable. A nullary lambda has a Unit arrow but no Wasm argument.
 fn lambda_parts(typ: &Type, arity: usize) -> (Vec<Type>, Type) {
@@ -16598,7 +16613,7 @@ fn compile_call(node: &TypedExpression, op: &str, ctx: &Ctx<'_>) -> Result<Strin
         if args.is_empty() {
             return Ok(format!("{callee}\ncall $apply0_i32"));
         }
-        let (ret_params, _ret_final) = function_parts(&ret_ty);
+        let ret_params = callable_parameters(&ret_ty);
         if !ret_params.is_empty() && args.len() < ret_params.len() {
             let total = ret_params.len();
             let provided = args.len();
@@ -16855,7 +16870,7 @@ fn compile_dynamic_call(node: &TypedExpression, ctx: &Ctx<'_>) -> Result<String,
         .typ
         .as_ref()
         .ok_or_else(|| "dynamic call head missing type".to_string())?;
-    let (head_params, _head_ret) = function_parts(head_ty);
+    let head_params = callable_parameters(head_ty);
     if args.is_empty() {
         // Zero-arg invocation of a function value (e.g. local thunk).
         return Ok(format!("{f}\ncall $apply0_i32"));
@@ -17575,7 +17590,10 @@ fn non_owning_borrowed_local_names(
         let projection_from_live_root = projection_root_name(&rhs.expr).is_some_and(|root| {
             live_roots.contains(root)
                 && root != name
-                && !expr_mutates_vector_name_except_self(&body.expr, root, None)
+                // A mutation can reach the root through a different binding,
+                // including an alias returned by a call or a branch.
+                && !body.effect.contains(EffectFlags::MUTATE)
+                && !body.effect.contains(EffectFlags::UNKNOWN_CALL)
         });
         if concrete_managed
             && projection_from_live_root
@@ -17797,7 +17815,7 @@ fn collect_dynamic_partial_specs(
             };
             if dynamic_word_head {
                 if let Some(head_ty) = node.children.first().and_then(|n| n.typ.as_ref()) {
-                    let (head_params, _head_ret) = function_parts(head_ty);
+                    let head_params = callable_parameters(head_ty);
                     let provided = node.children.len().saturating_sub(1);
                     if provided > 0 && provided < head_params.len() {
                         out.insert((head_params.len(), provided));
@@ -18423,8 +18441,9 @@ fn compile_lambda_func(
     out.push_str(&format!("    local.set {}\n", ret_slot));
     if ret_is_ref
         && returns_borrow_from_managed_local(
-            &body_node.expr,
+            body_node,
             &managed_ref_slot_names(&ctx.locals, &ref_slots),
+            lambda_bindings,
         )
     {
         out.push_str(&format!("    local.get {}\n", ret_slot));
@@ -18598,8 +18617,9 @@ fn compile_closure_func(
     out.push_str(&format!("    local.set {}\n", ret_slot));
     if ret_is_ref
         && returns_borrow_from_managed_local(
-            &body_node.expr,
+            body_node,
             &managed_ref_slot_names(&ctx.locals, &ref_slots),
+            lambda_bindings,
         )
     {
         out.push_str(&format!("    local.get {}\n", ret_slot));
@@ -18686,38 +18706,43 @@ fn managed_ref_slot_names(
         .collect()
 }
 
-fn returns_borrow_from_managed_local(expr: &Expression, managed_names: &HashSet<String>) -> bool {
-    let Expression::Apply(items) = expr else {
+fn returns_borrow_from_managed_local(
+    node: &TypedExpression,
+    managed_names: &HashSet<String>,
+    lambda_bindings: &HashMap<String, TypedExpression>,
+) -> bool {
+    let Expression::Apply(items) = &node.expr else {
         return false;
     };
     let Some(Expression::Word(head)) = items.first() else {
         return false;
     };
+    let borrowed_child = |index| {
+        apply_child_at(node, index).is_some_and(|child| {
+            returns_borrow_from_managed_local(child, managed_names, lambda_bindings)
+        })
+    };
     match head.as_str() {
-        "do" | "block" => items
-            .last()
-            .map(|last| returns_borrow_from_managed_local(last, managed_names))
-            .unwrap_or(false),
-        "if" => items
-            .iter()
-            .skip(2)
-            .any(|branch| returns_borrow_from_managed_local(branch, managed_names)),
-        "cond" => items
-            .iter()
-            .skip(1)
-            .step_by(2)
-            .any(|branch| returns_borrow_from_managed_local(branch, managed_names)),
-        "car" | "cdr" | "fst" | "snd" => items
+        "do" | "block" => borrowed_child(items.len() - 1),
+        "if" => (2..items.len()).any(borrowed_child),
+        "cond" => (1..items.len()).step_by(2).any(borrowed_child),
+        "car" | "cdr" | "fst" | "snd" | "get" => items
             .get(1)
-            .map(|target| expr_reads_from_managed_local(target, managed_names))
-            .unwrap_or(false),
-        "get" => items
-            .get(1)
-            .map(|target| expr_reads_from_managed_local(target, managed_names))
-            .unwrap_or(false),
-        // A dynamic call can borrow from its closure environment. As with
-        // a vector projection, the owner here is a local about to be released.
-        _ => managed_names.contains(head),
+            .is_some_and(|target| expr_reads_from_managed_local(target, managed_names)),
+        // The callee may forward a projection without taking ownership.
+        // Fresh results already carry their own reference.
+        _ if managed_names.contains(head) => true,
+        _ => {
+            let Some((params, body)) = lambda_bindings.get(head).and_then(lambda_params_and_body)
+            else {
+                return false;
+            };
+            if let Some(origins) = recursive_passthrough_param_origins(&body.expr, head, &params) {
+                return origins.into_iter().any(|index| borrowed_child(index + 1));
+            }
+            (1..items.len()).any(borrowed_child)
+                && is_borrowed_managed_rhs_expr(node, lambda_bindings)
+        }
     }
 }
 
