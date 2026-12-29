@@ -115,6 +115,12 @@ class DebugRc(unittest.TestCase):
                 with self.subTest(workload=name):
                     self.check_closure_program(program, expected, max_live=2)
 
+    def test_runtime_selected_closures_keep_their_captures(self):
+        for name, (program, expected) in workloads():
+            if name.startswith("selected-") and name.endswith("/10000"):
+                with self.subTest(workload=name):
+                    self.check_closure_program(program, expected, max_live=6 if name.startswith("selected-curried/") else 5)
+
     def test_forwarding_preserves_scope_order_and_repeated_calls(self):
         for program, expected in [
             ("""(let make (lambda (x) (lambda () x)))

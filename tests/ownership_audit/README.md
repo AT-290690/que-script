@@ -267,3 +267,36 @@ All eight new workloads peaked at two live objects on the release build
 with SHA-256 `64ef292229deb171748c0123e9e2ce12f1da3a51eb080973ece8abca17185703`.
 These results do not establish bounds for arbitrary callbacks selected
 at runtime or for runs with optimisation disabled.
+
+### Runtime-selected callbacks
+
+The selection workloads alternate between callbacks that return a captured
+vector and callbacks that allocate a new vector. They read the same capture
+again two iterations later. At ten iterations the expected sum is 50.
+Before the fix, direct selection through a branch or a vector returned 66
+in Wasm. The C backend could produce the right sum while retaining results.
+
+The tests call each selection directly and through a local binding. Two
+more workloads select a binary function or a pair of nested unary lambdas
+from a vector and supply both arguments together. The latter needs a
+temporary closure until the second call has acquired its result.
+
+| Selection | Peak live objects |
+| --- | ---: |
+| Two temporary closures | 2 |
+| Stored closure or function tag | 3 |
+| Two stored closures or a stored and a temporary closure | 4 |
+| Vector or record lookup | 5 |
+| Binary callback | 5 |
+| Curried callback | 6 |
+
+Checked Wasm, optimised Wasm and C agreed at 10, 100, 1,000 and 10,000
+iterations. All 14 selection workloads ended with zero live objects.
+The full scaling run passed 384 checks across 128 programs. Running
+the 10,000-iteration selection cases without counters passed 42 checks.
+The release compiler SHA-256 was
+`3756440cf16fd367a06ffb8c9fe5db07be16eb200b580c1b44b9f5480afc0796`.
+
+The curried case covers a unary lambda that directly returns another unary
+lambda. Longer chains and callbacks returned through arbitrary helpers
+remain outside this measurement.

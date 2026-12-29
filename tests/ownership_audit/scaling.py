@@ -74,6 +74,57 @@ def workloads():
 (run {n})"""
                 yield f"indirect-{kind}-{result}/{n:05}", (source, str(n * (n - 1) // 2))
 
+        # Alternate borrowed and fresh results. The stored capture must
+        # still be valid on the next even iteration.
+        for kind, setup, select in [
+            ("branch", "", "(if b a z)"),
+            ("vector", "(let fs [a z])", "(get (% i 2) fs)"),
+            ("record", "(let h (Holder a z))", "(if b (Holder/left h) (Holder/right h))"),
+            ("temporary", "", "(if b (cap [3]) (fresh 7))"),
+            ("mixed", "", "(if b a (fresh 7))"),
+            ("tag", "", "(if b a other)"),
+        ]:
+            for mode, call in [
+                ("direct", f"(let row ({select}))"),
+                ("local", f"(let f {select}) (let row (f))"),
+            ]:
+                source = f"""(record Holder left (() -> [Int]) right (() -> [Int]))
+(let cap (lambda (x) (lambda () x)))
+(let fresh (lambda (y) (lambda () [y])))
+(let other (lambda () [7]))
+(let run (lambda (n)
+  (let a (cap [3]))
+  (let z (fresh 7))
+  {setup}
+  (mut i 0)
+  (mut total 0)
+  (while (< i n)
+    (let b (= (% i 2) 0))
+    {call}
+    (alter! total (+ total (get 0 row)))
+    (alter! i (+ i 1)))
+  total))
+(run {n})"""
+                yield f"selected-{kind}-{mode}/{n:05}", (source, str(5 * n))
+
+        # Both source arities have the same inferred function type.
+        for kind, callback in [
+            ("binary", "(lambda (a b) x)"),
+            ("curried", "(lambda (a) (lambda (b) x))"),
+        ]:
+            source = f"""(let make (lambda (x) {callback}))
+(let run (lambda (n)
+  (let fs [(make [3]) (make [7])])
+  (mut i 0)
+  (mut total 0)
+  (while (< i n)
+    (let row ((get (% i 2) fs) 1 2))
+    (alter! total (+ total (get 0 row)))
+    (alter! i (+ i 1)))
+  total))
+(run {n})"""
+            yield f"selected-{kind}/{n:05}", (source, str(5 * n))
+
         source = f"""(let run (lambda (count)
   (let rows [])
   (mut i 0)

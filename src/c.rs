@@ -1957,7 +1957,25 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
     /// arity.  The type checker has already verified the richer argument and
     /// result types; direct C uses Que's uniform i32 value ABI here.
     fn emit_apply_trampolines(&self) -> String {
+        // A binary call can also select a unary worker returning a
+        // second unary lambda. The first worker transfers its result.
+        let curried = |f: &FunctionDef| {
+            f.params.len() == 1
+                && f.returns_managed
+                && matches!(parse_lambda(&f.body), Ok(Some(inner)) if inner.params.len() == 1)
+        };
         let mut arities = BTreeSet::new();
+        if self
+            .functions
+            .values()
+            .chain(self.closures.iter().map(|c| &c.function))
+            .any(curried)
+        {
+            arities.insert(2);
+        }
+        let curried_case = |tag: i32, call: String| {
+            format!("    case {tag}: {{ int32_t next = {call}; int32_t result = q_apply_1(next, q_arg_1); q_vec_release(next); return result; }}\n")
+        };
         for arity in self.callable_bindings.values() {
             arities.insert(*arity);
         }
@@ -2003,6 +2021,11 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
                         "      case {tag}: return {}({closure_values});\n",
                         closure.name,
                     ));
+                } else if arity == 2 && curried(&closure.function) {
+                    out.push_str(&curried_case(
+                        tag as i32,
+                        format!("{}(q_callable, q_arg_0)", closure.name),
+                    ));
                 }
             }
             out.push_str("      default: q_fail(\"Que C runtime error: closure called with wrong arity\");\n    }\n  }\n");
@@ -2013,6 +2036,11 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
                     out.push_str(&format!(
                         "    case {tag}: return {}({values});\n",
                         self.c_functions[name]
+                    ));
+                } else if arity == 2 && curried(function) {
+                    out.push_str(&curried_case(
+                        *tag as i32,
+                        format!("{}(q_arg_0)", self.c_functions[name]),
                     ));
                 }
             }
@@ -2048,26 +2076,62 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
         out
     }
 
+    // Acquire only the selected arm. A new closure already carries an
+    // owner, whereas a callback read from local storage needs a retain.
+    fn emit_owned_callable(&mut self, expr: &Expression, env: &mut Env) -> Result<String, String> {
+        if let Expression::Apply(items) = expr {
+            if let [Expression::Word(op), test, yes, no] = items.as_slice() {
+                if op == "if" {
+                    let test = self.emit_value(test, env)?;
+                    let yes = self.emit_owned_callable(yes, &mut env.clone())?;
+                    let no = self.emit_owned_callable(no, &mut env.clone())?;
+                    return Ok(format!("(({test}) ? ({yes}) : ({no}))"));
+                }
+            }
+        }
+        let value = self.emit_value(expr, env)?;
+        Ok(if self.is_fresh_managed(expr, env) {
+            value
+        } else {
+            format!("q_vec_retain({value})")
+        })
+    }
+
     fn emit_dynamic_apply(
         &mut self,
         callee: &Expression,
         args: &[Expression],
         env: &mut Env,
+        own_result: bool,
     ) -> Result<String, String> {
         // C does not define the order in which call arguments are evaluated.
         // Que does: evaluate the callee, then each argument from left to
         // right.  Materialize them before the apply call so closures and
         // mutable expressions cannot observe the host C compiler's choice.
-        let mut expressions = Vec::with_capacity(args.len() + 1);
-        expressions.push(callee.clone());
-        expressions.extend_from_slice(args);
-        let (prelude, values) = self.emit_ordered_values(&expressions, env, "apply_arg")?;
+        let choice = matches!(callee, Expression::Apply(parts) if matches!(parts.first(), Some(Expression::Word(op)) if op == "if"));
+        let value = if choice {
+            self.emit_owned_callable(callee, env)?
+        } else {
+            self.emit_value(callee, env)?
+        };
+        let callable = self.fresh_local("apply_arg");
+        let (args_code, mut values) = self.emit_ordered_values(args, env, "apply_arg")?;
+        let prelude = format!("int32_t {callable} = {value}; {args_code}");
+        values.insert(0, callable.clone());
         let call = format!("q_apply_{}({})", args.len(), values.join(", "));
+        // Generated workers transfer their managed result. Builtin
+        // accessors use immediate tags and may return a borrowed element.
+        let call = if own_result {
+            let result = self.fresh_local("selected_result");
+            let first_builtin = self.functions.len() + 1;
+            format!("({{ int32_t {result} = {call}; if ({callable} <= -{first_builtin}) q_vec_retain({result}); {result}; }})")
+        } else {
+            call
+        };
         // The trampoline borrows its environment. Finish the call before
         // dropping a temporary owner, leaving named callables untouched.
-        if self.is_fresh_managed(callee, env) {
+        if choice || self.is_fresh_managed(callee, env) {
             let result = self.fresh_local("apply_result");
-            let callable = &values[0];
             Ok(format!(
                 "({{ {prelude}int32_t {result} = {call}; q_vec_release({callable}); {result}; }})"
             ))
@@ -2499,10 +2563,37 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
     ) -> Result<String, String> {
         if let Some((name, rhs)) = binding_parts(expression) {
             let lambda = parse_lambda(rhs)?;
-            let value = self.emit_binding_value(expression, name, rhs, env)?;
-            let c_name = self.fresh_local(name);
             let managed = lambda.is_some() || self.binding_managed_for(expression, name);
-            let acquire = managed && !self.is_fresh_managed(rhs, env);
+            let (value, acquire) = match rhs {
+                Expression::Apply(items)
+                    if managed
+                        && self.callable_bindings.contains_key(name)
+                        && matches!(items.first(), Some(Expression::Word(op)) if op == "if") =>
+                {
+                    (self.emit_owned_callable(rhs, env)?, false)
+                }
+                Expression::Apply(items)
+                    if managed
+                        && match items.first() {
+                            Some(Expression::Apply(_)) => true,
+                            Some(Expression::Word(head)) => {
+                                !self.c_functions.contains_key(head)
+                                    && env.callable.contains_key(head)
+                            }
+                            _ => false,
+                        } =>
+                {
+                    (
+                        self.emit_dynamic_apply(&items[0], &items[1..], env, true)?,
+                        false,
+                    )
+                }
+                _ => (
+                    self.emit_binding_value(expression, name, rhs, env)?,
+                    managed && !self.is_fresh_managed(rhs, env),
+                ),
+            };
+            let c_name = self.fresh_local(name);
             env.locals.insert(name.to_string(), c_name.clone());
             env.managed.insert(name.to_string(), managed);
             if let Some(arity) = lambda
@@ -2741,11 +2832,11 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
             return Ok("0".into());
         }
         let Expression::Word(head) = &items[0] else {
-            return self.emit_dynamic_apply(&items[0], &items[1..], env);
+            return self.emit_dynamic_apply(&items[0], &items[1..], env, false);
         };
         let args = &items[1..];
         if !self.c_functions.contains_key(head) && env.callable.contains_key(head) {
-            return self.emit_dynamic_apply(&items[0], args, env);
+            return self.emit_dynamic_apply(&items[0], args, env, false);
         }
         match head.as_str() {
             "as" | "char" => args
