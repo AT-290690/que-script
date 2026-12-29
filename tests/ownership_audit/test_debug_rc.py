@@ -114,6 +114,15 @@ class DebugRc(unittest.TestCase):
                     program, expected, peak, check_balance=True, modes=UNOPTIMIZED
                 )
 
+    def test_tuple_ownership_after_call_specialisation(self):
+        # The scalar and vector calls select different implementations.
+        # Their enclosing tuple must keep its field layout after rewriting.
+        self.check_closure_program(
+            """(let wrap (lambda (x) [x]))
+{(wrap 7) (wrap [9])}""",
+            "{ [7] [[9]] }", modes=MODES + UNOPTIMIZED,
+        )
+
     def test_push_preserves_borrowed_rows_without_typed_optimisation(self):
         self.check_closure_program(
             """(let run (lambda (x)

@@ -335,21 +335,6 @@ pub(crate) fn compile_program_to_c_with_rc(
     let mut function_params_managed = HashMap::new();
     let mut lambda_types = HashMap::new();
     let mut scoped_lambda_types = HashMap::new();
-    collect_ownership_hints(
-        &optimized,
-        &mut binding_managed,
-        &mut binding_managed_expressions,
-        &mut vector_element_refs_expressions,
-        &mut binding_vector_element_refs_expressions,
-        &mut tuple_field_refs_expressions,
-        &mut table_key_refs_expressions,
-        &mut binding_types,
-        &mut function_returns_managed,
-        &mut function_params_managed,
-        &mut lambda_types,
-        &mut records,
-        &mut enums,
-    );
     // The standard library is deliberately polymorphic.  The i32 C ABI is
     // compact, but generic helpers such as Table/set/raw! and flat still need
     // to know whether their T is an immediate scalar or a retained handle.
@@ -435,6 +420,23 @@ pub(crate) fn compile_program_to_c_with_rc(
         &typed_aliases,
         &partial_calls,
         &function_variants,
+    );
+    // Ownership hints are keyed by expression text. Specialising a nested
+    // call changes the key of every enclosing tuple, vector and binding.
+    collect_ownership_hints(
+        &rewritten,
+        &mut binding_managed,
+        &mut binding_managed_expressions,
+        &mut vector_element_refs_expressions,
+        &mut binding_vector_element_refs_expressions,
+        &mut tuple_field_refs_expressions,
+        &mut table_key_refs_expressions,
+        &mut binding_types,
+        &mut function_returns_managed,
+        &mut function_params_managed,
+        &mut lambda_types,
+        &mut records,
+        &mut enums,
     );
     let (mut all_functions, rewritten_records, main_items) = split_program(&rewritten.expr)?;
     records.extend(rewritten_records);
