@@ -1,0 +1,89 @@
+"""Contrast transient objects with a collection that retains every row."""
+
+from run import run
+
+
+def workloads():
+    for n in (10, 100, 1000, 10000):
+        for kind, make, observe in [
+            ("vector", "[i]", "(get 0 item)"),
+            ("closure", "(make i)", "(item)"),
+            ("closure-twice", "(make i)", "(+ (item) (item))"),
+            ("record", "(mkrow i)", "(Row/value item)"),
+        ]:
+            source = f"""(record Row value Int)
+(let mkrow (lambda (x) (Row x)))
+(let make (lambda (x) (lambda () x)))
+(let run (lambda (count)
+  (mut i 0)
+  (mut total 0)
+  (while (< i count)
+    (let item {make})
+    (alter! total (+ total {observe}))
+    (alter! i (+ i 1)))
+  total))
+(run {n})"""
+            expected = n * (n - 1) // 2
+            if kind == "closure-twice":
+                expected *= 2
+            yield f"{kind}/{n:05}", (source, str(expected))
+
+        # Mutate the returned vector after the temporary environment dies.
+        # The mixed case alternates between borrowing and allocating.
+        for kind, arg, body in [
+            ("capture", "[i]", "(lambda () x)"),
+            ("fresh", "i", "(lambda () [x])"),
+            ("local", "i", "(let v [x]) (lambda () v)"),
+            ("projection", "[[i]]", "(lambda () (get 0 x))"),
+            ("mixed", "[i]", "(lambda () (if (= 0 (% (get 0 x) 2)) x [1]))"),
+        ]:
+            source = f"""(let make (lambda (x) {body}))
+(let run (lambda (count)
+  (mut i 0)
+  (mut total 0)
+  (while (< i count)
+    (let row ((make {arg})))
+    (push! 9 row)
+    (alter! total (+ total (get 0 row)))
+    (alter! i (+ i 1)))
+  total))
+(run {n})"""
+            expected = sum(1 if kind == "mixed" and i % 2 else i for i in range(n))
+            yield f"managed-{kind}/{n:05}", (source, str(expected))
+
+        for result, arg, body in [("capture", "[i]", "x"), ("fresh", "i", "[x]")]:
+            for kind, call in [
+                ("invoke", f"(let row (invoke (make {arg})))"),
+                ("forward", f"(let row ((forward (make {arg}))))"),
+                ("factory", f"(let row (through make {arg}))"),
+                ("alias", f"(let f (make {arg})) (let g f) (let row (g))"),
+            ]:
+                source = f"""(let make (lambda (x) (lambda () {body})))
+(let invoke (lambda (f) (f)))
+(let forward (lambda (f) f))
+(let through (lambda (factory x) ((factory x))))
+(let run (lambda (count)
+  (mut i 0)
+  (mut total 0)
+  (while (< i count)
+    {call}
+    (push! 9 row)
+    (alter! total (+ total (get 0 row)))
+    (alter! i (+ i 1)))
+  total))
+(run {n})"""
+                yield f"indirect-{kind}-{result}/{n:05}", (source, str(n * (n - 1) // 2))
+
+        source = f"""(let run (lambda (count)
+  (let rows [])
+  (mut i 0)
+  (while (< i count)
+    (push! [i] rows)
+    (alter! i (+ i 1)))
+  (length rows)))
+(run {n})"""
+        yield f"retained/{n:05}", (source, str(n))
+
+
+if __name__ == "__main__":
+    raise SystemExit(run("scaling", dict(workloads())))

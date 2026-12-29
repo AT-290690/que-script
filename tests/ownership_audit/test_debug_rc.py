@@ -1,0 +1,192 @@
+"""Run with python3 tests/ownership_audit/test_debug_rc.py after a release build."""
+
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from run import MODES, REPO, parse_rc
+from scaling import workloads
+
+QUE = REPO / "target/release/que"
+PROGRAM = """(record Row value Int)
+(let make-row (lambda (x) (Row x)))
+(let make-f (lambda (n) (lambda () n)))
+(let run (lambda (x)
+  (let row (make-row x))
+  (let f (make-f x))
+  (let rows [])
+  (push! [x] rows)
+  (+ (Row/value row) (f) (f) (length rows))))
+(run 9)
+"""
+
+
+def invoke(*command):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("QUE_")}
+    return subprocess.run(
+        command, env=env, check=True, capture_output=True, text=True, timeout=15
+    )
+
+
+class DebugRc(unittest.TestCase):
+    def test_invalid_reports_fail_the_audit(self):
+        stats = {
+            "allocations": 1, "deallocations": 0, "live": 1, "peak_live": 1,
+            "retains": 0, "releases": 0,
+            "by_type": {"vector": 1, "closure": 0, "record": 0},
+        }
+        report = "QUE_RC " + json.dumps(stats)
+        self.assertEqual(parse_rc("runtime message\n" + report), stats)
+        for stderr in ("", report + "\n" + report, "QUE_RC {}", "QUE_RC broken"):
+            with self.assertRaises(ValueError):
+                parse_rc(stderr)
+        for key, value in [
+            ("allocations", 2), ("live", 0), ("peak_live", 0),
+            ("retains", -1), ("releases", 1), ("live", True),
+        ]:
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                parse_rc("QUE_RC " + json.dumps({**stats, key: value}))
+
+    def test_managed_lifetimes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "case.que"
+            source.write_text(PROGRAM)
+            binary = Path(tmp) / "case"
+            for mode in ("checked", "opt", "c"):
+                with self.subTest(mode=mode):
+                    if mode == "c":
+                        invoke(
+                            QUE, "compile-c", source, "--out", binary,
+                            "--silent", "--debug-rc",
+                        )
+                        result = invoke(binary)
+                    else:
+                        result = invoke(
+                            QUE, source, "--" + mode, "--no-result", "--debug-rc"
+                        )
+                    self.assertEqual(result.stdout, "")
+                    self.assertEqual(parse_rc(result.stderr), {
+                        "allocations": 4,
+                        "deallocations": 4,
+                        "retains": 1,
+                        "releases": 5,
+                        "peak_live": 4,
+                        "live": 0,
+                        "by_type": {"vector": 2, "closure": 1, "record": 1},
+                    })
+
+    def check_closure_program(self, program, expected, max_live=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "case.que"
+            source.write_text(program)
+            binary = Path(tmp) / "case"
+            for mode in MODES:
+                with self.subTest(mode=mode):
+                    if mode == "c":
+                        invoke(QUE, "compile-c", source, "--out", binary, "--debug-rc")
+                        result = invoke(binary)
+                    else:
+                        result = invoke(QUE, source, "--" + mode, "--debug-rc")
+                    self.assertEqual(result.stdout.strip(), expected)
+                    stats = parse_rc(result.stderr)
+                    if max_live is not None:
+                        self.assertEqual(stats["live"], 0)
+                        self.assertLessEqual(stats["peak_live"], max_live)
+
+    def test_loop_closures_are_released_each_iteration(self):
+        for name, (program, expected) in workloads():
+            if name.startswith("closure/") or name.startswith("closure-twice/"):
+                with self.subTest(workload=name):
+                    # Wasm can have two live vectors while printing the sum.
+                    self.check_closure_program(program, expected, max_live=2)
+
+    def test_managed_closure_results_release_each_iteration(self):
+        for name, (program, expected) in workloads():
+            if name.startswith("managed-"):
+                with self.subTest(workload=name):
+                    self.check_closure_program(program, expected, max_live=3)
+
+    def test_indirect_closure_results_release_each_iteration(self):
+        for name, (program, expected) in workloads():
+            if name.startswith("indirect-"):
+                with self.subTest(workload=name):
+                    self.check_closure_program(program, expected, max_live=2)
+
+    def test_forwarding_preserves_scope_order_and_repeated_calls(self):
+        for program, expected in [
+            ("""(let make (lambda (x) (lambda () x)))
+(let invoke (lambda (f) (f)))
+(let twice (lambda (f) (+ (f) (f))))
+(let run (lambda (invoke n) (invoke (make n))))
+(+ (invoke (make 1)) (run twice 5))""", "11"),
+            ("""(let make (lambda (x) (lambda (a b) (+ x (- a b)))))
+(let invoke (lambda (f a b) (f b a)))
+(invoke (make 10) 5 3)""", "8"),
+            ("""(let make (lambda (x) (lambda (a b) (+ x (- a b)))))
+(let invoke (lambda (f a b) (f a b)))
+(invoke (make 10) 5 3)""", "12"),
+            ("""(let make (lambda (x) (lambda () [x])))
+(let run (lambda (n)
+  (mut i n)
+  (let f (make i))
+  (alter! i (+ i 1))
+  (let g f)
+  (let row (g))
+  (get 0 row)))
+(run 6)""", "6"),
+        ]:
+            with self.subTest(program=program):
+                self.check_closure_program(program, expected)
+
+    def test_alias_and_original_survive_nested_calls(self):
+        self.check_closure_program(
+            """(let make (lambda (x) (lambda (y) (+ x y))))
+(let run (lambda (n)
+  (let f (make n))
+  (let g f)
+  (+ (g 1) (f ((make 2) (+ n 3))))))
+(run 10)""",
+            "36", max_live=2,
+        )
+
+    def test_temporary_callee_survives_argument_evaluation(self):
+        self.check_closure_program(
+            """(let make (lambda (x) (lambda (y) (+ x y))))
+(let run (lambda (n) ((make n) ((make 2) (+ n 3)))))
+(run 10)""",
+            "25", max_live=2,
+        )
+
+    def test_managed_result_survives_temporary_callee(self):
+        self.check_closure_program(
+            """(let make (lambda (x) (lambda () x)))
+(let run (lambda (n)
+  (let xs ((make [n])))
+  (push! 7 xs)
+  xs))
+(run 5)""",
+            "[5 7]",
+        )
+
+    def test_default_artifacts_have_no_counters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "case.que"
+            source.write_text(PROGRAM)
+            binary = Path(tmp) / "case"
+            invoke(QUE, "compile-c", source, "--out", binary)
+            c = binary.with_suffix(".c").read_text()
+            wat = invoke(QUE, source, "--emit", "wat", "--wasi").stdout
+            self.assertNotIn("q_rc_", c)
+            self.assertNotIn("$__rc_", wat)
+            for artifact in (c, wat):
+                self.assertNotIn("QUE_RC ", artifact)
+            for result in (invoke(binary), invoke(QUE, source)):
+                self.assertEqual(result.stdout, "28\n")
+                self.assertNotIn("QUE_RC ", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

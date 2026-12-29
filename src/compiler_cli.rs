@@ -125,6 +125,7 @@ Commands:
   --env               List compiler and runtime environment settings.
 
 Running programs:
+  --debug-rc          Report managed object counts on stderr (WASI and compile-c).
   `que hello.que` is the usual command. `run-wasi` exists when you want the
   runtime step to be explicit, such as `que run-wasi hello.que --opt`.
   Calque compiles to WASI WebAssembly and then invokes a runtime installed on your
@@ -720,6 +721,7 @@ fn run_compile_c(mut args: Vec<String>) -> Result<(), String> {
         );
     }
     let native = take_flag(&mut args, "--native");
+    let debug_rc = take_flag(&mut args, "--debug-rc");
     let silent = take_flag(&mut args, "--silent");
     let out = take_value(&mut args, "--out")?
         .ok_or_else(|| "compile-c requires --out <native-executable>".to_string())?;
@@ -748,7 +750,7 @@ fn run_compile_c(mut args: Vec<String>) -> Result<(), String> {
             ));
         }
     }
-    let c = crate::c::compile_program_to_c_typed_with_output(&typed, !silent)
+    let c = crate::c::compile_program_to_c_with_rc(&typed, !silent, debug_rc)
         .map_err(|error| source_error(path, error))?;
 
     let executable = Path::new(&out);
@@ -798,8 +800,9 @@ fn run_compile_c(mut args: Vec<String>) -> Result<(), String> {
 
 fn run_compile(mut args: Vec<String>, default: Option<EmitKind>) -> Result<(), String> {
     let mode = take_compile_mode(&mut args)?;
+    let debug_rc = take_flag(&mut args, "--debug-rc");
     let wasi = take_flag(&mut args, "--wasi");
-    if wasi {
+    if wasi || debug_rc {
         env::set_var("QUE_WASI_HOST", "1");
     }
     let out = take_value(&mut args, "--out")?;
@@ -861,8 +864,12 @@ fn run_compile(mut args: Vec<String>, default: Option<EmitKind>) -> Result<(), S
             format!("{}\n", optimized.expr.to_lisp()).as_bytes(),
         );
     }
-    let wat = crate::wat::compile_program_to_wat_typed(&typed)
-        .map_err(|error| source_error(&display_path, error))?;
+    let wat = if debug_rc {
+        crate::wat::compile_wasi_with_rc(&typed)
+    } else {
+        crate::wat::compile_program_to_wat_typed(&typed)
+    }
+    .map_err(|error| source_error(&display_path, error))?;
     if emit == EmitKind::Wat {
         write_output(out.as_deref(), wat.as_bytes())
     } else {
@@ -875,6 +882,7 @@ fn run_compile(mut args: Vec<String>, default: Option<EmitKind>) -> Result<(), S
 
 fn run_wasi(mut args: Vec<String>) -> Result<(), String> {
     let mode = take_compile_mode(&mut args)?;
+    let debug_rc = take_flag(&mut args, "--debug-rc");
     let no_result = take_flag(&mut args, "--no-result");
     let runtime = take_value(&mut args, "--runtime")?;
     let permissions = if let Some(index) = args.iter().position(|arg| arg == "--allow") {
@@ -920,6 +928,9 @@ fn run_wasi(mut args: Vec<String>) -> Result<(), String> {
             }
             .to_string(),
         );
+    }
+    if debug_rc {
+        compile.push("--debug-rc".into());
     }
     run_compile(compile, Some(EmitKind::Wasm))?;
     let grants_filesystem = permissions

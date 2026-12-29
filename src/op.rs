@@ -222,12 +222,14 @@ fn restore_data_last_core_forms(node: &TypedExpression) -> TypedExpression {
     restored
 }
 
+mod forwarding;
+
 pub fn optimize_typed_ast(node: &TypedExpression) -> TypedExpression {
     if std::env::var("QUE_DEBUG_DISABLE_OPTS").ok().as_deref() == Some("1") {
         return node.clone();
     }
     let legacy = lower_data_last_core_forms(node);
-    restore_data_last_core_forms(&optimize_typed_ast_legacy(&legacy))
+    restore_data_last_core_forms(&forwarding::simplify(optimize_typed_ast_legacy(&legacy)))
 }
 
 // WAT lowering keeps top-level function bodies in the optimizer's private

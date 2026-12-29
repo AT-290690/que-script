@@ -42,13 +42,40 @@ def invoke(command, env, phase):
     }
 
 
-def execute(compiler, path, mode, env):
+def parse_rc(stderr):
+    reports = [line[7:] for line in stderr.splitlines() if line.startswith("QUE_RC ")]
+    if len(reports) != 1:
+        raise ValueError("expected one QUE_RC report")
+    stats = json.loads(reports[0])
+    fields = {"allocations", "deallocations", "retains", "releases", "peak_live", "live"}
+    if not isinstance(stats, dict) or stats.keys() != fields | {"by_type"}:
+        raise ValueError("unexpected RC fields")
+    kinds = stats["by_type"]
+    if not isinstance(kinds, dict) or kinds.keys() != {"vector", "closure", "record"}:
+        raise ValueError("unexpected object kinds")
+    values = [stats[key] for key in fields] + list(kinds.values())
+    if any(type(value) is not int or value < 0 for value in values):
+        raise ValueError("invalid RC count")
+    total = stats["allocations"]
+    if (
+        sum(kinds.values()) != total
+        or total - stats["deallocations"] != stats["live"]
+        or not stats["live"] <= stats["peak_live"] <= total
+        or stats["releases"] < stats["deallocations"]
+        or stats["releases"] + stats["live"] > total + stats["retains"]
+    ):
+        raise ValueError("inconsistent RC counters")
+    return stats
+
+
+def execute(compiler, path, mode, env, debug_rc):
+    flags = ["--debug-rc"] if debug_rc else []
     if mode != "c":
-        return invoke([compiler, path, "--" + mode], env, "wasm")
+        return invoke([compiler, path, "--" + mode, *flags], env, "wasm")
     with tempfile.TemporaryDirectory() as tmp:
         binary = Path(tmp) / "case"
         compiled = invoke(
-            [compiler, "compile-c", path, "--out", binary], env, "compile-c"
+            [compiler, "compile-c", path, "--out", binary, *flags], env, "compile-c"
         )
         if compiled["status"] != "ok":
             return compiled
@@ -60,6 +87,9 @@ def run(label=None, cases=None, negative=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--que", type=Path, default=REPO / "target/release/que")
     parser.add_argument("--lib", type=Path)
+    parser.add_argument(
+        "--debug-rc", action="store_true", help="Collect and validate managed object counters"
+    )
     parser.add_argument("--jobs", type=int, default=3)
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument(
@@ -144,6 +174,7 @@ def run(label=None, cases=None, negative=None):
         "compiler": digest(compiler),
         "library": digest(lib),
         "system": platform.platform(),
+        "debug_rc": args.debug_rc,
         "wasmtime": subprocess.check_output(
             ["wasmtime", "--version"], text=True
         ).strip(),
@@ -163,7 +194,12 @@ def run(label=None, cases=None, negative=None):
             "source_sha256": digest(path),
         }
         for mode in MODES:
-            result = execute(compiler, path, mode, env)
+            result = execute(compiler, path, mode, env, args.debug_rc)
+            if result["status"] == "ok" and args.debug_rc:
+                try:
+                    result["rc"] = parse_rc(result["stderr"])
+                except ValueError as error:
+                    result.update(status="invalid-rc", reason=str(error))
             if result["status"] == "ok" and result["stdout"] != expected[name]:
                 result["status"] = "wrong"
             record[mode] = result
@@ -179,6 +215,10 @@ def run(label=None, cases=None, negative=None):
             print(json.dumps(record), file=log, flush=True)
             for mode in MODES:
                 status = record[mode]["status"]
+                if label == "scaling" and "rc" in record[mode]:
+                    rc = record[mode]["rc"]
+                    print(record["name"], mode, "allocated", rc["allocations"],
+                          "peak", rc["peak_live"], "live", rc["live"])
                 if status != "ok":
                     failures.append((record["name"], record["trial"], mode, status))
                     print(*failures[-1], flush=True)

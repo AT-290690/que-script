@@ -103,3 +103,167 @@ backend, 2,391 in total. All 24 negative controls were rejected as expected.
 | --- | --- |
 | Compiler | `678e22e646651968058a85dabfe8b7a874e0fcd44ef800c4be01baac38b0614f` |
 | Library | `03c8218dc137bab0f2849b5e1fb1429c5ba3cf967a2452185d855a54b7add12c` |
+
+## Measuring managed object lifetimes
+
+Use the release compiler from the steps above. The CLI flag works without
+Cargo features. For Wasm compilation it selects WASI so the program can
+write a report to stderr. For C, pass the flag when building the executable.
+
+```sh
+target/release/que program.que --debug-rc
+target/release/que compile-c program.que --debug-rc --out /tmp/que-example
+/tmp/que-example
+python3 tests/ownership_audit/test_debug_rc.py
+python3 tests/ownership_audit/replay.py --debug-rc
+python3 tests/ownership_audit/followup.py --debug-rc
+python3 tests/ownership_audit/scaling.py --debug-rc
+```
+
+On normal completion the program writes one `QUE_RC ` line followed by JSON
+on stderr. The driver checks stdout as usual, validates the report and stores
+it under `rc` for each backend in `runs.jsonl`. An absent or inconsistent
+report fails the check. Traps and forced exits may prevent reporting.
+
+- `allocations` counts new managed objects, including reused storage slots.
+  `deallocations` counts objects whose reference count reached zero.
+- `retains` and `releases` count reference operations. Each new object
+  starts with one owner, which does not contribute to `retains`.
+- `peak_live` is the highest number of simultaneously live objects.
+  `live` is the number still live at exit, including any cached globals
+  or program results. A positive number alone cannot establish a leak.
+- `by_type` groups allocations by runtime representation. Vectors include
+  strings, views and packed vectors. Records include boxed enum values.
+  Tuples count according to their backing representation. Closures count
+  when allocated. Immediate function tags, raw buffers and allocator slabs
+  are outside these counts.
+
+Wasm result formatting creates managed temporaries. Use `--no-result` for
+Wasm and `--silent` for C to skip output formatting. The focused test uses
+these options to check exact counts for a closure, a record and two vectors.
+It also checks that ordinary generated code contains no reporting hooks.
+
+### Instrumented results on 29 December 2026
+
+The 655 runtime cases passed in each mode after the closure fixes.
+All 1,965 reports validated and
+the 24 negative controls produced the expected diagnostic. The table sums
+events over separate processes. The peak column shows the largest single
+process peak. Checked and optimised Wasm produced identical counters for
+each case. The table follows the same corpus across three builds.
+
+| Backend | Allocations | Deallocations | Retains | Releases | Max peak | Cases with live objects at exit |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Checked Wasm before | 7,040 | 5,710 | 2,465 | 7,903 | 45 | 512 |
+| Optimised Wasm before | 7,040 | 5,710 | 2,465 | 7,903 | 45 | 512 |
+| Native C before | 2,660 | 595 | 3,602 | 2,900 | 43 | 609 |
+| Checked Wasm after scalar fixes | 7,040 | 5,713 | 2,465 | 7,906 | 45 | 509 |
+| Optimised Wasm after scalar fixes | 7,040 | 5,713 | 2,465 | 7,906 | 45 | 509 |
+| Native C after scalar fixes | 2,660 | 612 | 3,602 | 2,923 | 43 | 607 |
+| Checked Wasm after managed fixes | 7,040 | 5,733 | 2,471 | 7,949 | 45 | 501 |
+| Optimised Wasm after managed fixes | 7,040 | 5,733 | 2,471 | 7,949 | 45 | 501 |
+| Native C after managed fixes | 2,660 | 612 | 3,544 | 2,923 | 43 | 607 |
+
+The release compiler after the scalar closure fixes had SHA-256
+`4916738c53225a938b3792c45fd28cb1e328225f1fe32feff5de122a7ca79dc9`.
+The 15 native cases that timed out during a concurrent build all passed
+when the suites ran separately from compilation.
+
+### Closure lifetime regression checks
+
+The scaling suite runs 10, 100, 1,000 and 10,000 iterations. Each program
+returns a scalar. The table shows peak live objects and live objects at
+exit after the fixes for 10,000 iterations with normal output formatting.
+
+| Loop workload | Wasm peak / exit | C peak / exit |
+| --- | ---: | ---: |
+| Temporary vector | 2 / 0 | 1 / 0 |
+| Temporary record | 2 / 0 | 1 / 0 |
+| Retain all rows until the loop ends | 10,001 / 0 | 10,001 / 0 |
+| Call a fresh closure once | 2 / 0 | 1 / 0 |
+| Call a fresh closure twice | 2 / 0 | 1 / 0 |
+
+Before the fixes, calling each closure once left 10,000 closures live on
+both backends. Calling each closure twice left 10,000 live on Wasm. The
+optimizer folds the single-use binding into `((make i))`. Both backends now
+release the temporary after calling it in this scalar workload. With two
+uses the binding survives optimisation. Wasm now counts calls as uses when
+deciding when to move or release a local. If two local names each own a
+reference to the same closure, scalar return cleanup releases both owners.
+
+`test_debug_rc.py` checks that both loops return the expected sum, peak at
+no more than two live objects and finish at zero for all four sizes. It also
+exercises aliases and nested calls that need temporary storage to evaluate
+arguments.
+
+### Temporary closures returning managed values
+
+The next five workloads immediately invoke a closure and mutate the returned
+vector before reading it. The mixed case alternates between returning a
+captured vector and constructing a new one. The same programs ran with the
+scalar fixes above and with the managed return fixes. Both Wasm modes agreed
+at 10,000 iterations.
+
+| Returned value | Wasm live before | C live before | Wasm peak / exit after | C peak / exit after |
+| --- | ---: | ---: | ---: | ---: |
+| Captured argument | 20,000 | 10,000 | 2 / 0 | 2 / 0 |
+| Newly allocated vector | 10,000 | 10,000 | 2 / 0 | 2 / 0 |
+| Vector local to the factory | 10,000 | 10,000 | 2 / 0 | 2 / 0 |
+| Row from a captured vector | 20,000 | 10,000 | 3 / 0 | 3 / 0 |
+| Mixed conditional | 20,000 | 10,000 | 3 / 0 | 3 / 0 |
+
+Wasm retains a borrowed result before releasing the temporary closure.
+A factory that constructs a closure retains its captures, so the caller
+can release temporary arguments after the factory returns. C recognises
+the owned result of the generated closure worker and avoids an extra retain.
+For mixed conditionals each backend decides which reference to retain
+inside the selected branch.
+
+The focused tests require a peak of at most three objects and zero live
+objects at exit for these five workloads at every size. At this stage the
+scaling suite covered 40 programs and 120 backend checks. The release
+compiler used for the managed return measurements had SHA-256
+`933176fc2aadd68f486b56ce6ff8dee1543a35073a7ecb00bf432c2a6862497f`.
+
+Across the original 655 cases, 14 programs finished with fewer live
+objects on Wasm after the managed return fixes. No case finished with
+more on any backend. C performed 58 fewer retains on that corpus. The
+five new workloads also passed at 10,000 iterations without instrumentation.
+
+The compiler can establish ownership here from a known factory and the
+returned lambda. Wasm still keeps a temporary callable alive if it cannot
+determine whether an indirect call returns a borrow. The measured bounds
+apply only to the tested workloads.
+
+### Indirect closure calls
+
+Eight additional workloads pass a closure or its factory through a helper
+or an immutable local alias. Each path returns either a captured vector or
+a newly allocated vector. The caller mutates the result and reads its first
+element on every iteration. The expanded scaling suite runs 72 programs
+across three backends for 216 checks.
+
+The table shows live objects at exit after 10,000 iterations. The preceding
+managed return build supplies the baseline. Both Wasm modes agreed.
+
+| Path | Result | Wasm before | C before | All modes after |
+| --- | --- | ---: | ---: | ---: |
+| Callback parameter | Captured | 20,000 | 10,000 | 0 |
+| Callback parameter | Fresh | 20,000 | 10,000 | 0 |
+| Identity helper | Captured | 10,000 | 10,000 | 0 |
+| Identity helper | Fresh | 10,000 | 10,000 | 0 |
+| Factory parameter | Captured | 20,000 | 10,000 | 0 |
+| Factory parameter | Fresh | 10,000 | 20,000 | 0 |
+| Adjacent alias | Captured | 0 | 10,000 | 0 |
+| Adjacent alias | Fresh | 10,000 | 10,000 | 0 |
+
+The shared optimiser exposes the immediate call when a known wrapper
+forwards its parameters exactly once and in order. It can also combine
+adjacent single-use local bindings with their invocation. This lets both
+backends apply their existing temporary closure cleanup. The focused tests
+check shadowing, repeated calls, argument order and intervening mutation.
+
+All eight new workloads peaked at two live objects on the release build
+with SHA-256 `64ef292229deb171748c0123e9e2ce12f1da3a51eb080973ece8abca17185703`.
+These results do not establish bounds for arbitrary callbacks selected
+at runtime or for runs with optimisation disabled.

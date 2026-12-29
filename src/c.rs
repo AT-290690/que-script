@@ -100,6 +100,7 @@ struct Env {
 }
 
 struct Emitter {
+    debug_rc: bool,
     functions: BTreeMap<String, FunctionDef>,
     c_functions: HashMap<String, String>,
     function_tags: HashMap<String, i32>,
@@ -218,6 +219,14 @@ pub fn compile_program_to_c_typed(typed: &TypedExpression) -> Result<String, Str
 pub fn compile_program_to_c_typed_with_output(
     typed: &TypedExpression,
     print_result: bool,
+) -> Result<String, String> {
+    compile_program_to_c_with_rc(typed, print_result, false)
+}
+
+pub(crate) fn compile_program_to_c_with_rc(
+    typed: &TypedExpression,
+    print_result: bool,
+    debug_rc: bool,
 ) -> Result<String, String> {
     let optimized = crate::op::optimize_typed_ast(typed);
     let result_type = optimized.typ.clone().unwrap_or(Type::Unit);
@@ -458,6 +467,7 @@ pub fn compile_program_to_c_typed_with_output(
         })
         .collect();
     let mut emitter = Emitter {
+        debug_rc,
         functions,
         c_functions,
         function_tags,
@@ -1456,7 +1466,12 @@ impl Emitter {
              #include <time.h>\n\
              #include <sys/stat.h>\n\
              #include <limits.h>\n\n\
-             #if defined(__GNUC__) || defined(__clang__)\n\
+             ",
+        );
+        if self.debug_rc {
+            out.push_str(include_str!("c/rc_stats.h"));
+        }
+        out.push_str("#if defined(__GNUC__) || defined(__clang__)\n\
              #define Q_ALWAYS_INLINE static inline __attribute__((always_inline))\n\
              #else\n\
              #define Q_ALWAYS_INLINE static inline\n\
@@ -1509,7 +1524,11 @@ impl Emitter {
                  value->data = (int32_t *)malloc((size_t)cap * sizeof(int32_t));\n\
                  if (!value->data) q_fail(\"Que C runtime error: out of memory\");\n\
                }\n\
-               if (cap > Q_VEC_INLINE) value->cap = cap; return handle;\n\
+               ");
+        if self.debug_rc {
+            out.push_str("q_rc_alloc();\n");
+        }
+        out.push_str("if (cap > Q_VEC_INLINE) value->cap = cap; return handle;\n\
              }\n\
              static int32_t q_vec_new_cap(int32_t cap) { return q_vec_new_cap_kind(cap, 0, 0); }\n\
              static int32_t q_vec_new_cap_refs(int32_t cap) { return q_vec_new_cap_kind(cap, 1, 0); }\n\
@@ -1549,10 +1568,26 @@ impl Emitter {
              // Negative values are non-capturing function tags.  They have no
              // heap ownership but deliberately share the value ABI with heap
              // handles, so retain/release must leave them alone.
-             static int32_t q_vec_retain(int32_t handle) { if (handle > 0) q_vec_at(handle)->refs++; return handle; }\n\
+             static int32_t q_vec_retain(int32_t handle) { ");
+        if self.debug_rc {
+            out.push_str("if (handle > 0) q_rc_retains++; ");
+        }
+        out.push_str(
+            "if (handle > 0) q_vec_at(handle)->refs++; return handle; }\n\
              static int32_t q_vec_release(int32_t handle) {\n\
-               if (handle <= 0) return 0; q_vec *value = q_vec_at(handle); if (--value->refs) return 0;\n\
-               if (value->elem_refs) for (int32_t i = 0; i < value->len; i++) q_vec_release(value->data[i]);\n\
+               if (handle <= 0) return 0; q_vec *value = q_vec_at(handle); ",
+        );
+        if self.debug_rc {
+            out.push_str("q_rc_releases++; ");
+        }
+        out.push_str(
+            "if (--value->refs) return 0;\n\
+               ",
+        );
+        if self.debug_rc {
+            out.push_str("q_rc_deallocations++;\n");
+        }
+        out.push_str("if (value->elem_refs) for (int32_t i = 0; i < value->len; i++) q_vec_release(value->data[i]);\n\
                else for (int32_t i = 0; i < value->len && i < 64; i++) if (value->ref_mask & (UINT64_C(1) << i)) q_vec_release(value->data[i]);\n\
                if (value->data != value->inline_data) free(value->data);\n\
                value->data = value->inline_data; value->len = 0; value->cap = Q_VEC_INLINE; value->elem_refs = 0; value->ref_mask = 0;\n\
@@ -1826,6 +1861,9 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
         }
 
         out.push_str("int main(void) {\n");
+        if self.debug_rc {
+            out.push_str("  atexit(q_rc_report);\n");
+        }
         let mut main_env = Env {
             locals: self.globals.clone().into_iter().collect(),
             managed: self.global_managed.clone(),
@@ -2024,18 +2062,18 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
         expressions.push(callee.clone());
         expressions.extend_from_slice(args);
         let (prelude, values) = self.emit_ordered_values(&expressions, env, "apply_arg")?;
-        let callable = &values[0];
-        let values = &values[1..];
-        Ok(format!(
-            "({{ {prelude}q_apply_{}({}{}) ; }})",
-            args.len(),
-            callable,
-            if values.is_empty() {
-                String::new()
-            } else {
-                format!(", {}", values.join(", "))
-            }
-        ))
+        let call = format!("q_apply_{}({})", args.len(), values.join(", "));
+        // The trampoline borrows its environment. Finish the call before
+        // dropping a temporary owner, leaving named callables untouched.
+        if self.is_fresh_managed(callee, env) {
+            let result = self.fresh_local("apply_result");
+            let callable = &values[0];
+            Ok(format!(
+                "({{ {prelude}int32_t {result} = {call}; q_vec_release({callable}); {result}; }})"
+            ))
+        } else {
+            Ok(format!("({{ {prelude}{call} ; }})"))
+        }
     }
 
     /// Generated Que functions borrow their arguments. A freshly created
@@ -2134,6 +2172,35 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
         returns_managed: bool,
         indent: usize,
     ) -> Result<String, String> {
+        // The selected branch determines whether to retain a borrowed
+        // result or transfer a fresh owner. Evaluate the test only once.
+        if returns_managed {
+            if let Expression::Apply(items) = expression {
+                if let [Expression::Word(op), test, yes, no] = &items[..] {
+                    if op == "if" {
+                        let test = self.emit_value(test, env)?;
+                        let yes = self.emit_return_value(
+                            yes,
+                            &mut env.clone(),
+                            base_env,
+                            true,
+                            indent + 1,
+                        )?;
+                        let no = self.emit_return_value(
+                            no,
+                            &mut env.clone(),
+                            base_env,
+                            true,
+                            indent + 1,
+                        )?;
+                        let padding = pad(indent);
+                        return Ok(format!(
+                            "{padding}if ({test}) {{\n{yes}{padding}}} else {{\n{no}{padding}}}\n"
+                        ));
+                    }
+                }
+            }
+        }
         let value = self.emit_value(expression, env)?;
         if !returns_managed {
             // The final scalar expression may still read a managed local:
@@ -3062,8 +3129,13 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
                 }
             });
         let handle = self.fresh_local("closure");
+        let count = if self.debug_rc {
+            "q_rc_closures++; "
+        } else {
+            ""
+        };
         let mut out = format!(
-            "({{ int32_t {handle} = q_vec_new_product({}, UINT64_C({ref_mask})); q_vec_set({handle}, 0, {tag}); ",
+            "({{ {count}int32_t {handle} = q_vec_new_product({}, UINT64_C({ref_mask})); q_vec_set({handle}, 0, {tag}); ",
             captures.len() + 1,
         );
         for (index, capture) in captures.iter().enumerate() {
@@ -3132,12 +3204,52 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
             .collect()
     }
 
+    // Managed returns from closure workers already carry an owner.
+    // Use the worker's inferred signature, since the i32 trampoline
+    // also carries scalar results which must never be released.
+    fn temporary_call_returns_managed(&self, callee: &Expression, arity: usize) -> bool {
+        let Expression::Apply(call) = callee else {
+            return false;
+        };
+        let Some(Expression::Word(name)) = call.first() else {
+            return false;
+        };
+        let mut lambda = if name == "lambda" {
+            callee
+        } else {
+            let Some(factory) = self.functions.get(name) else {
+                return false;
+            };
+            if factory.params.len() + 1 != call.len() {
+                return false;
+            }
+            &factory.body
+        };
+        while let Expression::Apply(forms) = lambda {
+            match forms.first() {
+                Some(Expression::Word(op)) if op == "lambda" && forms.len() == arity + 2 => {
+                    return self.lambda_types.get(&lambda.to_lisp()).is_some_and(|typ| {
+                        is_managed_type(function_ownership_signature(typ, arity).1)
+                    });
+                }
+                Some(Expression::Word(op)) if (op == "do" || op == "block") && forms.len() > 1 => {
+                    lambda = forms.last().unwrap();
+                }
+                _ => break,
+            }
+        }
+        false
+    }
+
     fn is_fresh_managed(&self, expression: &Expression, env: &Env) -> bool {
         match expression {
             // A payload enum is boxed even for a zero-field variant. Its
             // source form is a word (`Empty`, `None`, ...), but evaluating it
             // allocates a new owned product handle.
             Expression::Word(word) => self.enum_variant(word).is_some_and(|(boxed, _)| boxed),
+            Expression::Apply(items) if matches!(items.first(), Some(Expression::Apply(_))) => {
+                self.temporary_call_returns_managed(&items[0], items.len() - 1)
+            }
             Expression::Apply(items) => {
                 let Some(Expression::Word(head)) = items.first() else {
                     return false;
@@ -3731,8 +3843,13 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
             });
         let handle = self.fresh_local("product");
         let product = self.fresh_local("product_ptr");
+        let count = if self.debug_rc {
+            "q_rc_records++; "
+        } else {
+            ""
+        };
         let mut out = format!(
-            "({{ int32_t {handle} = q_vec_new_product({}, UINT64_C({ref_mask})); q_vec *{product} = q_vec_at({handle}); ",
+            "({{ {count}int32_t {handle} = q_vec_new_product({}, UINT64_C({ref_mask})); q_vec *{product} = q_vec_at({handle}); ",
             args.len()
         );
         for (index, (arg, field_ref)) in args.iter().zip(field_refs).enumerate() {
@@ -4135,6 +4252,7 @@ mod tests {
         let (functions, records, main) = split_program(&source).unwrap();
         let needed = reachable_functions(&functions, &main);
         let mut emitter = Emitter {
+            debug_rc: false,
             functions: functions
                 .into_iter()
                 .filter(|(name, _)| needed.contains(name))
@@ -4226,6 +4344,7 @@ mod tests {
             .map(|(index, name)| (name, format!("q_global_{index}")))
             .collect();
         let mut emitter = Emitter {
+            debug_rc: false,
             functions,
             c_functions: HashMap::new(),
             function_tags: HashMap::new(),
