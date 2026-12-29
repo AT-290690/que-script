@@ -167,6 +167,53 @@ def workloads():
 (run {n})"""
             yield f"selected-{kind}/{n:05}", (source, str(average * n))
 
+        # Invoke the same partial twice, including after its creator exits.
+        binary = "(lambda (a b) (+ (get 0 x) a b))"
+        curried = "(lambda (a) (lambda (b) (+ (get 0 x) a b)))"
+        ternary = "(lambda (a b c) (+ (get 0 x) a b c))"
+        selected = "(get (% i 2) fs)"
+        for kind, callback, bind, expected in [
+            ("selected", binary, f"({selected} 1)", 17 * n),
+            ("local", binary, "(f 1)", 17 * n),
+            ("curried", curried, f"({selected} 1)", 17 * n),
+            ("choice", binary, "((if (= 0 (% i 2)) (get 0 fs) (make [7])) 1)", 17 * n),
+            ("temporary", binary, "((make [i]) 1)", n * (n + 6)),
+            ("escape", binary, "(bind i)", n * (n + 6)),
+            ("escape-curried", curried, "(bind i)", n * (n + 6)),
+            ("named", binary, "(plus i)", n * (n + 4)),
+            ("two-args", ternary, f"({selected} 1 2)", 21 * n),
+            ("in-stages", ternary, "(h 2)", 21 * n),
+            ("vector-arg", "(lambda (a b) (+ (get 0 x) (get 0 a) b))",
+             f"({selected} [i])", n * (n + 14)),
+            ("capture", "(lambda (a b) x)", f"({selected} 1)", 10 * n),
+            ("fresh", "(lambda (a b) [(+ (get 0 x) a b)])", f"({selected} 1)", 17 * n),
+        ]:
+            helper = "(let bind (lambda (k) (let f (make [k])) (f 1)))" if kind.startswith("escape") else ""
+            prefix = {
+                "local": f"(let f {selected})",
+                "in-stages": f"(let h ({selected} 1))",
+            }.get(kind, "")
+            consume = "(alter! total (+ total (g 2) (g 3)))"
+            if kind in ("capture", "fresh"):
+                consume = """(let row (g 2))
+    (let again (g 3))
+    (alter! total (+ total (get 0 row) (get 0 again)))"""
+            source = f"""(let plus (lambda (a b) (+ a b)))
+(let make (lambda (x) {callback}))
+{helper}
+(let run (lambda (n)
+  (let fs [(make [3]) (make [7])])
+  (mut i 0)
+  (mut total 0)
+  (while (< i n)
+    {prefix}
+    (let g {bind})
+    {consume}
+    (alter! i (+ i 1)))
+  total))
+(run {n})"""
+            yield f"partial-{kind}/{n:05}", (source, str(expected))
+
         source = f"""(let run (lambda (count)
   (let rows [])
   (mut i 0)

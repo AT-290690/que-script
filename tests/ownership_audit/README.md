@@ -354,3 +354,39 @@ The forwarding rewrite requires the same parameters exactly once and in
 order. The C inline-block cleanup covers statements, numeric literals and
 known scalar locals. Blocks returning potentially borrowed values still
 require separate ownership analysis.
+
+### Partial applications and escaping callbacks
+
+The partial workloads bind a prefix of a function's arguments and invoke
+the resulting callback twice. In the escape cases a helper returns the
+callback before either use. The vector-result cases keep both results live
+until they have been read. The vector-argument case captures a temporary
+vector alongside the original callable.
+
+Before this change, direct C applied a binary worker to one argument and
+reported an arity error. Wasm could return the expected sum while retaining
+the original callable, an intermediate closure or a newly allocated result
+vector on every iteration.
+
+| Partial application | Maximum live objects |
+| --- | ---: |
+| Named function | 2 |
+| Temporary callback or returned partial | 3 |
+| Returned partial of a curried callback | 4 |
+| Vector selection, local alias, captured result or two supplied arguments | 6 |
+| Curried selection, successive partials or a vector argument | 7 |
+| Conditional selection or two fresh vector results | 8 |
+
+The maxima cover both Wasm modes and direct C. The named function peaked
+at one object in C. These tests exercise fully typed call sites with one
+or two supplied arguments. They do not establish bounds for arbitrary
+polymorphic partials or partials of host functions.
+
+Release compiler SHA-256
+`1b5a14708138b96652f2a121ca7739200a612fb3271e073c910b9fd3a5258a4b`
+passed 708 scaling checks across 236 programs. Every run finished with
+zero live objects. The 13 partial workloads also passed 39 checks without
+counters at 10,000 iterations. Eight replay and 30 follow-up cases timed
+out during concurrent builds and passed on single-worker retries. None of
+the 655 programs showed an increase in exit counts against the preceding
+helper checkpoint.

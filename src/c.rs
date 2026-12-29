@@ -99,7 +99,90 @@ struct Env {
     vector_ptrs: HashMap<String, String>,
 }
 
+// A partial stores its target and the supplied prefix. The suffix
+// dispatcher receives only the remaining arguments.
+#[derive(PartialEq)]
+struct PartialCall {
+    supplied: Vec<bool>,
+    remaining: usize,
+}
+
+// Preserve each call site's capture layout before C erases types. Two
+// scopes can spell the same call identically but capture different types.
+fn lower_partial_calls(
+    node: &mut TypedExpression,
+    functions: &BTreeMap<String, FunctionDef>,
+    tags: &mut Vec<(String, PartialCall)>,
+    words: &mut BTreeSet<String>,
+) -> bool {
+    let mut changed = false;
+    let Expression::Apply(items) = &mut node.expr else {
+        return changed;
+    };
+    let Some(offset) = items.len().checked_sub(node.children.len()) else {
+        return changed;
+    };
+    for (item, child) in items[offset..].iter_mut().zip(&mut node.children) {
+        if lower_partial_calls(child, functions, tags, words) {
+            *item = child.expr.clone();
+            changed = true;
+        }
+    }
+    if offset != 0 || items.len() < 2 || !matches!(node.typ, Some(Type::Function(_, _))) {
+        return changed;
+    }
+    let provided = items.len() - 1;
+    if let Expression::Word(name) = &items[0] {
+        // Direct factories consume their declared parameters immediately.
+        if functions
+            .get(name)
+            .is_some_and(|f| provided >= f.params.len())
+            || crate::wat::is_special_word(name)
+        {
+            return changed;
+        }
+    }
+    let Some(head) = node.children[0].typ.as_ref() else {
+        return changed;
+    };
+    let (params, _) = function_parts(head);
+    let total = params
+        .iter()
+        .take_while(|p| !matches!(p, Type::Unit))
+        .count();
+    if provided >= total {
+        return changed;
+    }
+    let spec = PartialCall {
+        supplied: params[..provided].iter().map(is_managed_type).collect(),
+        remaining: total - provided,
+    };
+    let op = if let Some((name, _)) = tags.iter().find(|(_, existing)| *existing == spec) {
+        name.clone()
+    } else {
+        let mut name = format!("__dc_partial_{}", tags.len());
+        while !words.insert(name.clone()) {
+            name.push('_');
+        }
+        tags.push((name.clone(), spec));
+        name
+    };
+    let expr = Expression::Word(op);
+    items.insert(0, expr.clone());
+    node.children.insert(
+        0,
+        TypedExpression {
+            expr,
+            typ: None,
+            effect: Default::default(),
+            children: vec![],
+        },
+    );
+    true
+}
+
 struct Emitter {
+    partial_calls: Vec<(String, PartialCall)>,
     debug_rc: bool,
     functions: BTreeMap<String, FunctionDef>,
     c_functions: HashMap<String, String>,
@@ -228,9 +311,13 @@ pub(crate) fn compile_program_to_c_with_rc(
     print_result: bool,
     debug_rc: bool,
 ) -> Result<String, String> {
-    let optimized = crate::op::optimize_typed_ast(typed);
+    let mut optimized = crate::op::optimize_typed_ast(typed);
     let result_type = optimized.typ.clone().unwrap_or(Type::Unit);
-    let (_, mut records, _) = split_program(&optimized.expr)?;
+    let (declared, mut records, _) = split_program(&optimized.expr)?;
+    let mut partial_calls = Vec::new();
+    let mut words = BTreeSet::new();
+    collect_words(&optimized.expr, &mut words);
+    lower_partial_calls(&mut optimized, &declared, &mut partial_calls, &mut words);
     let mut enums = BTreeMap::new();
     let mut binding_managed = HashMap::new();
     let mut binding_managed_expressions = HashMap::new();
@@ -467,6 +554,7 @@ pub(crate) fn compile_program_to_c_with_rc(
         })
         .collect();
     let mut emitter = Emitter {
+        partial_calls,
         debug_rc,
         functions,
         c_functions,
@@ -1999,6 +2087,20 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
             format!("    case {tag}: {{\n      int32_t next = {name}({env}{});\n      int32_t result = q_apply_{rest}(next, {});\n      q_vec_release(next);\n      return result;\n    }}\n", args(0..first), args(first..arity))
         };
         let mut out = String::new();
+        // A partial resumes at a larger arity, so declare its dispatcher
+        // before the smaller one that calls it.
+        let mut targets = BTreeSet::new();
+        for (_, spec) in &self.partial_calls {
+            arities.insert(spec.remaining);
+            targets.insert(spec.supplied.len() + spec.remaining);
+        }
+        for total in targets {
+            arities.insert(total);
+            out.push_str(&format!(
+                "static int32_t q_apply_{total}(int32_t{});\n",
+                ", int32_t".repeat(total)
+            ));
+        }
         for arity in arities {
             let params = (0..arity)
                 .map(|index| format!("int32_t q_arg_{index}"))
@@ -2035,6 +2137,20 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
                         true,
                     ));
                 }
+            }
+            for (index, (_, spec)) in self.partial_calls.iter().enumerate() {
+                if spec.remaining != arity {
+                    continue;
+                }
+                let tag = self.closures.len() + index;
+                let total = spec.supplied.len() + arity;
+                let prefix = (1..=spec.supplied.len() + 1)
+                    .map(|i| format!("q_closure->data[{i}]"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                out.push_str(&format!(
+                    "      case {tag}: return q_apply_{total}({prefix}, {values});\n"
+                ));
             }
             out.push_str("      default: q_fail(\"Que C runtime error: closure called with wrong arity\");\n    }\n  }\n");
             out.push_str("  switch (-q_callable - 1) {\n");
@@ -2846,6 +2962,19 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
             return self.emit_dynamic_apply(&items[0], &items[1..], env, false);
         };
         let args = &items[1..];
+        if let Some((index, (_, spec))) = self
+            .partial_calls
+            .iter()
+            .enumerate()
+            .find(|(_, (name, _))| name == head)
+        {
+            let tag = self.closures.len() + index;
+            let mut fields = vec![Expression::Int(tag as i32)];
+            fields.extend_from_slice(args);
+            let mut refs = vec![false, true];
+            refs.extend_from_slice(&spec.supplied);
+            return self.emit_product_kind(&fields, &refs, env, true);
+        }
         if !self.c_functions.contains_key(head) && env.callable.contains_key(head) {
             return self.emit_dynamic_apply(&items[0], args, env, false);
         }
@@ -3364,6 +3493,9 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
                 let Some(Expression::Word(head)) = items.first() else {
                     return false;
                 };
+                if self.partial_calls.iter().any(|(name, _)| name == head) {
+                    return true;
+                }
                 if head == "vector" || head == "tuple" || self.records.contains_key(head) {
                     return true;
                 }
@@ -3933,6 +4065,16 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
         field_refs: &[bool],
         env: &mut Env,
     ) -> Result<String, String> {
+        self.emit_product_kind(args, field_refs, env, false)
+    }
+
+    fn emit_product_kind(
+        &mut self,
+        args: &[Expression],
+        field_refs: &[bool],
+        env: &mut Env,
+        closure: bool,
+    ) -> Result<String, String> {
         if args.len() != field_refs.len() {
             return Err("direct C backend: product field metadata is inconsistent".into());
         }
@@ -3954,7 +4096,11 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
         let handle = self.fresh_local("product");
         let product = self.fresh_local("product_ptr");
         let count = if self.debug_rc {
-            "q_rc_records++; "
+            if closure {
+                "q_rc_closures++; "
+            } else {
+                "q_rc_records++; "
+            }
         } else {
             ""
         };
@@ -3964,12 +4110,17 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
         );
         for (index, (arg, field_ref)) in args.iter().zip(field_refs).enumerate() {
             let item = self.fresh_local("field");
-            let value = self.emit_value(arg, env)?;
+            let callable = closure && index == 1;
+            let value = if callable {
+                self.emit_owned_callable(arg, env)?
+            } else {
+                self.emit_value(arg, env)?
+            };
             out.push_str(&format!("int32_t {item} = {value}; "));
             // A fresh managed field already owns exactly the reference being
             // transferred into this new product. Borrowed fields need one
             // retain. Scalar fields need neither operation.
-            if *field_ref && !self.is_fresh_managed(arg, env) {
+            if *field_ref && !callable && !self.is_fresh_managed(arg, env) {
                 out.push_str(&format!("q_vec_retain({item}); "));
             }
             out.push_str(&format!("{product}->data[{index}] = {item}; "));
@@ -4362,6 +4513,7 @@ mod tests {
         let (functions, records, main) = split_program(&source).unwrap();
         let needed = reachable_functions(&functions, &main);
         let mut emitter = Emitter {
+            partial_calls: Vec::new(),
             debug_rc: false,
             functions: functions
                 .into_iter()
@@ -4454,6 +4606,7 @@ mod tests {
             .map(|(index, name)| (name, format!("q_global_{index}")))
             .collect();
         let mut emitter = Emitter {
+            partial_calls: Vec::new(),
             debug_rc: false,
             functions,
             c_functions: HashMap::new(),

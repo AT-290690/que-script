@@ -115,6 +115,12 @@ class DebugRc(unittest.TestCase):
                 with self.subTest(workload=name):
                     self.check_closure_program(program, expected, max_live=2)
 
+    def test_partial_callbacks_survive_repeated_calls(self):
+        for name, (program, expected) in workloads():
+            if name.startswith("partial-") and name.endswith("/10000"):
+                with self.subTest(workload=name):
+                    self.check_closure_program(program, expected, max_live=8)
+
     def test_layered_helpers_release_single_use_results(self):
         for name, (program, expected) in workloads():
             if name.startswith("layered-") and name.endswith("/10000"):

@@ -233,6 +233,7 @@ struct PartialHelper {
 
 #[derive(Clone)]
 struct DynamicPartialHelper {
+    own_result: bool,
     name: String,
     total_arity: usize,
 }
@@ -1645,7 +1646,7 @@ fn is_supported_module_boundary_type(typ: &Type) -> bool {
     visit(typ, &mut HashSet::new())
 }
 
-fn is_special_word(w: &str) -> bool {
+pub(crate) fn is_special_word(w: &str) -> bool {
     matches!(
         w,
         "extern"
@@ -9882,6 +9883,27 @@ fn is_borrowed_managed_rhs_with_env(
                     return false;
                 }
             };
+            // A partial application allocates an environment, even if
+            // the eventual worker returns one of its borrowed arguments.
+            if items.len() > 1
+                && !is_special_word(op)
+                && matches!(node.typ, Some(Type::Function(_, _)))
+            {
+                let provided = items.len() - 1;
+                let arity = lambda_bindings
+                    .get(op)
+                    .map(|lambda| lambda_syntax_arity(&lambda.expr))
+                    .or_else(|| {
+                        node.children
+                            .first()?
+                            .typ
+                            .as_ref()
+                            .map(|ty| callable_parameters(ty).len())
+                    });
+                if arity.is_some_and(|total| provided < total) {
+                    return false;
+                }
+            }
             if op == "as" || op == "char" {
                 return apply_child_at(node, 1)
                     .map(|n| {
@@ -16686,7 +16708,14 @@ fn compile_call(node: &TypedExpression, op: &str, ctx: &Ctx<'_>) -> Result<Strin
         if !ret_params.is_empty() && args.len() < ret_params.len() {
             let total = ret_params.len();
             let provided = args.len();
-            let helper_name = format!("__partial_dyn_{}_{}", total, provided);
+            let helper_name = partial_helper_name(
+                total,
+                provided,
+                node.children[0]
+                    .typ
+                    .as_ref()
+                    .is_some_and(|head| partial_result_managed(head, total)),
+            );
             let helper_id = *ctx
                 .fn_ids
                 .get(&helper_name)
@@ -16781,7 +16810,14 @@ fn compile_call(node: &TypedExpression, op: &str, ctx: &Ctx<'_>) -> Result<Strin
     if !unit_arity_elided && args.len() < params.len() {
         let total = params.len();
         let provided = args.len();
-        let helper_name = format!("__partial_dyn_{}_{}", total, provided);
+        let helper_name = partial_helper_name(
+            total,
+            provided,
+            node.children[0]
+                .typ
+                .as_ref()
+                .is_some_and(|head| partial_result_managed(head, total)),
+        );
         let helper_id = *ctx
             .fn_ids
             .get(&helper_name)
@@ -17065,10 +17101,16 @@ fn emit_selected_result_helper(
     ids: &HashMap<String, i32>,
     tags: &HashMap<String, i32>,
     mut selected: HashSet<usize>,
+    partials: &[DynamicPartialHelper],
 ) -> String {
     // Heap closures and immediate function tags share the same id space.
     // Mixed closure workers already acquire their borrowed branch.
-    let mut owned = BTreeSet::new();
+    // Typed partial workers normalise their leaf result before returning.
+    let mut owned: BTreeSet<_> = partials
+        .iter()
+        .filter(|h| h.own_result)
+        .filter_map(|h| ids.get(&h.name).copied())
+        .collect();
     let mut curried = BTreeMap::<usize, BTreeMap<usize, BTreeSet<i32>>>::new();
     for lambda in lambdas {
         let Some((params, body)) = lambda_params_and_body(lambda) else {
@@ -17216,7 +17258,8 @@ fn compile_dynamic_call(
     if !args.is_empty() && args.len() < head_params.len() {
         let total = head_params.len();
         let provided = args.len();
-        let helper_name = format!("__partial_dyn_{}_{}", total, provided);
+        let helper_name =
+            partial_helper_name(total, provided, partial_result_managed(head_ty, total));
         let helper_id = *ctx
             .fn_ids
             .get(&helper_name)
@@ -17230,10 +17273,12 @@ fn compile_dynamic_call(
             1 + provided,
             clo_local
         ));
-        out.push(format!(
-            "local.get {}\ni32.const 0\n{}\ncall $closure_set_fun\ndrop",
-            clo_local, f
-        ));
+        // The environment retains the callable. Drop a temporary owner's
+        // reference only after the store, leaving borrowed lookups intact.
+        out.push(format!("local.get {clo_local}\ni32.const 0\n{f}\nlocal.tee {tmp_local}\ncall $closure_set_fun\ndrop"));
+        if should_release_set_rhs(f_node, ctx.lambda_bindings) {
+            out.push(format!("local.get {tmp_local}\ncall $rc_release\ndrop"));
+        }
         for (i, arg) in args.iter().enumerate() {
             let nested_ctx = Ctx {
                 fn_sigs: ctx.fn_sigs,
@@ -18191,30 +18236,33 @@ fn propagate_direct_call_specializations(
     }
 }
 
-fn collect_dynamic_partial_specs(
-    node: &TypedExpression,
-    top_def_names: &HashSet<String>,
-    out: &mut HashSet<(usize, usize)>,
-) {
+fn partial_result_managed(head: &Type, total: usize) -> bool {
+    let (_, leaf) = lambda_parts(head, total);
+    is_managed_local_type(&leaf) && !matches!(leaf, Type::Var(_) | Type::Function(_, _))
+}
+
+fn partial_helper_name(total: usize, provided: usize, owned: bool) -> String {
+    let kind = if owned { "owned_" } else { "" };
+    format!("__partial_dyn_{kind}{total}_{provided}")
+}
+
+fn collect_dynamic_partial_specs(node: &TypedExpression, out: &mut HashSet<(usize, usize, bool)>) {
     if let Expression::Apply(items) = &node.expr {
-        if !items.is_empty() && node.children.len() >= 2 {
-            let dynamic_word_head = match &items[0] {
-                Expression::Word(w) => !is_special_word(w),
-                _ => false,
-            };
-            if dynamic_word_head {
-                if let Some(head_ty) = node.children.first().and_then(|n| n.typ.as_ref()) {
-                    let head_params = callable_parameters(head_ty);
-                    let provided = node.children.len().saturating_sub(1);
-                    if provided > 0 && provided < head_params.len() {
-                        out.insert((head_params.len(), provided));
+        if !matches!(items.first(), Some(Expression::Word(w)) if is_special_word(w)) {
+            if let Some(head_ty) = node.children.first().and_then(|n| n.typ.as_ref()) {
+                let total = callable_parameters(head_ty).len();
+                let provided = node.children.len().saturating_sub(1);
+                if provided > 0 && provided < total {
+                    out.insert((total, provided, false));
+                    if partial_result_managed(head_ty, total) {
+                        out.insert((total, provided, true));
                     }
                 }
             }
         }
     }
     for ch in &node.children {
-        collect_dynamic_partial_specs(ch, top_def_names, out);
+        collect_dynamic_partial_specs(ch, out);
     }
 }
 
@@ -19401,7 +19449,7 @@ fn compile_partial_helper_func(
     Ok(out)
 }
 
-fn compile_dynamic_partial_helper_func(h: &DynamicPartialHelper) -> String {
+fn compile_dynamic_partial_helper_func(h: &DynamicPartialHelper, curried: bool) -> String {
     let mut out = String::new();
     out.push_str(&format!("  (func ${}", ident(&h.name)));
     for _ in 0..1 + h.total_arity {
@@ -19412,7 +19460,15 @@ fn compile_dynamic_partial_helper_func(h: &DynamicPartialHelper) -> String {
     for i in 1..=h.total_arity {
         out.push_str(&format!("    local.get {}\n", i));
     }
-    out.push_str(&format!("    call $apply{}_i32\n", h.total_arity));
+    if h.own_result || curried {
+        out.push_str(&format!(
+            "    i32.const {}\n    call $__selected_apply{}_i32\n",
+            i32::from(h.own_result),
+            h.total_arity
+        ));
+    } else {
+        out.push_str(&format!("    call $apply{}_i32\n", h.total_arity));
+    }
     out.push_str("  )\n");
     out
 }
@@ -19665,10 +19721,8 @@ fn compile_program_to_wat_build_typed_with_opts(
 
     let mut fn_sigs: HashMap<String, (Vec<Type>, Type)> = HashMap::new();
     let mut top_level_lambda_key_to_name: HashMap<String, String> = HashMap::new();
-    let mut top_def_names: HashSet<String> = top_defs.keys().cloned().collect();
-    top_def_names.extend(used_extern_defs.keys().cloned());
-    let mut dynamic_partial_specs: HashSet<(usize, usize)> = HashSet::new();
-    collect_dynamic_partial_specs(typed_ast, &top_def_names, &mut dynamic_partial_specs);
+    let mut dynamic_partial_specs = HashSet::new();
+    collect_dynamic_partial_specs(typed_ast, &mut dynamic_partial_specs);
     let mut call_specs: HashMap<String, CallSpecialization> = HashMap::new();
     if enable_optimizer {
         collect_call_specializations(typed_ast, &top_defs, &mut call_specs);
@@ -19924,7 +19978,7 @@ fn compile_program_to_wat_build_typed_with_opts(
     // Ensure those dynamic helper functions are always available.
     for (_name, (ps, ret)) in &fn_sigs {
         if ps.len() > 1 && ps.iter().all(is_i32ish_type) && is_i32ish_type(ret) {
-            dynamic_partial_specs.insert((ps.len(), 1));
+            dynamic_partial_specs.insert((ps.len(), 1, false));
         }
     }
     for tag in [
@@ -19933,15 +19987,15 @@ fn compile_program_to_wat_build_typed_with_opts(
     ] {
         if let Some(arity) = builtin_tag_arity(tag) {
             if arity > 1 {
-                dynamic_partial_specs.insert((arity, 1));
+                dynamic_partial_specs.insert((arity, 1, false));
             }
         }
     }
 
     let mut dynamic_partial_specs_sorted = dynamic_partial_specs.into_iter().collect::<Vec<_>>();
     dynamic_partial_specs_sorted.sort_unstable();
-    for (total, provided) in dynamic_partial_specs_sorted {
-        let name = format!("__partial_dyn_{}_{}", total, provided);
+    for (total, provided, own_result) in dynamic_partial_specs_sorted {
+        let name = partial_helper_name(total, provided, own_result);
         if fn_sigs.contains_key(&name) {
             continue;
         }
@@ -19957,7 +20011,7 @@ fn compile_program_to_wat_build_typed_with_opts(
         let captures = (0..cap_count)
             .map(|i| format!("__cap{}", i))
             .collect::<Vec<_>>();
-        let key = format!("__partial_dyn_key_{}_{}", total, provided);
+        let key = format!("__partial_dyn_key_{total}_{provided}_{own_result}");
         closure_defs.insert(
             key.clone(),
             ClosureDef {
@@ -19970,6 +20024,7 @@ fn compile_program_to_wat_build_typed_with_opts(
             },
         );
         dynamic_partial_helpers.push(DynamicPartialHelper {
+            own_result,
             name,
             total_arity: total,
         });
@@ -20143,8 +20198,19 @@ fn compile_program_to_wat_build_typed_with_opts(
             &lambda_bindings,
         )?);
     }
+    // The runtime also supplies fallback partials for ordinary builtins.
+    // Only route scalar calls through staged dispatch when a matching
+    // chain of lambdas exists in this program.
+    let curried_totals: HashSet<_> = lambda_nodes
+        .iter()
+        .filter_map(lambda_params_and_body)
+        .flat_map(|(params, body)| crate::op::curried_arities(params.len(), &body.expr))
+        .collect();
     for h in &dynamic_partial_helpers {
-        emitted_funcs.push(compile_dynamic_partial_helper_func(h));
+        emitted_funcs.push(compile_dynamic_partial_helper_func(
+            h,
+            curried_totals.contains(&h.total_arity),
+        ));
     }
     for h in &partial_helpers {
         let helper_id = fn_ids
@@ -20666,6 +20732,7 @@ fn compile_program_to_wat_build_typed_with_opts(
             &fn_ids,
             &lambda_ids,
             selected,
+            &dynamic_partial_helpers,
         );
         collect_apply_arities_from_code(&helpers, &mut apply_arities);
         emitted_funcs_body.push_str(&helpers);
