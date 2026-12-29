@@ -300,3 +300,57 @@ The release compiler SHA-256 was
 The curried case covers a unary lambda that directly returns another unary
 lambda. Longer chains and callbacks returned through arbitrary helpers
 remain outside this measurement.
+
+### Deeper curried callbacks
+
+A vector lookup can select workers with the same function type but different
+parameter lists. A three-argument call to three nested unary lambdas used to
+trap in Wasm and reference an undeclared dispatcher in C. Both backends now
+use the parameter lists of directly returned lambdas to split the arguments.
+Each stage keeps its closure alive through the remaining calls.
+
+The expanded scaling suite passed 456 checks across 152 programs on release
+compiler SHA-256
+`58a7a71b9b4a4462a653d03c89509e03dd2c5f3d2f92225c22dd4d6a97950e6f`.
+All 20 selection workloads ended with zero live objects. Peak counts stayed
+constant from 10 to 10,000 iterations in both Wasm modes and native C.
+
+| New workload | Peak live objects |
+| --- | ---: |
+| Three arguments in one call | 5 |
+| Unary then binary, returning a capture | 6 |
+| Binary then unary, returning an integer | 6 |
+| Three unary calls, returning a capture | 7 |
+| Four unary calls, returning a capture | 8 |
+| Three unary calls, allocating a vector | 8 |
+
+A separate regression alternates a flat worker and three nested unary
+lambdas at one call site. Supplying all arguments together exercises the
+dispatcher. Partial applications and lambdas returned through arbitrary
+helpers require separate coverage.
+
+### Callbacks passed through helpers
+
+The layered workloads read the returned vector once so the optimiser can
+inline the caller. The earlier two-use cases kept a local binding alive
+and missed leaks when that binding disappeared. The new tests cover a
+delegating invocation, a forwarded factory, a callback selected from a
+vector and a helper that chooses between two stored callbacks.
+
+| Helper path | Peak for captured vector | Peak for fresh vector |
+| --- | ---: | ---: |
+| Delegating invocation | 2 | 2 |
+| Forwarded factory | 2 | 2 |
+| Vector lookup | 5 | 4 |
+| Conditional choice | 4 | 3 |
+
+All three modes agreed at each loop size. All 184 scaling programs ended
+with zero live objects across 552 checks on release compiler SHA-256
+`63c755bcfef11f5fe328d485dd74d9031fa7deb9239e82f7ecfbd07e8aafa07c`.
+The 584 replay and 71 follow-up programs had the same exit counts as the
+runtime-selection checkpoint in each mode.
+
+The forwarding rewrite requires the same parameters exactly once and in
+order. The C inline-block cleanup covers statements, numeric literals and
+known scalar locals. Blocks returning potentially borrowed values still
+require separate ownership analysis.

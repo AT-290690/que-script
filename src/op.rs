@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 /// Argument counts at which a direct chain of returned lambdas can
 /// stop. Function types alone erase the grouping of source parameters.
 /// A zero-argument lambda requires an explicit call, so stop before it.
+#[cfg(feature = "compiler")]
 pub(crate) fn curried_arities(
     mut count: usize,
     mut body: &Expression,
@@ -6661,6 +6662,14 @@ fn eliminate_single_use_let_bindings(
                 i += 1;
                 continue;
             };
+            // Inlining renames locals to __inline_arg_*. A managed call
+            // needs its binding for scope cleanup even if used only once.
+            if matches!(rhs_typed.expr, Expression::Apply(_))
+                && rhs_typed.typ.as_ref().is_some_and(is_managed_value_type)
+            {
+                i += 1;
+                continue;
+            }
             let rhs_expr = rhs_typed.expr.clone();
             if !let_rhs_is_stable_until_use(&rhs_expr, &items[i + 1..], &name) {
                 i += 1;

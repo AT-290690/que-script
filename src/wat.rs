@@ -9797,6 +9797,14 @@ fn analyze_borrow_for_lambda_invocation(
     depth: usize,
 ) -> Option<bool> {
     let (params, body) = lambda_params_and_body(lambda_node)?;
+    // compile_if already acquires the chosen callable. The passthrough
+    // shortcut below would incorrectly inherit the input's borrow instead.
+    if matches!(body.typ, Some(Type::Function(_, _)))
+        && matches!(&body.expr, Expression::Apply(items)
+            if matches!(items.first(), Some(Expression::Word(op)) if op == "if"))
+    {
+        return Some(false);
+    }
     if let Some(name) = invoked_name {
         if let Some(origins) = recursive_passthrough_param_origins(&body.expr, name, &params) {
             return Some(origins.into_iter().any(|idx| {
@@ -19799,6 +19807,23 @@ fn compile_program_to_wat_build_typed_with_opts(
     let unique_main_lambda_keys = collect_unique_main_lambda_keys(&main_node, &lambda_nodes);
     let mut lambda_bindings: HashMap<String, TypedExpression> = HashMap::new();
     collect_top_level_lambda_bindings(&top_defs, &mut lambda_bindings);
+    // Ownership analysis must see the same function-valued return type
+    // as the emitted worker. A generic selector can otherwise look like
+    // a borrowed identity even though its specialised branches retain.
+    for (name, lambda) in &mut lambda_bindings {
+        let Some((params, result @ Type::Function(_, _))) = fn_sigs.get(name) else {
+            continue;
+        };
+        let Some(declared) = lambda.typ.as_ref() else {
+            continue;
+        };
+        let (_, ret) = lambda_parts(declared, params.len());
+        let mut subst = HashMap::new();
+        collect_type_subst(&ret, result, &mut subst);
+        if !subst.is_empty() {
+            *lambda = specialize_typed_expr(lambda, &subst);
+        }
+    }
     let direct_main_lambda_candidates = if devirtualize_mode_from_env()? == DevirtualizeMode::Off {
         HashMap::new()
     } else {

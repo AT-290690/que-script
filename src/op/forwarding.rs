@@ -11,7 +11,7 @@ enum Shape {
     InvokeResult(usize),
 }
 
-fn classify(expr: &Expression) -> Option<Shape> {
+fn classify(expr: &Expression, scope: &Scope) -> Option<Shape> {
     let Expression::Apply(items) = expr else {
         return None;
     };
@@ -41,6 +41,19 @@ fn classify(expr: &Expression) -> Option<Shape> {
     let Expression::Apply(call) = body else {
         return None;
     };
+    // A wrapper may delegate to an earlier wrapper. Resolve it at the
+    // definition site, before a caller can shadow the delegated name.
+    if let [Expression::Word(name), args @ ..] = call.as_slice() {
+        if same_params(args) && !params.iter().any(|p| pattern_binds_name(p, name)) {
+            match scope.get(name).copied() {
+                Some(Shape::Identity) if args.len() == 1 => return Some(Shape::Identity),
+                Some(shape @ (Shape::Invoke(n) | Shape::InvokeResult(n))) if n == args.len() => {
+                    return Some(shape);
+                }
+                _ => {}
+            }
+        }
+    }
     if same_params(call) {
         return Some(Shape::Invoke(params.len()));
     }
@@ -77,7 +90,18 @@ fn apply_wrapper(node: &TypedExpression, scope: &Scope) -> Option<TypedExpressio
         Shape::Identity if args.len() == 1 && factory_call(&first.expr, scope) => {
             return Some(first.clone());
         }
-        Shape::Invoke(n) if n == args.len() && factory_call(&first.expr, scope) => args.to_vec(),
+        Shape::Invoke(n) if n == args.len() => {
+            // A named factory passed to a forwarder produces a direct
+            // factory call. An invoked lookup keeps its container alive.
+            let factory = matches!(&first.expr, Expression::Word(name)
+                if matches!(scope.get(name), Some(Shape::Factory(arity)) if *arity + 1 == n));
+            let lookup = matches!(&first.expr, Expression::Apply(items)
+                if matches!(items.first(), Some(Expression::Word(op)) if op == "get" || op == "if"));
+            if !factory && !lookup && !factory_call(&first.expr, scope) {
+                return None;
+            }
+            args.to_vec()
+        }
         Shape::InvokeResult(n) if n == args.len() => {
             let inner = Expression::Apply(args.iter().map(|a| a.expr.clone()).collect());
             if !factory_call(&inner, scope) {
@@ -185,7 +209,7 @@ fn visit(node: &mut TypedExpression, scope: &Scope, local: bool) -> bool {
                 }
                 changed |= visit(child, &nested, local);
                 if let Some((name, rhs)) = top_level_let_def(&child.expr) {
-                    if let Some(shape) = classify(rhs) {
+                    if let Some(shape) = classify(rhs, &nested) {
                         nested.insert(name.clone(), shape);
                     }
                 }

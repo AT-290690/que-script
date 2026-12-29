@@ -3008,15 +3008,23 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
             out.push_str(&self.emit_statement(item, &mut nested, 0)?);
         }
         let last = &items[items.len() - 1];
-        if self.is_binding(last) || self.is_while(last) {
+        let statement = self.is_binding(last) || self.is_while(last);
+        if statement {
             out.push_str(&self.emit_statement(last, &mut nested, 0)?);
-            out.push_str("int32_t q_block_result = 0; q_block_result; })");
+            out.push_str("int32_t q_block_result = 0; ");
         } else {
             let value = self.emit_value(last, &mut nested)?;
-            out.push_str(&format!(
-                "int32_t q_block_result = {value}; q_block_result; }})"
-            ));
+            out.push_str(&format!("int32_t q_block_result = {value}; "));
         }
+        // An inlined loop often ends in its scalar accumulator. Release
+        // the block's owners only when no result can alias one of them.
+        if statement
+            || matches!(last, Expression::Int(_) | Expression::Dec(_))
+            || matches!(last, Expression::Word(name) if nested.managed.get(name) == Some(&false))
+        {
+            out.push_str(&self.emit_scope_releases(env, &nested, None, 0));
+        }
+        out.push_str("q_block_result; })");
         Ok(out)
     }
 

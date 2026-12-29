@@ -115,6 +115,12 @@ class DebugRc(unittest.TestCase):
                 with self.subTest(workload=name):
                     self.check_closure_program(program, expected, max_live=2)
 
+    def test_layered_helpers_release_single_use_results(self):
+        for name, (program, expected) in workloads():
+            if name.startswith("layered-") and name.endswith("/10000"):
+                with self.subTest(workload=name):
+                    self.check_closure_program(program, expected, max_live=5)
+
     def test_runtime_selected_closures_keep_their_captures(self):
         peaks = {
             "selected-curried": 6, "selected-grouped": 6, "selected-scalar": 6,

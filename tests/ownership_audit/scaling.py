@@ -74,6 +74,38 @@ def workloads():
 (run {n})"""
                 yield f"indirect-{kind}-{result}/{n:05}", (source, str(n * (n - 1) // 2))
 
+        # Exercise wrappers with a single read of the result. A second
+        # use can prevent inlining and hide the missing owner.
+        for result, body, arg, left, right in [
+            ("capture", "x", "[i]", "[3]", "[7]"),
+            ("fresh", "[x]", "i", "3", "7"),
+        ]:
+            for kind, call, expected in [
+                ("invoke", f"(outer (make {arg}))", n * (n - 1) // 2),
+                ("factory", f"((wrap2 make {arg}))", n * (n - 1) // 2),
+                ("lookup", "(outer (get (% i 2) fs))", 5 * n),
+                ("choice", "((pick (= (% i 2) 0) a b))", 5 * n),
+            ]:
+                source = f"""(let make (lambda (x) (lambda () {body})))
+(let invoke (lambda (f) (f)))
+(let outer (lambda (f) (invoke f)))
+(let wrap (lambda (factory x) (factory x)))
+(let wrap2 (lambda (factory x) (wrap factory x)))
+(let pick (lambda (flag a b) (if flag a b)))
+(let run (lambda (n)
+  (let a (make {left}))
+  (let b (make {right}))
+  (let fs [a b])
+  (mut i 0)
+  (mut total 0)
+  (while (< i n)
+    (let row {call})
+    (alter! total (+ total (get 0 row)))
+    (alter! i (+ i 1)))
+  total))
+(run {n})"""
+                yield f"layered-{kind}-{result}/{n:05}", (source, str(expected))
+
         # Alternate borrowed and fresh results. The stored capture must
         # still be valid on the next even iteration.
         for kind, setup, select in [
