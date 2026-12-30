@@ -1,19 +1,20 @@
-# Calque
+# CalQue
 
-**A statically typed Lisp toolchain targeting WebAssembly.**
+**A statically typed Lisp with compile-time safety checks and a WebAssembly compiler.**
 
-Calque is a small expression-oriented Lisp with Hindley–Milner type inference,
-macros, first-class functions, and explicit mutation. Its compiler optimizes
-and lowers typed programs to WebAssembly, and the project provides runtime
-integration, the `que` CLI, formatter, language servers, and editor tooling.
+[Try CalQue](https://at-290690.github.io/rust-lisp/que/#editor) ·
+[Five-minute tour](docs/src/introduction.md#discover-calque-in-five-minutes) ·
+[Language book](https://at-290690.github.io/rust-lisp/)
 
-Calque is the language and toolchain name. `que` is the compact technical
+CalQue infers types and checks properties such as whether an index is in
+bounds or a calculation can overflow. Function contracts let you state what
+callers must provide and what a function promises to return.
+
+CalQue is the language and toolchain name. `que` is the compact technical
 spelling used for the command, `.que` source files, `que.toml`, and `quelsp`.
 
-The language is designed to let functional and imperative code live together.
-Use pipelines, recursion, partial application, and immutable values where they
-make code clearer; use mutable locals, vectors, and counted loops where direct
-control over performance matters.
+This pipeline squares each number and adds the results. The `sum` function
+uses a loop and a mutable running total while leaving its input unchanged.
 
 ```lisp
 (let sum
@@ -29,6 +30,34 @@ control over performance matters.
 ; => 55
 ```
 
+## Checking a function contract
+
+Adding one to an `Int` is safe only if the input is below the largest
+signed 32-bit integer. Save this example as `next.que` and run
+`que next.que --strict-debug`.
+
+```lisp
+(sig next (Int -> Int)
+  (requires (< x 2147483647))
+  (ensures (= result (+ x 1))))
+(let next (lambda (x) (+ x 1)))
+
+(next 41)
+; => 42
+```
+
+Change the last call to `(next 2147483647)`. The argument still has type
+`Int`, but the compiler rejects the call before execution because it violates
+`requires`. The compiler also checks that the function body satisfies
+`ensures`, where `result` names the return value.
+
+In the playground, put `; use-strict-errors!` on the first line to block
+execution on unresolved findings, or `; use-strict-warnings!` to see them
+while editing. A warning can also mean the compiler needs more information
+to prove safety. See [correctness analysis](docs/src/language/correctness.md)
+for more examples, including how `(old xs)` refers to a parameter's value
+at function entry in a postcondition.
+
 ## Highlights
 
 - Static Hindley–Milner type inference with polymorphic functions
@@ -36,11 +65,13 @@ control over performance matters.
 - Explicit local and vector mutation without abandoning functional APIs
 - `Int` as a WebAssembly `i32` and configurable fixed-point `Dec`
 - Vectors, strings, tuples, booleans, characters, functions, and unit
-- Runtime reference counting for managed values
+- Deterministic [reference counting](docs/src/language/memory.md) for managed values
 - Optimizations for pipelines, scalar helpers, loops, vector access, tuple
   projections, bounds checks, and reference-count operations
 - Compilation to expanded source, optimized source, WAT, split WAT, or Wasm
 - Wasmtime execution through `que`, plus an optional direct-C native path
+- Experimental [transpilers](miscs/transpilers/README.md) for a subset of
+  CalQue targeting Clojure, JavaScript, and OCaml
 - Capability-gated filesystem, standard-input, terminal, and clock IO
 - Native and Wasm language servers, a formatter, Neovim and Emacs
   integrations, and a VS Code extension
@@ -49,11 +80,11 @@ control over performance matters.
 
 ## Project status
 
-Calque is pre-1.0 and under active development. The compiler and runtime have a
+CalQue is pre-1.0 and under active development. The compiler and runtime have a
 large automated test suite and are already useful for experimentation,
 algorithmic programs, data processing, language research, and portable Wasm
 tools. Language and library compatibility may still change between releases,
-so pin a known release before using Calque in long-lived or critical systems.
+so pin a known release before using CalQue in long-lived or critical systems.
 
 Bug reports and reduced failing programs are especially valuable while the
 language approaches a stable compatibility contract.
@@ -300,7 +331,7 @@ expected.
 ```
 
 The declaration creates the constructor `Point` and accessors such as
-`Point/x`. Fields can use concrete Calque types, including strings, vectors,
+`Point/x`. Fields can use concrete CalQue types, including strings, vectors,
 tuples, other declared records, and functions; managed fields are retained and
 released with the record. Constructors and accessors are ordinary first-class,
 curried functions, and records can be stored in vectors.
@@ -387,7 +418,7 @@ que fmt program.que --check
 que fmt --stdin
 ```
 
-Open the configured Calque Neovim scratch environment with:
+Open the configured CalQue Neovim scratch environment with:
 
 ```bash
 que nvim
@@ -418,7 +449,7 @@ signatures, definitions, formatting, and run/debug commands. See the
 
 ## Native C output
 
-Calque programs compile to standard Wasm and can be run by any compatible host.
+CalQue programs compile to standard Wasm and can be run by any compatible host.
 For native experiments, the installed CLI also has an experimental direct-C
 backend:
 
@@ -432,7 +463,7 @@ is retained next to the executable as `build/native/program.c`.
 
 The native path uses the same in-guest `serialize`/`deserialize` implementation
 as the WASI path, including records and payload enums. A native program can
-therefore round-trip Calque data without a separate C serialization format, or
+therefore round-trip CalQue data without a separate C serialization format, or
 return one of those values directly for readable native output.
 
 ## Lightweight compiler and native-C path
@@ -453,7 +484,7 @@ que explain program.que
 que fmt program.que
 ```
 
-Normal `que program.que` execution uses a runtime installed by the user. Calque
+Normal `que program.que` execution uses a runtime installed by the user. CalQue
 neither embeds nor installs a runtime. The optional native-C experiment is
 available through `que compile-c program.que --out program`.
 
@@ -465,7 +496,7 @@ que run-wasi program.que --opt --runtime wasmer
 que run-wasi program.que --opt --runtime iwasm
 ```
 
-It lowers Calque IO, arguments, filesystem operations, chunked input, and concrete
+It lowers CalQue IO, arguments, filesystem operations, chunked input, and concrete
 serialization/deserialization to WASI. Use `--allow` to grant the corresponding
 capabilities. Install one of Wasmtime, Wasmer, or WAMR separately and make its
 CLI available on `PATH`. Wasmtime is the default; choose another with
@@ -477,7 +508,7 @@ is accepted too.
 Requirements:
 
 - A current stable Rust toolchain
-- A WASI runtime for executing Calque programs (Wasmtime, Wasmer, or WAMR)
+- A WASI runtime for executing CalQue programs (Wasmtime, Wasmer, or WAMR)
 - Wasmtime CLI specifically for running the repository's runtime tests
 - Node.js and npm for building the VS Code extension
 - Optional: WABT for WAT and native-C workflows
@@ -503,11 +534,18 @@ Run the cross-target differential corpus:
 ./scripts/test-differential.sh
 ```
 
-This generates a deterministic set of Calque programs and checks that `--debug`,
+This generates a deterministic set of CalQue programs and checks that `--debug`,
 `--opt`, and the `wasm2c`/native-C path have the same observable result. It
 also checks that a program which fails at runtime fails on every target. The
 runner needs Wasmtime, WABT's `wasm2c`, and `clang` or `cc`, so it remains
 separate from the normal Rust test suite.
+
+The [ownership audit](tests/ownership_audit/README.md) compares Wasm and
+direct C across five compiler configurations. The recorded run passed
+4,775 checks, including 1,500 memory scaling checks. Each scaling program
+finished with zero live managed objects and balanced reference counts.
+Use `que program.que --debug-rc` to inspect allocation, retain, and release
+counts for a script.
 
 Build all configured release artifacts:
 
@@ -532,10 +570,10 @@ miscs/neovim/       Neovim integration
 miscs/emacs/         Emacs mode and Eglot integration
 miscs/extension/    VS Code extension
 miscs/native-c/     optional wasm2c host
-examples/           example Calque programs
+examples/           example CalQue programs
 scripts/            build, install, and release helpers
 ```
 
 ## License
 
-Calque is available under the [MIT License](LICENSE).
+CalQue is available under the [MIT License](LICENSE).
