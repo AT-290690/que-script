@@ -1,4 +1,4 @@
-use que::parser::Expression;
+use crate::parser::Expression;
 use std::collections::HashSet;
 
 fn raw_word(expr: &Expression) -> Option<&str> {
@@ -487,12 +487,16 @@ fn compile_expr_inner(expr: &Expression, mut_vars: &HashSet<String>, in_fn_body:
                         compile_expr_inner(&items[2], mut_vars, false),
                         compile_expr_inner(&items[1], mut_vars, false)
                     ),
-                    // ArrayList grows automatically; retain source evaluation
+                    // Vectors grow automatically; retain source evaluation
                     // order while treating capacity reservation as a no-op.
                     "capacity!" => format!(
                         "(do {} {} 0)",
                         compile_expr_inner(&items[1], mut_vars, false),
                         compile_expr_inner(&items[2], mut_vars, false)
+                    ),
+                    "empty!" => format!(
+                        "(do (q-empty! {}) 0)",
+                        compile_expr_inner(&items[1], mut_vars, false)
                     ),
                     "pop!" => format!(
                         "(do (q-pop! {}) 0)",
@@ -673,64 +677,50 @@ fn compile_expr_inner(expr: &Expression, mut_vars: &HashSet<String>, in_fn_body:
     }
 }
 
-const CLOJURE_PRELUDE: &str = r#"(defn q-vec
-  [& xs]
-  (let [out (java.util.ArrayList.)]
-    (doseq [x xs]
-      (.add ^java.util.ArrayList out x))
-    out))
+pub(super) const CLOJURE_PRELUDE: &str = r#"(defn q-vec [& xs]
+  (atom (vec xs)))
 
 (defn q-len [xs]
-  (.size ^java.util.List xs))
+  (count @xs))
 
 (defn q-get [xs i]
-  (.get ^java.util.List xs i))
+  (nth @xs i))
 
 (defn q-cdr [xs n]
-  (let [cnt (.size ^java.util.List xs)]
-    (cond
-      (<= n 0) (let [out (java.util.ArrayList.)]
-                 (doseq [x xs]
-                   (.add ^java.util.ArrayList out x))
-                 out)
-      (>= n cnt) (java.util.ArrayList.)
-      :else (let [out (java.util.ArrayList.)]
-              (doseq [x (.subList ^java.util.List xs n cnt)]
-                (.add ^java.util.ArrayList out x))
-              out))))
+  (atom (vec (drop (max 0 n) @xs))))
 
 (defn q-cons [a b]
-  (let [out (java.util.ArrayList.)]
-    (doseq [x a]
-      (.add ^java.util.ArrayList out x))
-    (doseq [x b]
-      (.add ^java.util.ArrayList out x))
-    out))
+  (atom (into @a @b)))
 
 (defn q-set! [xs i v]
-  (let [cnt (.size ^java.util.List xs)]
+  (let [cnt (count @xs)]
     (cond
-      (= i cnt) (.add ^java.util.List xs v)
-      (and (>= i 0) (< i cnt)) (.set ^java.util.List xs i v)
+      (= i cnt) (swap! xs conj v)
+      (and (>= i 0) (< i cnt)) (swap! xs assoc i v)
       :else (throw (ex-info "set!: index out of bounds" {:index i :count cnt})))))
 
 (defn q-push! [xs v]
-  (.add ^java.util.List xs v))
+  (swap! xs conj v))
+
+(defn q-empty! [xs]
+  (reset! xs []))
 
 (defn q-pop! [xs]
-  (let [cnt (.size ^java.util.List xs)]
-    (when (> cnt 0)
-      (.remove ^java.util.List xs (dec cnt)))))
+  (when (seq @xs)
+    (swap! xs pop)))
 
 (defn q-pop-val! [xs]
-  (let [cnt (.size ^java.util.List xs)]
-    (if (> cnt 0)
-      (.remove ^java.util.List xs (dec cnt))
-      0)))
+  (if (seq @xs)
+    (let [v (peek @xs)]
+      (swap! xs pop)
+      v)
+    0))
 
 (defn q-show [x]
   (cond
-    (instance? java.util.List x) (vec (map q-show x))
+    (instance? (type (atom [])) x) (q-show @x)
+    (vector? x) (mapv q-show x)
+    (map? x) (into {} (map (fn [[k v]] [k (q-show v)]) x))
     :else x))
 "#;
 

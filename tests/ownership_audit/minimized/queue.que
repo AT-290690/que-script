@@ -1,0 +1,3 @@
+(let q (Que/new))
+(Que/append! [7] q)
+(Que/first q)

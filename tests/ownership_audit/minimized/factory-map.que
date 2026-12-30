@@ -1,0 +1,2 @@
+(let make (lambda (n) (lambda () n)))
+(map (lambda (f) (f)) (map make [7]))

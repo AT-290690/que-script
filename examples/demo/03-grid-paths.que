@@ -1,0 +1,19 @@
+; use-strict-warnings!
+
+; Right/down paths from the top-left to the bottom-right of a 10 × 10 grid.
+(let SIZE 10)
+
+(let paths [])
+(capacity! (+ SIZE 1) paths)
+(loop i (<= i SIZE)
+  (push! 1 paths))
+
+(loop row (< row SIZE)
+  (loop/for col 1 (<= col SIZE) (++ col)
+    (let left (get (- col 1) paths))
+    (let current (get col paths))
+    (when (+/safe? current left)
+      (set! col (+ current left) paths))))
+
+; 184756
+(get (- (length paths) 1) paths)

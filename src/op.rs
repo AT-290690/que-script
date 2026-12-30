@@ -3,6 +3,30 @@ use crate::parser::{DecimalLiteral, Expression};
 use crate::types::Type;
 use std::collections::{HashMap, HashSet};
 
+/// Argument counts at which a direct chain of returned lambdas can
+/// stop. Function types alone erase the grouping of source parameters.
+/// A zero-argument lambda requires an explicit call, so stop before it.
+#[cfg(feature = "compiler")]
+pub(crate) fn curried_arities(
+    mut count: usize,
+    mut body: &Expression,
+) -> impl Iterator<Item = usize> + '_ {
+    std::iter::from_fn(move || {
+        let Expression::Apply(items) = body else {
+            return None;
+        };
+        let [Expression::Word(op), params @ .., next] = items.as_slice() else {
+            return None;
+        };
+        if count == 0 || op != "lambda" || params.is_empty() {
+            return None;
+        }
+        count += params.len();
+        body = next;
+        Some(count)
+    })
+}
+
 const MAX_INLINE_BODY_COST: usize = 16;
 const DEFAULT_SMALL_SCALAR_HELPER_INLINE_BODY_COST: usize = 32;
 const MAX_SMALL_SCALAR_HELPER_INLINE_BODY_COST: usize = 512;
@@ -222,12 +246,27 @@ fn restore_data_last_core_forms(node: &TypedExpression) -> TypedExpression {
     restored
 }
 
+mod forwarding;
+
+pub(crate) fn optimizations_disabled() -> bool {
+    std::env::var("QUE_DEBUG_DISABLE_OPTS").as_deref() == Ok("1")
+}
+
 pub fn optimize_typed_ast(node: &TypedExpression) -> TypedExpression {
-    if std::env::var("QUE_DEBUG_DISABLE_OPTS").ok().as_deref() == Some("1") {
+    if optimizations_disabled() {
         return node.clone();
     }
+    prepare_for_codegen(node, true)
+}
+
+pub(crate) fn prepare_for_codegen(node: &TypedExpression, optimize: bool) -> TypedExpression {
+    // Both backends need the owner of an immediately invoked callback visible
+    // even when optional inlining and dead code elimination are disabled.
+    if !optimize {
+        return forwarding::lower(node.clone(), false);
+    }
     let legacy = lower_data_last_core_forms(node);
-    restore_data_last_core_forms(&optimize_typed_ast_legacy(&legacy))
+    restore_data_last_core_forms(&forwarding::lower(optimize_typed_ast_legacy(&legacy), true))
 }
 
 // WAT lowering keeps top-level function bodies in the optimizer's private
@@ -6262,6 +6301,13 @@ fn is_pure_literal_expr(expr: &Expression) -> bool {
 }
 
 fn is_elidable_do_statement_expr(expr: &Expression, typed: &TypedExpression) -> bool {
+    // Signatures are consumed by type inference and static analysis. They
+    // carry no runtime value or effect, and keeping their type syntax in the
+    // optimized tree confuses later expression-only optimization passes.
+    if matches!(expr, Expression::Apply(items) if matches!(items.first(), Some(Expression::Word(op)) if op == "sig"))
+    {
+        return true;
+    }
     if !typed.effect.is_pure() {
         return false;
     }
@@ -6629,6 +6675,14 @@ fn eliminate_single_use_let_bindings(
                 i += 1;
                 continue;
             };
+            // Inlining renames locals to __inline_arg_*. A managed call
+            // needs its binding for scope cleanup even if used only once.
+            if matches!(rhs_typed.expr, Expression::Apply(_))
+                && rhs_typed.typ.as_ref().is_some_and(is_managed_value_type)
+            {
+                i += 1;
+                continue;
+            }
             let rhs_expr = rhs_typed.expr.clone();
             if !let_rhs_is_stable_until_use(&rhs_expr, &items[i + 1..], &name) {
                 i += 1;

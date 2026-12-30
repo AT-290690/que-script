@@ -2,7 +2,7 @@ use crate::infer::{EffectFlags, TypedExpression};
 use crate::parser::{DecimalLiteral, Expression};
 use crate::types::Type;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Clone, Default)]
@@ -233,6 +233,7 @@ struct PartialHelper {
 
 #[derive(Clone)]
 struct DynamicPartialHelper {
+    own_result: bool,
     name: String,
     total_arity: usize,
 }
@@ -981,6 +982,7 @@ fn rc_release_for_opt_type(t: Option<&Type>) -> &'static str {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RcKind {
     Vector,
+    Callable,
     Dynamic,
 }
 
@@ -989,7 +991,7 @@ impl RcKind {
         match t {
             Type::List(_) | Type::Tuple(_) | Type::Record(_) => Self::Vector,
             Type::Enum(enum_type) if enum_type.boxed => Self::Vector,
-            Type::Function(_, _) | Type::Var(_) => Self::Dynamic,
+            Type::Function(_, _) => Self::Callable,
             _ => Self::Dynamic,
         }
     }
@@ -997,7 +999,7 @@ impl RcKind {
     fn release(self) -> &'static str {
         match self {
             Self::Vector => "$rc_release_vec",
-            Self::Dynamic => "$rc_release",
+            Self::Callable | Self::Dynamic => "$rc_release",
         }
     }
 }
@@ -1417,7 +1419,7 @@ fn compile_borrowed_top_level_cached_ref(
     ctx: &Ctx<'_>,
     scratch_slot: usize,
 ) -> Option<String> {
-    if ctx.locals.contains_key(name) || name == "ARGV" {
+    if ctx.locals.contains_key(name) || name == "ARGV" || ctx.fn_ids.contains_key(name) {
         return None;
     }
     if let Some(slot) = ctx.locals.get(&format!("__borrowed_top_level::{name}")) {
@@ -1563,6 +1565,43 @@ fn function_parts(typ: &Type) -> (Vec<Type>, Type) {
     }
 }
 
+// A returned thunk begins another invocation. Use the same boundary when
+// registering partial-application helpers and when dispatching calls.
+fn callable_parameters(typ: &Type) -> Vec<Type> {
+    let mut params = Vec::new();
+    let mut current = typ;
+    while let Type::Function(input, result) = current {
+        if matches!(**input, Type::Unit) {
+            break;
+        }
+        params.push((**input).clone());
+        current = result;
+    }
+    params
+}
+
+/// Only consume arrows belonging to this lambda. Further arrows describe
+/// the returned callable. A nullary lambda has a Unit arrow but no Wasm argument.
+fn lambda_parts(typ: &Type, arity: usize) -> (Vec<Type>, Type) {
+    let mut params = Vec::with_capacity(arity);
+    let mut result = typ;
+    if arity == 0 {
+        if let Type::Function(input, output) = typ {
+            if matches!(**input, Type::Unit) {
+                result = output;
+            }
+        }
+    }
+    for _ in 0..arity {
+        let Type::Function(input, output) = result else {
+            break;
+        };
+        params.push((**input).clone());
+        result = output;
+    }
+    (params, result.clone())
+}
+
 /// Module exports use the first embedding ABI. It marshals concrete scalar,
 /// collection, record, and payload-enum values. Polymorphic values and
 /// first-class functions still need specialization or a callback ABI.
@@ -1607,7 +1646,7 @@ fn is_supported_module_boundary_type(typ: &Type) -> bool {
     visit(typ, &mut HashSet::new())
 }
 
-fn is_special_word(w: &str) -> bool {
+pub(crate) fn is_special_word(w: &str) -> bool {
     matches!(
         w,
         "extern"
@@ -2902,7 +2941,10 @@ fn lambda_syntax_arity(expr: &Expression) -> usize {
 }
 
 fn collect_apply_arities_from_code(code: &str, out: &mut HashSet<usize>) {
-    let needle = "call $apply";
+    collect_call_arities(code, "call $apply", out);
+}
+
+fn collect_call_arities(code: &str, needle: &str, out: &mut HashSet<usize>) {
     let mut rest = code;
     while let Some(pos) = rest.find(needle) {
         let after = &rest[pos + needle.len()..];
@@ -3063,7 +3105,11 @@ fn emit_high_arity_apply_i32(
     out
 }
 
+mod factories;
+mod rc_stats;
+
 fn emit_vector_runtime(
+    debug_rc: bool,
     fn_ids: &HashMap<String, i32>,
     fn_sigs: &HashMap<String, (Vec<Type>, Type)>,
     closure_defs: &HashMap<String, ClosureDef>,
@@ -3608,6 +3654,7 @@ fn emit_vector_runtime(
       i32.const 0
       return
     end
+    ;; __STATS_retain__
     local.get $ptr
     i32.const 8
     i32.add
@@ -3638,6 +3685,7 @@ fn emit_vector_runtime(
       i32.const 0
       return
     end
+    ;; __STATS_release__
     local.get $ptr
     i32.const 8
     i32.add
@@ -3663,6 +3711,7 @@ fn emit_vector_runtime(
       return
     end
     ;; __DBG_RC_RELEASE_VEC_FREE_PATH__
+    ;; __STATS_free__
     local.get $ptr
     i32.const 20
     i32.add
@@ -3976,6 +4025,7 @@ fn emit_vector_runtime(
     i32.add
     call $alloc
     local.set $ptr
+    ;; __STATS_new_closure__
     local.get $ptr
     i32.const 1131176307
     i32.store
@@ -4191,6 +4241,7 @@ fn emit_vector_runtime(
       i32.const 0
       return
     end
+    ;; __STATS_retain__
     local.get $ptr
     local.tee $base
     i32.const 12
@@ -4218,6 +4269,7 @@ fn emit_vector_runtime(
       i32.const 0
       return
     end
+    ;; __STATS_release__
     local.get $ptr
     local.set $base
     local.get $base
@@ -4241,6 +4293,7 @@ fn emit_vector_runtime(
       i32.const 0
       return
     end
+    ;; __STATS_free__
     local.get $base
     i32.const 8
     i32.add
@@ -4767,6 +4820,7 @@ fn emit_vector_runtime(
     i32.const 24
     call $alloc
     local.set $ptr
+    ;; __STATS_new_vector__
     local.get $cap
     i32.const 4
     i32.mul
@@ -4843,6 +4897,7 @@ fn emit_vector_runtime(
     i32.const 24
     call $alloc
     local.set $ptr
+    ;; __STATS_new_vector__
     local.get $cap
     i32.const 4
     i32.mul
@@ -4909,6 +4964,7 @@ fn emit_vector_runtime(
     i32.const 24
     call $alloc
     local.set $ptr
+    ;; __STATS_new_vector__
     local.get $cap
     i32.const 4
     i32.mul
@@ -5018,6 +5074,7 @@ fn emit_vector_runtime(
     i32.const 24
     call $alloc
     local.set $ptr
+    ;; __STATS_new_vector__
     local.get $cap
     i32.const 4
     i32.mul
@@ -5072,6 +5129,7 @@ fn emit_vector_runtime(
     i32.add
     call $alloc
     local.set $ptr
+    ;; __STATS_new_record__
     local.get $ptr
     i32.const 28
     i32.add
@@ -5135,6 +5193,7 @@ fn emit_vector_runtime(
     if (result i32) i32.const 1 else local.get $len end
     local.set $cap
     i32.const 24 call $alloc local.set $ptr
+    ;; __STATS_new_vector__
     local.get $cap local.get $fields i32.mul i32.const 4 i32.mul call $alloc local.set $data
     local.get $ptr local.get $len i32.store
     local.get $ptr i32.const 4 i32.add local.get $cap i32.store
@@ -5265,6 +5324,7 @@ fn emit_vector_runtime(
     local.get $ref_words i32.const 4 i32.mul i32.add
     call $alloc
     local.set $ptr
+    ;; __STATS_new_record__
     local.get $ptr i32.const 32 i32.add local.set $data
     local.get $ref_words i32.eqz
     if
@@ -6417,6 +6477,7 @@ fn emit_vector_runtime(
         i32.const 28
         call $alloc
         local.set $out
+    ;; __STATS_new_vector__
         local.get $ptr
         i32.const 16
         i32.add
@@ -7407,6 +7468,18 @@ fn emit_vector_runtime(
         ""
     };
 
+    for event in [
+        "new_vector",
+        "new_record",
+        "new_closure",
+        "retain",
+        "release",
+        "free",
+    ] {
+        let hook = format!("\n    ;; __STATS_{event}__");
+        let call = format!("\n    call $__rc_{event}");
+        out = out.replace(&hook, if debug_rc { &call } else { "" });
+    }
     let replacements = [
         (";; __EMBED_NOMINAL_HELPERS__", embedding_nominal_helpers),
         (
@@ -9368,18 +9441,23 @@ fn compile_if(node: &TypedExpression, ctx: &Ctx<'_>) -> Result<String, String> {
             .ok_or_else(|| "if missing condition".to_string())?,
         ctx,
     )?;
-    let t = compile_expr(
-        node.children
-            .get(2)
-            .ok_or_else(|| "if missing then".to_string())?,
-        ctx,
-    )?;
-    let e = compile_expr(
-        node.children
-            .get(3)
-            .ok_or_else(|| "if missing else".to_string())?,
-        ctx,
-    )?;
+    let branch = |index: usize| -> Result<String, String> {
+        let value = node
+            .children
+            .get(index)
+            .ok_or_else(|| "if missing branch".to_string())?;
+        let code = compile_expr(value, ctx)?;
+        // A function-valued conditional transfers one owner regardless
+        // of whether the chosen arm names a local or creates a closure.
+        if let Some(ty @ Type::Function(_, _)) = node.typ.as_ref() {
+            if is_borrowed_managed_rhs_expr(value, ctx.lambda_bindings) {
+                return Ok(format!("{code}\n{}", retain_stack_result(ty, ctx.tmp_i32)));
+            }
+        }
+        Ok(code)
+    };
+    let t = branch(2)?;
+    let e = branch(3)?;
     let result_ty = node
         .typ
         .as_ref()
@@ -9721,6 +9799,14 @@ fn analyze_borrow_for_lambda_invocation(
     depth: usize,
 ) -> Option<bool> {
     let (params, body) = lambda_params_and_body(lambda_node)?;
+    // compile_if already acquires the chosen callable. The passthrough
+    // shortcut below would incorrectly inherit the input's borrow instead.
+    if matches!(body.typ, Some(Type::Function(_, _)))
+        && matches!(&body.expr, Expression::Apply(items)
+            if matches!(items.first(), Some(Expression::Word(op)) if op == "if"))
+    {
+        return Some(false);
+    }
     if let Some(name) = invoked_name {
         if let Some(origins) = recursive_passthrough_param_origins(&body.expr, name, &params) {
             return Some(origins.into_iter().any(|idx| {
@@ -9798,6 +9884,27 @@ fn is_borrowed_managed_rhs_with_env(
                     return false;
                 }
             };
+            // A partial application allocates an environment, even if
+            // the eventual worker returns one of its borrowed arguments.
+            if items.len() > 1
+                && !is_special_word(op)
+                && matches!(node.typ, Some(Type::Function(_, _)))
+            {
+                let provided = items.len() - 1;
+                let arity = lambda_bindings
+                    .get(op)
+                    .map(|lambda| lambda_syntax_arity(&lambda.expr))
+                    .or_else(|| {
+                        node.children
+                            .first()?
+                            .typ
+                            .as_ref()
+                            .map(|ty| callable_parameters(ty).len())
+                    });
+                if arity.is_some_and(|total| provided < total) {
+                    return false;
+                }
+            }
             if op == "as" || op == "char" {
                 return apply_child_at(node, 1)
                     .map(|n| {
@@ -9838,6 +9945,10 @@ fn is_borrowed_managed_rhs_with_env(
                     .unwrap_or(false);
             }
             if op == "if" {
+                if matches!(node.typ, Some(Type::Function(_, _))) {
+                    // compile_if acquires the selected function on its branch.
+                    return false;
+                }
                 let then_borrowed = apply_child_at(node, 2)
                     .map(|n| {
                         is_borrowed_managed_rhs_with_env(
@@ -10113,7 +10224,7 @@ fn items_bind_name(name: &str, items: &[Expression]) -> bool {
     })
 }
 
-fn expr_uses_name_as_value(name: &str, expr: &Expression, inside_lambda: bool) -> bool {
+fn expr_uses_name_as_value(name: &str, expr: &Expression, include_call_heads: bool) -> bool {
     match expr {
         Expression::Word(w) => w == name,
         Expression::Apply(items) => {
@@ -10138,21 +10249,23 @@ fn expr_uses_name_as_value(name: &str, expr: &Expression, inside_lambda: bool) -
             }
             if let [Expression::Word(kw), Expression::Word(bound_name), rhs] = &items[..] {
                 if kw == "let" || kw == "letrec" || kw == "mut" {
-                    return expr_uses_name_as_value(name, rhs, inside_lambda)
+                    return expr_uses_name_as_value(name, rhs, include_call_heads)
                         || (bound_name != name
-                            && items[2..]
-                                .iter()
-                                .any(|item| expr_uses_name_as_value(name, item, inside_lambda)));
+                            && items[2..].iter().any(|item| {
+                                expr_uses_name_as_value(name, item, include_call_heads)
+                            }));
                 }
             }
-            if !inside_lambda && matches!(items.first(), Some(Expression::Word(w)) if w == name) {
+            if !include_call_heads
+                && matches!(items.first(), Some(Expression::Word(w)) if w == name)
+            {
                 return items[1..]
                     .iter()
-                    .any(|item| expr_uses_name_as_value(name, item, inside_lambda));
+                    .any(|item| expr_uses_name_as_value(name, item, include_call_heads));
             }
             items
                 .iter()
-                .any(|item| expr_uses_name_as_value(name, item, inside_lambda))
+                .any(|item| expr_uses_name_as_value(name, item, include_call_heads))
         }
         _ => false,
     }
@@ -10198,6 +10311,9 @@ fn expr_uses_name_via_local_lambda(
     }
 }
 
+// A direct call can elide a lambda allocation, but a materialized callable
+// must remain live through its last invocation. Include call heads in both
+// release and move decisions, independently of the lambda elision test.
 fn append_last_use_releases_for_do_expr(
     parts: &mut Vec<String>,
     managed_do_locals: &[(String, ManagedRefSlot)],
@@ -10210,10 +10326,10 @@ fn append_last_use_releases_for_do_expr(
         if moved_from_slot == Some(reference.slot) {
             continue;
         }
-        if (expr_uses_name_as_value(name, current_expr, false)
+        if (expr_uses_name_as_value(name, current_expr, true)
             || expr_uses_name_via_local_lambda(name, current_expr, lambda_bindings))
             && !later_exprs.iter().any(|expr| {
-                expr_uses_name_as_value(name, expr, false)
+                expr_uses_name_as_value(name, expr, true)
                     || expr_uses_name_via_local_lambda(name, expr, lambda_bindings)
             })
         {
@@ -10244,7 +10360,7 @@ fn direct_last_use_managed_move_source(
         .iter()
         .find_map(|(name, reference)| (name == source_name).then_some(*reference))?;
     if later_exprs.iter().any(|expr| {
-        expr_uses_name_as_value(source_name, expr, false)
+        expr_uses_name_as_value(source_name, expr, true)
             || expr_uses_name_via_local_lambda(source_name, expr, lambda_bindings)
     }) {
         return None;
@@ -10358,7 +10474,7 @@ fn direct_last_use_managed_call_return_move_source(
         .iter()
         .find_map(|(name, reference)| (name == source_name).then_some(*reference))?;
     if later_exprs.iter().any(|expr| {
-        expr_uses_name_as_value(source_name, expr, false)
+        expr_uses_name_as_value(source_name, expr, true)
             || expr_uses_name_via_local_lambda(source_name, expr, lambda_bindings)
     }) {
         return None;
@@ -10388,7 +10504,7 @@ fn compile_last_use_managed_alter_move(
         .iter()
         .find_map(|(name, reference)| (name == source).then_some(*reference))?;
     if later_exprs.iter().any(|expr| {
-        expr_uses_name_as_value(source, expr, false)
+        expr_uses_name_as_value(source, expr, true)
             || expr_uses_name_via_local_lambda(source, expr, lambda_bindings)
     }) {
         return None;
@@ -10740,31 +10856,36 @@ fn compile_do(
                             }
                         }
                     }
+                    let selected_binding = val_node
+                        .is_some_and(|n| local_callback_binding(n, ctx, &scoped_lambda_bindings));
                     let value = val_node
                         .ok_or_else(|| format!("Missing let value for {}", name))
                         .and_then(|n| {
                             let scoped_ctx = Ctx {
                                 fn_sigs: ctx.fn_sigs,
                                 fn_ids: ctx.fn_ids,
-                    extern_names: ctx.extern_names,
+                                extern_names: ctx.extern_names,
                                 lambda_ids: ctx.lambda_ids,
                                 closure_defs: ctx.closure_defs,
                                 lambda_bindings: &scoped_lambda_bindings,
                                 current_function: ctx.current_function,
                                 locals: ctx.locals.clone(),
                                 local_types: ctx.local_types.clone(),
-                                materialized_scalar_local_slots: scoped_materialized_scalar_local_slots.clone(),
-                                hoisted_scalar_vec_data_slots: ctx.hoisted_scalar_vec_data_slots.clone(),
-                                proven_scalar_vec_min_lengths: scoped_proven_scalar_vec_min_lengths.clone(),
-                                definitely_materialized_top_level_scalar_names: ctx.definitely_materialized_top_level_scalar_names,
+                                materialized_scalar_local_slots:
+                                    scoped_materialized_scalar_local_slots.clone(),
+                                hoisted_scalar_vec_data_slots: ctx
+                                    .hoisted_scalar_vec_data_slots
+                                    .clone(),
+                                proven_scalar_vec_min_lengths: scoped_proven_scalar_vec_min_lengths
+                                    .clone(),
+                                definitely_materialized_top_level_scalar_names: ctx
+                                    .definitely_materialized_top_level_scalar_names,
                                 proven_scalar_index_loads: ctx.proven_scalar_index_loads,
                                 nonnegative_int_locals: &scoped_nonnegative_int_locals,
                                 tmp_i32: ctx.tmp_i32,
                             };
-                            if
-                                matches!(&n.expr, Expression::Apply(xs) if matches!(xs.first(), Some(Expression::Word(w)) if w == "lambda"))
-                            {
-                                compile_expr(n, &scoped_ctx)
+                            if selected_binding {
+                                compile_dynamic_call(n, &scoped_ctx, true)
                             } else {
                                 compile_expr(n, &scoped_ctx)
                             }
@@ -10775,9 +10896,10 @@ fn compile_do(
                             .get(name)
                             .map(is_managed_local_type)
                             .unwrap_or(false);
-                        let borrowed_rhs = val_node
-                            .map(|n| is_borrowed_managed_rhs_expr(n, &scoped_lambda_bindings))
-                            .unwrap_or(false);
+                        let borrowed_rhs = !selected_binding
+                            && val_node
+                                .map(|n| is_borrowed_managed_rhs_expr(n, &scoped_lambda_bindings))
+                                .unwrap_or(false);
                         let move_source = managed_local
                             .then(|| {
                                 direct_last_use_managed_move_source(
@@ -11263,6 +11385,8 @@ fn compile_tail_do(
                             }
                         }
                     }
+                    let selected_binding = val_node
+                        .is_some_and(|n| local_callback_binding(n, ctx, &scoped_lambda_bindings));
                     let value = val_node
                         .ok_or_else(|| format!("Missing let value for {}", name))
                         .and_then(|n| {
@@ -11289,7 +11413,11 @@ fn compile_tail_do(
                                 nonnegative_int_locals: &scoped_nonnegative_int_locals,
                                 tmp_i32: ctx.tmp_i32,
                             };
-                            compile_expr(n, &scoped_ctx)
+                            if selected_binding {
+                                compile_dynamic_call(n, &scoped_ctx, true)
+                            } else {
+                                compile_expr(n, &scoped_ctx)
+                            }
                         })?;
                     if let Some(local_idx) = ctx.locals.get(name) {
                         let managed_local = ctx
@@ -11297,9 +11425,10 @@ fn compile_tail_do(
                             .get(name)
                             .map(is_managed_local_type)
                             .unwrap_or(false);
-                        let borrowed_rhs = val_node
-                            .map(|n| is_borrowed_managed_rhs_expr(n, &scoped_lambda_bindings))
-                            .unwrap_or(false);
+                        let borrowed_rhs = !selected_binding
+                            && val_node
+                                .map(|n| is_borrowed_managed_rhs_expr(n, &scoped_lambda_bindings))
+                                .unwrap_or(false);
                         let move_source = managed_local
                             .then(|| {
                                 direct_last_use_managed_move_source(
@@ -13497,7 +13626,16 @@ fn compile_get(node: &TypedExpression, ctx: &Ctx<'_>) -> Result<String, String> 
                 (compile_expr(xs_node, &nested_ctx)?, false)
             }
         }
-        _ => (compile_expr(xs_node, &nested_ctx)?, false),
+        _ => {
+            // A scalar read cannot borrow its temporary literal container.
+            let release_literal = node
+                .typ
+                .as_ref()
+                .is_some_and(|ty| !is_managed_local_type(ty))
+                && matches!(xs_node.children.first().map(|c| &c.expr),
+                    Some(Expression::Word(w)) if w == "vector");
+            (compile_expr(xs_node, &nested_ctx)?, release_literal)
+        }
     };
     let idx = compile_expr(
         node.children
@@ -15957,7 +16095,7 @@ fn emit_release_managed_temp_if_not_local_alias(
     out.join("\n")
 }
 
-fn compile_extern_direct_call(
+fn compile_call_with_owned_argument_cleanup(
     op: &str,
     args: &[TypedExpression],
     ret_ty: &Type,
@@ -15967,38 +16105,56 @@ fn compile_extern_direct_call(
     let result_slot = ctx.tmp_i32;
     let first_arg_slot = ctx.tmp_i32 + usize::from(ret_managed);
     let eval_ctx = Ctx {
-        fn_sigs: ctx.fn_sigs,
-        fn_ids: ctx.fn_ids,
-        extern_names: ctx.extern_names,
-        lambda_ids: ctx.lambda_ids,
-        closure_defs: ctx.closure_defs,
-        lambda_bindings: ctx.lambda_bindings,
-        current_function: ctx.current_function,
-        locals: ctx.locals.clone(),
-        local_types: ctx.local_types.clone(),
-        materialized_scalar_local_slots: ctx.materialized_scalar_local_slots.clone(),
-        hoisted_scalar_vec_data_slots: ctx.hoisted_scalar_vec_data_slots.clone(),
-        proven_scalar_vec_min_lengths: ctx.proven_scalar_vec_min_lengths.clone(),
-        definitely_materialized_top_level_scalar_names: ctx
-            .definitely_materialized_top_level_scalar_names,
-        proven_scalar_index_loads: ctx.proven_scalar_index_loads,
-        nonnegative_int_locals: ctx.nonnegative_int_locals,
         tmp_i32: first_arg_slot + args.len(),
+        ..ctx.clone()
     };
-
+    // A single polymorphic factory worker cannot distinguish an integer
+    // from a reference at runtime. When the entire body is a closure over
+    // its parameters, construct it here with the call site's capture types.
+    let factory = ctx.fn_sigs.get(op).and_then(|(signature, _)| {
+        if !signature.iter().any(|ty| matches!(ty, Type::Var(_))) {
+            return None;
+        }
+        let (params, body) = lambda_params_and_body(ctx.lambda_bindings.get(op)?)?;
+        let closure = ctx.closure_defs.get(&body.expr.to_lisp())?;
+        if params.len() != args.len() || !closure.captures.iter().all(|cap| params.contains(cap)) {
+            return None;
+        }
+        let types = args
+            .iter()
+            .map(|arg| arg.typ.as_ref().filter(|ty| !matches!(ty, Type::Var(_))))
+            .collect::<Option<Vec<_>>>()?;
+        Some((params, types, body))
+    });
     let mut out = Vec::new();
     let mut release_slots = Vec::new();
     for (idx, arg) in args.iter().enumerate() {
         let av = compile_expr(arg, &eval_ctx)?;
-        if should_release_set_rhs(arg, ctx.lambda_bindings) {
-            let slot = first_arg_slot + idx;
-            out.push(format!("{av}\nlocal.tee {}", slot));
-            release_slots.push((slot, rc_release_for_opt_type(arg.typ.as_ref())));
+        let slot = first_arg_slot + idx;
+        let release = should_release_set_rhs(arg, ctx.lambda_bindings);
+        if factory.is_some() {
+            out.push(format!("{av}\nlocal.set {slot}"));
+        } else if release {
+            out.push(format!("{av}\nlocal.tee {slot}"));
         } else {
             out.push(av);
         }
+        if release {
+            release_slots.push((slot, rc_release_for_opt_type(arg.typ.as_ref())));
+        }
     }
-    out.push(format!("call ${}", ident(op)));
+    if let Some((params, types, body)) = factory {
+        let mut capture_ctx = eval_ctx;
+        for (idx, (name, ty)) in params.into_iter().zip(types).enumerate() {
+            capture_ctx
+                .locals
+                .insert(name.clone(), first_arg_slot + idx);
+            capture_ctx.local_types.insert(name, ty.clone());
+        }
+        out.push(compile_lambda_literal(body, &capture_ctx)?);
+    } else {
+        out.push(format!("call ${}", ident(op)));
+    }
     if ret_managed {
         out.push(format!("local.set {}", result_slot));
     }
@@ -16531,6 +16687,42 @@ fn compile_serde_call(node: &TypedExpression, op: &str, ctx: &Ctx<'_>) -> Result
     unreachable!("serialize and deserialize always use the guest codec")
 }
 
+// Slot zero holds the callable. Store each supplied argument using its
+// concrete call-site type, since a polymorphic parameter can be either an
+// integer or a managed handle in two calls to the same worker.
+fn emit_partial_arguments(
+    out: &mut Vec<String>,
+    args: &[TypedExpression],
+    params: &[Type],
+    ctx: &Ctx<'_>,
+) -> Result<(), String> {
+    let closure = ctx.tmp_i32;
+    let temp = closure + 1;
+    let nested = Ctx {
+        tmp_i32: temp + 1,
+        ..ctx.clone()
+    };
+    for (i, arg) in args.iter().enumerate() {
+        let ty = arg
+            .typ
+            .as_ref()
+            .filter(|ty| !matches!(ty, Type::Var(_)))
+            .unwrap_or(&params[i]);
+        let store = closure_store_op_for_type_wat(ty);
+        let value = compile_expr(arg, &nested)?;
+        out.push(format!("local.get {closure}\ni32.const {}\n{value}", i + 1));
+        if store != "$closure_set" && should_release_set_rhs(arg, ctx.lambda_bindings) {
+            let release = rc_release_for_opt_type(Some(ty));
+            out.push(format!(
+                "local.tee {temp}\ncall {store}\ndrop\nlocal.get {temp}\ncall {release}\ndrop"
+            ));
+        } else {
+            out.push(format!("call {store}\ndrop"));
+        }
+    }
+    Ok(())
+}
+
 fn compile_call(node: &TypedExpression, op: &str, ctx: &Ctx<'_>) -> Result<String, String> {
     if op == "serialize" || op == "deserialize" {
         return compile_serde_call(node, op, ctx);
@@ -16555,18 +16747,44 @@ fn compile_call(node: &TypedExpression, op: &str, ctx: &Ctx<'_>) -> Result<Strin
         return Err(format!("Unknown function '{}'", op));
     };
     let args = &node.children[1..];
-    if params.is_empty() && !args.is_empty() {
-        let (ret_params, _ret_final) = function_parts(&ret_ty);
+    // A value getter returns a callable, whereas a nullary lambda already
+    // invokes its body. This distinction also applies to calls with no args.
+    let stored_callable = params.is_empty()
+        && !ctx.fn_ids.contains_key(op)
+        && !ctx.extern_names.contains(op)
+        && matches!(ret_ty, Type::Function(_, _));
+    if stored_callable || (params.is_empty() && !args.is_empty()) {
+        // The cache keeps the closure alive. Drop the getter's extra owner
+        // before dispatch. Immediate function tags need no reference count.
+        let callee = if stored_callable {
+            let slot = ctx.tmp_i32 + 1;
+            format!(
+                "call ${}\nlocal.tee {slot}\ncall $rc_release\ndrop\nlocal.get {slot}",
+                ident(op)
+            )
+        } else {
+            format!("call ${}", ident(op))
+        };
+        if args.is_empty() {
+            return Ok(format!("{callee}\ncall $apply0_i32"));
+        }
+        let ret_params = callable_parameters(&ret_ty);
         if !ret_params.is_empty() && args.len() < ret_params.len() {
             let total = ret_params.len();
             let provided = args.len();
-            let helper_name = format!("__partial_dyn_{}_{}", total, provided);
+            let helper_name = partial_helper_name(
+                total,
+                provided,
+                node.children[0]
+                    .typ
+                    .as_ref()
+                    .is_some_and(|head| partial_result_managed(head, total)),
+            );
             let helper_id = *ctx
                 .fn_ids
                 .get(&helper_name)
                 .ok_or_else(|| format!("Missing dynamic partial helper '{}'", helper_name))?;
             let clo_local = ctx.tmp_i32;
-            let tmp_local = ctx.tmp_i32 + 1;
             let mut out = Vec::new();
             out.push(format!(
                 "i32.const {}\ni32.const {}\ncall $closure_new\nlocal.set {}",
@@ -16575,67 +16793,15 @@ fn compile_call(node: &TypedExpression, op: &str, ctx: &Ctx<'_>) -> Result<Strin
                 clo_local
             ));
             out.push(format!(
-                "local.get {}\ni32.const 0\ncall ${}\ncall $closure_set_fun\ndrop",
-                clo_local,
-                ident(op)
+                "local.get {clo_local}\ni32.const 0\n{callee}\ncall $closure_set_fun\ndrop"
             ));
-            for (i, arg) in args.iter().enumerate() {
-                let nested_ctx = Ctx {
-                    fn_sigs: ctx.fn_sigs,
-                    fn_ids: ctx.fn_ids,
-                    extern_names: ctx.extern_names,
-                    lambda_ids: ctx.lambda_ids,
-                    closure_defs: ctx.closure_defs,
-                    lambda_bindings: ctx.lambda_bindings,
-                    current_function: ctx.current_function,
-                    locals: ctx.locals.clone(),
-                    local_types: ctx.local_types.clone(),
-                    materialized_scalar_local_slots: ctx.materialized_scalar_local_slots.clone(),
-                    hoisted_scalar_vec_data_slots: ctx.hoisted_scalar_vec_data_slots.clone(),
-                    proven_scalar_vec_min_lengths: ctx.proven_scalar_vec_min_lengths.clone(),
-                    definitely_materialized_top_level_scalar_names: ctx
-                        .definitely_materialized_top_level_scalar_names,
-                    proven_scalar_index_loads: ctx.proven_scalar_index_loads,
-                    nonnegative_int_locals: ctx.nonnegative_int_locals,
-                    tmp_i32: ctx.tmp_i32 + 2,
-                };
-                let av = compile_expr(arg, &nested_ctx)?;
-                let idx = i + 1;
-                let store_op = closure_store_op_for_type_wat(&ret_params[i]);
-                let release_arg = should_release_set_rhs(arg, ctx.lambda_bindings);
-                if store_op != "$closure_set" {
-                    if release_arg {
-                        out.push(
-                            format!(
-                                "local.get {}\ni32.const {}\n{}\nlocal.tee {}\ncall {}\ndrop\nlocal.get {}\ncall {}\ndrop",
-                                clo_local,
-                                idx,
-                                av,
-                                tmp_local,
-                                store_op,
-                                tmp_local,
-                                rc_release_for_opt_type(arg.typ.as_ref())
-                            )
-                        );
-                    } else {
-                        out.push(format!(
-                            "local.get {}\ni32.const {}\n{}\ncall {}\ndrop",
-                            clo_local, idx, av, store_op
-                        ));
-                    }
-                } else {
-                    out.push(format!(
-                        "local.get {}\ni32.const {}\n{}\ncall $closure_set\ndrop",
-                        clo_local, idx, av
-                    ));
-                }
-            }
+            emit_partial_arguments(&mut out, args, &ret_params, ctx)?;
             out.push(format!("local.get {}", clo_local));
             return Ok(out.join("\n"));
         }
         if !ret_params.is_empty() && args.len() > ret_params.len() {
             let (initial_args, rest_args) = args.split_at(ret_params.len());
-            let mut out = vec![format!("call ${}", ident(op))];
+            let mut out = vec![callee];
             for arg in initial_args {
                 out.push(compile_expr(arg, ctx)?);
             }
@@ -16646,7 +16812,7 @@ fn compile_call(node: &TypedExpression, op: &str, ctx: &Ctx<'_>) -> Result<Strin
             }
             return Ok(out.join("\n"));
         }
-        let mut out = vec![format!("call ${}", ident(op))];
+        let mut out = vec![callee];
         for arg in args {
             out.push(compile_expr(arg, ctx)?);
         }
@@ -16657,7 +16823,14 @@ fn compile_call(node: &TypedExpression, op: &str, ctx: &Ctx<'_>) -> Result<Strin
     if !unit_arity_elided && args.len() < params.len() {
         let total = params.len();
         let provided = args.len();
-        let helper_name = format!("__partial_dyn_{}_{}", total, provided);
+        let helper_name = partial_helper_name(
+            total,
+            provided,
+            node.children[0]
+                .typ
+                .as_ref()
+                .is_some_and(|head| partial_result_managed(head, total)),
+        );
         let helper_id = *ctx
             .fn_ids
             .get(&helper_name)
@@ -16673,7 +16846,6 @@ fn compile_call(node: &TypedExpression, op: &str, ctx: &Ctx<'_>) -> Result<Strin
             ));
         };
         let clo_local = ctx.tmp_i32;
-        let tmp_local = ctx.tmp_i32 + 1;
         let mut out = Vec::new();
         out.push(format!(
             "i32.const {}\ni32.const {}\ncall $closure_new\nlocal.set {}",
@@ -16685,64 +16857,19 @@ fn compile_call(node: &TypedExpression, op: &str, ctx: &Ctx<'_>) -> Result<Strin
             "local.get {}\ni32.const 0\n{}\ncall $closure_set_fun\ndrop",
             clo_local, fn_ptr
         ));
-        for (i, arg) in args.iter().enumerate() {
-            let nested_ctx = Ctx {
-                fn_sigs: ctx.fn_sigs,
-                fn_ids: ctx.fn_ids,
-                extern_names: ctx.extern_names,
-                lambda_ids: ctx.lambda_ids,
-                closure_defs: ctx.closure_defs,
-                lambda_bindings: ctx.lambda_bindings,
-                current_function: ctx.current_function,
-                locals: ctx.locals.clone(),
-                local_types: ctx.local_types.clone(),
-                materialized_scalar_local_slots: ctx.materialized_scalar_local_slots.clone(),
-                hoisted_scalar_vec_data_slots: ctx.hoisted_scalar_vec_data_slots.clone(),
-                proven_scalar_vec_min_lengths: ctx.proven_scalar_vec_min_lengths.clone(),
-                definitely_materialized_top_level_scalar_names: ctx
-                    .definitely_materialized_top_level_scalar_names,
-                proven_scalar_index_loads: ctx.proven_scalar_index_loads,
-                nonnegative_int_locals: ctx.nonnegative_int_locals,
-                tmp_i32: ctx.tmp_i32 + 2,
-            };
-            let av = compile_expr(arg, &nested_ctx)?;
-            let idx = i + 1;
-            let store_op = closure_store_op_for_type_wat(&params[i]);
-            let release_arg = should_release_set_rhs(arg, ctx.lambda_bindings);
-            if store_op != "$closure_set" {
-                if release_arg {
-                    out.push(
-                        format!(
-                            "local.get {}\ni32.const {}\n{}\nlocal.tee {}\ncall {}\ndrop\nlocal.get {}\ncall {}\ndrop",
-                            clo_local,
-                            idx,
-                            av,
-                            tmp_local,
-                            store_op,
-                            tmp_local,
-                            rc_release_for_opt_type(arg.typ.as_ref())
-                        )
-                    );
-                } else {
-                    out.push(format!(
-                        "local.get {}\ni32.const {}\n{}\ncall {}\ndrop",
-                        clo_local, idx, av, store_op
-                    ));
-                }
-            } else {
-                out.push(format!(
-                    "local.get {}\ni32.const {}\n{}\ncall $closure_set\ndrop",
-                    clo_local, idx, av
-                ));
-            }
-        }
+        emit_partial_arguments(&mut out, args, &params, ctx)?;
         out.push(format!("local.get {}", clo_local));
         return Ok(out.join("\n"));
     }
     if args.len() > params.len() && !unit_arity_elided {
         let (initial_args, rest_args) = args.split_at(params.len());
         if ctx.extern_names.contains(op) {
-            let mut out = vec![compile_extern_direct_call(op, initial_args, &ret_ty, ctx)?];
+            let mut out = vec![compile_call_with_owned_argument_cleanup(
+                op,
+                initial_args,
+                &ret_ty,
+                ctx,
+            )?];
             for arg in rest_args {
                 out.push(compile_expr(arg, ctx)?);
                 out.push("call $apply1_i32".to_string());
@@ -16770,14 +16897,33 @@ fn compile_call(node: &TypedExpression, op: &str, ctx: &Ctx<'_>) -> Result<Strin
             )
         );
     }
-    if ctx.extern_names.contains(op) {
-        return compile_extern_direct_call(op, args, &ret_ty, ctx);
+    // A newly constructed closure retains its captures. The caller can
+    // drop fresh arguments once the factory returns, even if the closure
+    // will itself be invoked immediately.
+    if ctx.extern_names.contains(op)
+        || (matches!(ret_ty, Type::Function(_, _))
+            && !unit_arity_elided
+            && constructs_closure(node, ctx))
+    {
+        return compile_call_with_owned_argument_cleanup(op, args, &ret_ty, ctx);
     }
 
     if let Some(tag) = builtin_fn_tag(op) {
         let mut out = vec![format!("i32.const {}", tag)];
         for arg in args {
             out.push(compile_expr(arg, ctx)?);
+        }
+        // The vector retains its element. Keep the result on the stack
+        // while dropping the caller's reference to a fresh argument.
+        if op == "push!" && args.len() == 2 && should_release_set_rhs(&args[1], ctx.lambda_bindings)
+        {
+            out.push(format!("local.tee {}", ctx.tmp_i32));
+            out.push("call $apply2_i32".into());
+            out.push(emit_release_fresh_owned_temp(
+                ctx.tmp_i32,
+                args[1].typ.as_ref(),
+            ));
+            return Ok(out.join("\n"));
         }
         out.push(format!("call $apply{}_i32", args.len()));
         return Ok(out.join("\n"));
@@ -16793,7 +16939,291 @@ fn compile_call(node: &TypedExpression, op: &str, ctx: &Ctx<'_>) -> Result<Strin
     Ok(out.join("\n"))
 }
 
-fn compile_dynamic_call(node: &TypedExpression, ctx: &Ctx<'_>) -> Result<String, String> {
+// Only a saturated call to a known definition can prove that the
+// result owns its captures. A partial call or an alias needs separate
+// ownership information.
+fn exact_callee<'a>(call: &TypedExpression, ctx: &'a Ctx<'_>) -> Option<&'a TypedExpression> {
+    let Expression::Apply(items) = &call.expr else {
+        return None;
+    };
+    let Expression::Word(name) = items.first()? else {
+        return None;
+    };
+    if ctx.locals.contains_key(name) {
+        return None;
+    }
+    let lambda = ctx.lambda_bindings.get(name)?;
+    (items.len() == lambda_syntax_arity(&lambda.expr) + 1).then_some(lambda)
+}
+
+fn constructs_closure(call: &TypedExpression, ctx: &Ctx<'_>) -> bool {
+    let Some(lambda) = exact_callee(call, ctx) else {
+        return false;
+    };
+    returned_closure(lambda).is_some()
+        || factories::dispatches_to_factories(lambda, |target, arity| {
+            ctx.lambda_bindings.get(target).is_some_and(|callee| {
+                lambda_syntax_arity(&callee.expr) == arity && returned_closure(callee).is_some()
+            })
+        })
+}
+
+fn returned_closure(lambda: &TypedExpression) -> Option<&TypedExpression> {
+    let (_, mut body) = lambda_params_and_body(lambda)?;
+    while let Expression::Apply(forms) = &body.expr {
+        match forms.first()? {
+            Expression::Word(op) if op == "lambda" => return Some(body),
+            Expression::Word(op) if op == "do" || op == "block" => {
+                body = apply_child_at(body, forms.len() - 1)?;
+            }
+            _ => break,
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClosureResult {
+    Borrowed,
+    Owned,
+    Mixed,
+}
+
+// Only classify returns whose ownership follows directly from the
+// expression. An unknown callback can forward an alias to a capture.
+fn closure_result(
+    body: &TypedExpression,
+    captures: &[String],
+    params: &[String],
+) -> Option<ClosureResult> {
+    use ClosureResult::*;
+    let is_input = |name: &String| params.contains(name) || captures.contains(name);
+    match &body.expr {
+        Expression::Word(name) if is_input(name) => Some(Borrowed),
+        Expression::Apply(items) => {
+            let Expression::Word(op) = items.first()? else {
+                return None;
+            };
+            if op == "if" {
+                let yes = closure_result(apply_child_at(body, 2)?, captures, params)?;
+                let no = closure_result(apply_child_at(body, 3)?, captures, params)?;
+                return Some(if yes == no { yes } else { Mixed });
+            }
+            if is_borrowing_accessor_expr(body) {
+                let root = apply_child_at(body, 1)?;
+                return matches!(&root.expr, Expression::Word(name) if is_input(name))
+                    .then_some(Borrowed);
+            }
+            if matches!(
+                op.as_str(),
+                "vector"
+                    | "tuple"
+                    | "lambda"
+                    | "string"
+                    | "__vec_new_zeroed_i32"
+                    | "__vec_new_uninit_i32"
+                    | "__vec_new_filled_i32"
+            ) || record_constructor_type(body).is_some()
+                || enum_constructor_variant(body).is_some()
+                || record_accessor_index(body).is_some()
+            {
+                return Some(Owned);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn retain_stack_result(typ: &Type, slot: usize) -> String {
+    let retain = rc_retain_for_type(typ);
+    format!("local.tee {slot}\ncall {retain}\ndrop\nlocal.get {slot}")
+}
+
+// For a mixed conditional only the selected branch knows whether the
+// result needs a reference. Normalize it to an owner before returning.
+fn compile_mixed_closure_result(
+    node: &TypedExpression,
+    captures: &[String],
+    params: &[String],
+    ret_ty: &Type,
+    ctx: &Ctx<'_>,
+) -> Result<String, String> {
+    match closure_result(node, captures, params) {
+        Some(ClosureResult::Borrowed) => Ok(format!(
+            "{}\n{}",
+            compile_expr(node, ctx)?,
+            retain_stack_result(ret_ty, ctx.tmp_i32)
+        )),
+        Some(ClosureResult::Owned) => compile_expr(node, ctx),
+        Some(ClosureResult::Mixed) => {
+            let cond = compile_expr(&node.children[1], ctx)?;
+            let yes =
+                compile_mixed_closure_result(&node.children[2], captures, params, ret_ty, ctx)?;
+            let no =
+                compile_mixed_closure_result(&node.children[3], captures, params, ret_ty, ctx)?;
+            Ok(format!("{cond}\nif (result i32)\n{yes}\nelse\n{no}\nend"))
+        }
+        None => Err("missing ownership for closure result branch".into()),
+    }
+}
+
+fn temporary_closure_result(
+    callee: &TypedExpression,
+    arity: usize,
+    ctx: &Ctx<'_>,
+) -> Option<ClosureResult> {
+    let lambda = exact_callee(callee, ctx)
+        .and_then(returned_closure)
+        .unwrap_or(callee);
+    let (params, body) = lambda_params_and_body(lambda)?;
+    let def = ctx.closure_defs.get(&lambda.expr.to_lisp())?;
+    if arity != params.len() || def.direct_only {
+        return None;
+    }
+    closure_result(body, &def.captures, &params)
+}
+
+// The selected worker may return a capture or a new allocation. Keep
+// this lookup in the user module since closure ids are program-specific.
+fn emit_selected_result_helper(
+    lambdas: &[TypedExpression],
+    defs: &HashMap<String, ClosureDef>,
+    ids: &HashMap<String, i32>,
+    tags: &HashMap<String, i32>,
+    mut selected: HashSet<usize>,
+    partials: &[DynamicPartialHelper],
+) -> String {
+    // Heap closures and immediate function tags share the same id space.
+    // Mixed closure workers already acquire their borrowed branch.
+    // Typed partial workers normalise their leaf result before returning.
+    let mut owned: BTreeSet<_> = partials
+        .iter()
+        .filter(|h| h.own_result)
+        .filter_map(|h| ids.get(&h.name).copied())
+        .collect();
+    let mut curried = BTreeMap::<usize, BTreeMap<usize, BTreeSet<i32>>>::new();
+    for lambda in lambdas {
+        let Some((params, body)) = lambda_params_and_body(lambda) else {
+            continue;
+        };
+        let key = lambda.expr.to_lisp();
+        if lambda_params_and_body(body).is_some() {
+            if let Some(id) = defs
+                .get(&key)
+                .and_then(|def| ids.get(&def.name))
+                .or_else(|| tags.get(&key))
+            {
+                let first = params.len();
+                for total in crate::op::curried_arities(first, &body.expr) {
+                    curried
+                        .entry(total)
+                        .or_default()
+                        .entry(first)
+                        .or_default()
+                        .insert(*id);
+                }
+            }
+            continue;
+        }
+        if let Some(def) = defs.get(&key) {
+            if matches!(
+                closure_result(body, &def.captures, &params),
+                Some(ClosureResult::Owned | ClosureResult::Mixed)
+            ) {
+                if let Some(id) = ids.get(&def.name) {
+                    owned.insert(*id);
+                }
+            }
+        } else if closure_result(body, &[], &params) == Some(ClosureResult::Owned) {
+            if let Some(id) = tags.get(&key) {
+                owned.insert(*id);
+            }
+        }
+    }
+    let mut out = String::from(
+        "  (func $__selected_result (param $value i32) (param $callee i32) (result i32)\n",
+    );
+    if !owned.is_empty() {
+        out.push_str("    local.get $callee call $is_closure_ptr if\n      local.get $callee call $closure_fn local.set $callee\n    end\n");
+        for id in owned {
+            out.push_str(&format!(
+                "    local.get $callee i32.const {id} i32.eq if local.get $value return end\n"
+            ));
+        }
+    }
+    out.push_str("    local.get $value call $rc_retain drop local.get $value)\n");
+    // Generate only the requested arities and their shorter suffixes.
+    // Each stage keeps its intermediate alive until the leaf result has
+    // acquired an owner, including when it aliases an earlier capture.
+    while let Some(arity) = selected.iter().max().copied() {
+        selected.remove(&arity);
+        out.push_str(&format!(
+            "  (func $__selected_apply{arity}_i32 (param $f i32)"
+        ));
+        for i in 0..arity {
+            out.push_str(&format!(" (param $a{i} i32)"));
+        }
+        out.push_str(" (param $own i32) (result i32) (local $id i32) (local $mid i32)\n");
+        let args = |range: std::ops::Range<usize>| {
+            range
+                .map(|i| format!("local.get $a{i} "))
+                .collect::<String>()
+        };
+        if let Some(groups) = curried.get(&arity) {
+            out.push_str("    local.get $f call $is_closure_ptr if (result i32) local.get $f call $closure_fn else local.get $f end local.set $id\n");
+            for (&first, ids) in groups {
+                for (index, id) in ids.iter().enumerate() {
+                    out.push_str(&format!("    local.get $id i32.const {id} i32.eq\n"));
+                    if index > 0 {
+                        out.push_str("    i32.or\n");
+                    }
+                }
+                let rest = arity - first;
+                selected.insert(rest);
+                out.push_str(&format!(
+                    "    if
+      local.get $f {}call $apply{first}_i32 local.set $mid
+      local.get $mid {}local.get $own call $__selected_apply{rest}_i32
+      local.get $mid call $rc_release drop return
+    end\n",
+                    args(0..first),
+                    args(first..arity)
+                ));
+            }
+        }
+        out.push_str(&format!(
+            "    local.get $f {}call $apply{arity}_i32
+    local.set $mid
+    local.get $own if (result i32)
+      local.get $mid local.get $f call $__selected_result
+    else
+      local.get $mid
+    end)\n",
+            args(0..arity)
+        ));
+    }
+    out
+}
+
+fn local_callback_binding(
+    node: &TypedExpression,
+    ctx: &Ctx<'_>,
+    bindings: &HashMap<String, TypedExpression>,
+) -> bool {
+    matches!(&node.expr, Expression::Apply(items)
+        if matches!(items.first(), Some(Expression::Word(name))
+            if !bindings.contains_key(name) && matches!(ctx.local_types.get(name), Some(Type::Function(_, _)))))
+        && node.typ.as_ref().is_some_and(|t| {
+            is_managed_local_type(t) && !matches!(t, Type::Function(_, _) | Type::Var(_))
+        })
+}
+
+fn compile_dynamic_call(
+    node: &TypedExpression,
+    ctx: &Ctx<'_>,
+    owning_binding: bool,
+) -> Result<String, String> {
     let f_node = node
         .children
         .first()
@@ -16815,15 +17245,12 @@ fn compile_dynamic_call(node: &TypedExpression, ctx: &Ctx<'_>) -> Result<String,
         .typ
         .as_ref()
         .ok_or_else(|| "dynamic call head missing type".to_string())?;
-    let (head_params, _head_ret) = function_parts(head_ty);
-    if args.is_empty() {
-        // Zero-arg invocation of a function value (e.g. local thunk).
-        return Ok(format!("{f}\ncall $apply0_i32"));
-    }
-    if !head_params.is_empty() && args.len() < head_params.len() {
+    let head_params = callable_parameters(head_ty);
+    if !args.is_empty() && args.len() < head_params.len() {
         let total = head_params.len();
         let provided = args.len();
-        let helper_name = format!("__partial_dyn_{}_{}", total, provided);
+        let helper_name =
+            partial_helper_name(total, provided, partial_result_managed(head_ty, total));
         let helper_id = *ctx
             .fn_ids
             .get(&helper_name)
@@ -16837,82 +17264,85 @@ fn compile_dynamic_call(node: &TypedExpression, ctx: &Ctx<'_>) -> Result<String,
             1 + provided,
             clo_local
         ));
-        out.push(format!(
-            "local.get {}\ni32.const 0\n{}\ncall $closure_set_fun\ndrop",
-            clo_local, f
-        ));
-        for (i, arg) in args.iter().enumerate() {
-            let nested_ctx = Ctx {
-                fn_sigs: ctx.fn_sigs,
-                fn_ids: ctx.fn_ids,
-                extern_names: ctx.extern_names,
-                lambda_ids: ctx.lambda_ids,
-                closure_defs: ctx.closure_defs,
-                lambda_bindings: ctx.lambda_bindings,
-                current_function: ctx.current_function,
-                locals: ctx.locals.clone(),
-                local_types: ctx.local_types.clone(),
-                materialized_scalar_local_slots: ctx.materialized_scalar_local_slots.clone(),
-                hoisted_scalar_vec_data_slots: ctx.hoisted_scalar_vec_data_slots.clone(),
-                proven_scalar_vec_min_lengths: ctx.proven_scalar_vec_min_lengths.clone(),
-                definitely_materialized_top_level_scalar_names: ctx
-                    .definitely_materialized_top_level_scalar_names,
-                proven_scalar_index_loads: ctx.proven_scalar_index_loads,
-                nonnegative_int_locals: ctx.nonnegative_int_locals,
-                tmp_i32: ctx.tmp_i32 + 2,
-            };
-            let av = compile_expr(arg, &nested_ctx)?;
-            let idx = i + 1;
-            let store_op = closure_store_op_for_type_wat(&head_params[i]);
-            let release_arg = should_release_set_rhs(arg, ctx.lambda_bindings);
-            if store_op != "$closure_set" {
-                if release_arg {
-                    out.push(
-                        format!(
-                            "local.get {}\ni32.const {}\n{}\nlocal.tee {}\ncall {}\ndrop\nlocal.get {}\ncall {}\ndrop",
-                            clo_local,
-                            idx,
-                            av,
-                            tmp_local,
-                            store_op,
-                            tmp_local,
-                            rc_release_for_opt_type(arg.typ.as_ref())
-                        )
-                    );
-                } else {
-                    out.push(format!(
-                        "local.get {}\ni32.const {}\n{}\ncall {}\ndrop",
-                        clo_local, idx, av, store_op
-                    ));
-                }
-            } else {
-                out.push(format!(
-                    "local.get {}\ni32.const {}\n{}\ncall $closure_set\ndrop",
-                    clo_local, idx, av
-                ));
-            }
+        // The environment retains the callable. Drop a temporary owner's
+        // reference only after the store, leaving borrowed lookups intact.
+        out.push(format!("local.get {clo_local}\ni32.const 0\n{f}\nlocal.tee {tmp_local}\ncall $closure_set_fun\ndrop"));
+        if should_release_set_rhs(f_node, ctx.lambda_bindings) {
+            out.push(format!("local.get {tmp_local}\ncall $rc_release\ndrop"));
         }
+        emit_partial_arguments(&mut out, args, &head_params, ctx)?;
         out.push(format!("local.get {}", clo_local));
         return Ok(out.join("\n"));
     }
-    if !head_params.is_empty() && args.len() > head_params.len() {
-        let (initial_args, rest_args) = args.split_at(head_params.len());
-        let mut out = vec![f];
-        for arg in initial_args {
-            out.push(compile_expr(arg, ctx)?);
-        }
-        out.push(format!("call $apply{}_i32", initial_args.len()));
-        for arg in rest_args {
-            out.push(compile_expr(arg, ctx)?);
-            out.push("call $apply1_i32".to_string());
-        }
-        return Ok(out.join("\n"));
-    }
+    // Keep the environment alive if ownership of a managed result is
+    // unknown. An indirect factory can itself return a borrowed callable.
+    let ownership = if node.typ.as_ref().is_some_and(is_managed_local_type) {
+        temporary_closure_result(f_node, args.len(), ctx)
+    } else {
+        Some(ClosureResult::Owned)
+    };
+    let selected = ownership.is_none()
+        && (owning_binding
+            || (matches!(&f_node.expr, Expression::Apply(_))
+                && node
+                    .typ
+                    .as_ref()
+                    .is_some_and(|t| !matches!(t, Type::Function(_, _) | Type::Var(_)))));
+    let release_callee = matches!(&f_node.expr, Expression::Apply(items)
+        if matches!(items.first(), Some(Expression::Word(_))))
+        && (ownership.is_some() || selected)
+        && should_release_set_rhs(f_node, ctx.lambda_bindings);
     let mut out = vec![f];
-    for arg in args {
-        out.push(compile_expr(arg, ctx)?);
+    let slot = ctx.tmp_i32;
+    let nested;
+    let arg_ctx = if release_callee || selected {
+        // Nested argument evaluation must not overwrite the callable.
+        out.push(format!("local.tee {slot}"));
+        nested = Ctx {
+            tmp_i32: slot + 1,
+            ..ctx.clone()
+        };
+        &nested
+    } else {
+        ctx
+    };
+    let arity = if head_params.is_empty() {
+        args.len()
+    } else {
+        head_params.len().min(args.len())
+    };
+    let (initial, rest) = args.split_at(arity);
+    for arg in initial {
+        out.push(compile_expr(arg, arg_ctx)?);
     }
-    out.push(format!("call $apply{}_i32", args.len()));
+    // Scalar leaves need the same staged dispatch without any retain.
+    let scalar = node
+        .typ
+        .as_ref()
+        .is_some_and(|ty| !is_managed_local_type(ty));
+    let selected_chain = (selected || scalar) && arity >= 2 && rest.is_empty();
+    if selected_chain {
+        out.push(format!(
+            "i32.const {}\ncall $__selected_apply{arity}_i32",
+            i32::from(selected)
+        ));
+    } else {
+        out.push(format!("call $apply{arity}_i32"));
+    }
+    for arg in rest {
+        out.push(compile_expr(arg, arg_ctx)?);
+        out.push("call $apply1_i32".to_string());
+    }
+    if selected && !selected_chain {
+        out.push(format!("local.get {slot}\ncall $__selected_result"));
+    }
+    if release_callee {
+        if let (Some(ClosureResult::Borrowed), Some(typ)) = (ownership, node.typ.as_ref()) {
+            out.push(retain_stack_result(typ, slot + 1));
+        }
+        // Leave the call result on the operand stack during cleanup.
+        out.push(format!("local.get {slot}\ncall $rc_release\ndrop"));
+    }
     Ok(out.join("\n"))
 }
 
@@ -16959,7 +17389,7 @@ fn compile_capture_value(cap: &str, ctx: &Ctx<'_>) -> Result<(String, &'static s
     } else if cap == "ARGV" {
         Ok(("call $__argv_get".to_string(), "$closure_set_ref"))
     } else if let Some((ps, ret)) = ctx.fn_sigs.get(cap) {
-        if ps.is_empty() {
+        if ps.is_empty() && !ctx.fn_ids.contains_key(cap) {
             Ok((
                 format!("call ${}", ident(cap)),
                 if is_managed_local_type(ret) {
@@ -17085,7 +17515,7 @@ fn compile_expr(node: &TypedExpression, ctx: &Ctx<'_>) -> Result<String, String>
                     // `(let clear empty!)` does.
                     Ok(format!("i32.const {}", tag))
                 } else if let Some((params, _ret)) = ctx.fn_sigs.get(w) {
-                    if params.is_empty() {
+                    if params.is_empty() && !ctx.fn_ids.contains_key(w) {
                         Ok(format!("call ${}", ident(w)))
                     } else if let Some(id) = ctx.fn_ids.get(w) {
                         Ok(format!("i32.const {}", id))
@@ -17129,7 +17559,7 @@ fn compile_expr(node: &TypedExpression, ctx: &Ctx<'_>) -> Result<String, String>
                             {
                                 Ok(call)
                             } else {
-                                compile_dynamic_call(node, ctx)
+                                compile_dynamic_call(node, ctx, false)
                             }
                         }
                         // Cast forms are compiler primitives.  The standard
@@ -17243,12 +17673,19 @@ fn compile_expr(node: &TypedExpression, ctx: &Ctx<'_>) -> Result<String, String>
                             compile_trusted_typed_vector_literal(op_full, node, ctx)
                         }
                         "length" => {
-                            let a = compile_expr(
-                                node.children
-                                    .get(1)
-                                    .ok_or_else(|| "length missing arg".to_string())?,
-                                ctx,
-                            )?;
+                            let input = node
+                                .children
+                                .get(1)
+                                .ok_or_else(|| "length missing arg".to_string())?;
+                            let a = compile_expr(input, ctx)?;
+                            if should_release_set_rhs(input, ctx.lambda_bindings) {
+                                // Keep the length on the stack while dropping the temporary.
+                                return Ok(format!(
+                                    "{a}\nlocal.tee {}\ni32.load\n{}",
+                                    ctx.tmp_i32,
+                                    emit_release_fresh_owned_temp(ctx.tmp_i32, input.typ.as_ref())
+                                ));
+                            }
                             // `$vec_len` is exactly `local.get $ptr; i32.load`.
                             // Keeping this load inline matters in append-heavy code:
                             // `push!` is lowered through `(length xs)`, so a
@@ -17350,13 +17787,13 @@ fn compile_expr(node: &TypedExpression, ctx: &Ctx<'_>) -> Result<String, String>
                             .map(|arity| node.children.len().saturating_sub(1) != arity)
                             .unwrap_or(false) =>
                         {
-                            compile_dynamic_call(node, ctx)
+                            compile_dynamic_call(node, ctx, false)
                         }
                         op if is_special_word(op) => emit_builtin(op, node, ctx),
                         _ => compile_call(node, op_full, ctx),
                     }
                 }
-                _ => compile_dynamic_call(node, ctx),
+                _ => compile_dynamic_call(node, ctx, false),
             }
         }
     }
@@ -17530,8 +17967,16 @@ fn non_owning_borrowed_local_names(
             .typ
             .as_ref()
             .is_some_and(|typ| is_managed_local_type(typ) && !matches!(typ, Type::Var(_)));
-        let projection_from_live_root = projection_root_name(&rhs.expr)
-            .is_some_and(|root| live_roots.contains(root) && root != name);
+        // Replacing a vector slot can release its old value before the
+        // projected local's last use. Keep an owning reference in that case.
+        let projection_from_live_root = projection_root_name(&rhs.expr).is_some_and(|root| {
+            live_roots.contains(root)
+                && root != name
+                // A mutation can reach the root through a different binding,
+                // including an alias returned by a call or a branch.
+                && !body.effect.contains(EffectFlags::MUTATE)
+                && !body.effect.contains(EffectFlags::UNKNOWN_CALL)
+        });
         if concrete_managed
             && projection_from_live_root
             && !expr_returns_name(&body.expr, name)
@@ -17614,7 +18059,7 @@ fn is_borrowed_projection_local(name: &str, ctx: &Ctx<'_>) -> bool {
         .contains_key(&format!("__borrowed_projection::{name}"))
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum CallSpecialization {
     Unique(Vec<Type>, Type),
     Conflicting,
@@ -17676,9 +18121,9 @@ fn collect_call_specializations(
     // or partial application. Its inferred type is the only sound information
     // we have in that case, so keep the existing conservative accounting.
     if let Expression::Word(name) = &node.expr {
-        if top_defs.contains_key(name) {
+        if let Some(def) = top_defs.get(name) {
             if let Some(typ @ Type::Function(_, _)) = node.typ.as_ref() {
-                let (params, ret) = function_parts(typ);
+                let (params, ret) = lambda_parts(typ, lambda_syntax_arity(&def.expr));
                 record_call_specialization(name, params, ret, out);
             }
         }
@@ -17688,30 +18133,84 @@ fn collect_call_specializations(
     }
 }
 
-fn collect_dynamic_partial_specs(
-    node: &TypedExpression,
-    top_def_names: &HashSet<String>,
-    out: &mut HashSet<(usize, usize)>,
+/// Direct-call specialization has to flow through helper bodies as well as
+/// the source program.  The standard library deliberately implements Tables
+/// in Que, so `(Table/set! 7 value table)` first specializes `Table/set!`,
+/// whose body in turn calls `Table/hash`.  Stopping at the outer call left the
+/// inner helper polymorphic and forced it to guess whether an i32 was a heap
+/// pointer at runtime.  Besides being slow, that is unsound: an ordinary Int
+/// can have the same bit pattern as a valid heap address.
+fn propagate_direct_call_specializations(
+    top_defs: &HashMap<String, TopDef>,
+    out: &mut HashMap<String, CallSpecialization>,
 ) {
-    if let Expression::Apply(items) = &node.expr {
-        if !items.is_empty() && node.children.len() >= 2 {
-            let dynamic_word_head = match &items[0] {
-                Expression::Word(w) => !is_special_word(w),
-                _ => false,
+    loop {
+        let before = out.clone();
+        for (name, specialization) in before.iter() {
+            let CallSpecialization::Unique(spec_params, spec_ret) = specialization else {
+                continue;
             };
-            if dynamic_word_head {
-                if let Some(head_ty) = node.children.first().and_then(|n| n.typ.as_ref()) {
-                    let (head_params, _head_ret) = function_parts(head_ty);
-                    let provided = node.children.len().saturating_sub(1);
-                    if provided > 0 && provided < head_params.len() {
-                        out.insert((head_params.len(), provided));
+            let Some(def) = top_defs.get(name) else {
+                continue;
+            };
+            let Expression::Apply(items) = &def.expr else {
+                continue;
+            };
+            if !matches!(items.first(), Some(Expression::Word(head)) if head == "lambda") {
+                continue;
+            }
+            let Some(declared_type) = def.node.typ.as_ref() else {
+                continue;
+            };
+            let (declared_params, declared_ret) =
+                lambda_parts(declared_type, lambda_syntax_arity(&def.expr));
+            if declared_params.len() != spec_params.len() {
+                continue;
+            }
+            let mut subst = HashMap::new();
+            for (declared, concrete) in declared_params.iter().zip(spec_params) {
+                collect_type_subst(declared, concrete, &mut subst);
+            }
+            collect_type_subst(&declared_ret, spec_ret, &mut subst);
+            let Some(body) = def.node.children.last() else {
+                continue;
+            };
+            let body = specialize_typed_expr(body, &subst);
+            collect_call_specializations(&body, top_defs, out);
+        }
+        if *out == before {
+            return;
+        }
+    }
+}
+
+fn partial_result_managed(head: &Type, total: usize) -> bool {
+    let (_, leaf) = lambda_parts(head, total);
+    is_managed_local_type(&leaf) && !matches!(leaf, Type::Var(_) | Type::Function(_, _))
+}
+
+fn partial_helper_name(total: usize, provided: usize, owned: bool) -> String {
+    let kind = if owned { "owned_" } else { "" };
+    format!("__partial_dyn_{kind}{total}_{provided}")
+}
+
+fn collect_dynamic_partial_specs(node: &TypedExpression, out: &mut HashSet<(usize, usize, bool)>) {
+    if let Expression::Apply(items) = &node.expr {
+        if !matches!(items.first(), Some(Expression::Word(w)) if is_special_word(w)) {
+            if let Some(head_ty) = node.children.first().and_then(|n| n.typ.as_ref()) {
+                let total = callable_parameters(head_ty).len();
+                let provided = node.children.len().saturating_sub(1);
+                if provided > 0 && provided < total {
+                    out.insert((total, provided, false));
+                    if partial_result_managed(head_ty, total) {
+                        out.insert((total, provided, true));
                     }
                 }
             }
         }
     }
     for ch in &node.children {
-        collect_dynamic_partial_specs(ch, top_def_names, out);
+        collect_dynamic_partial_specs(ch, out);
     }
 }
 
@@ -17972,7 +18471,7 @@ fn compile_lambda_func(
                 lambda_node
                     .typ
                     .as_ref()
-                    .map(function_parts)
+                    .map(|typ| lambda_parts(typ, body_idx - 1))
                     .and_then(|(ps, _)| ps.get(i).cloned())
                     .ok_or_else(|| format!("Missing param type for '{}' arg {}", name, i))?
             };
@@ -17987,13 +18486,13 @@ fn compile_lambda_func(
         lambda_node
             .typ
             .as_ref()
-            .map(function_parts)
+            .map(|typ| lambda_parts(typ, body_idx - 1))
             .map(|(_, ret)| ret)
             .ok_or_else(|| format!("Missing lambda return type for '{}'", name))?
     };
     let mut subst = HashMap::new();
     if let Some(decl_fn_ty) = lambda_node.typ.as_ref() {
-        let (decl_ps, decl_ret) = function_parts(decl_fn_ty);
+        let (decl_ps, decl_ret) = lambda_parts(decl_fn_ty, params.len());
         for ((_, spec_t), decl_t) in params.iter().zip(decl_ps.iter()) {
             collect_type_subst(decl_t, spec_t, &mut subst);
         }
@@ -18326,9 +18825,10 @@ fn compile_lambda_func(
     out.push_str(&format!("    {}\n", body_code.replace('\n', "\n    ")));
     out.push_str(&format!("    local.set {}\n", ret_slot));
     if ret_is_ref
-        && returns_projected_ref_from_managed_local(
-            &body_node.expr,
+        && returns_borrow_from_managed_local(
+            body_node,
             &managed_ref_slot_names(&ctx.locals, &ref_slots),
+            lambda_bindings,
         )
     {
         out.push_str(&format!("    local.get {}\n", ret_slot));
@@ -18469,9 +18969,20 @@ fn compile_closure_func(
         nonnegative_int_locals: &empty_nonnegative_int_locals,
         tmp_i32,
     };
-    let body_code =
-        compile_expr(body_node, &ctx).map_err(|e| format!("in closure '{}': {}", name, e))?;
     let ret_is_ref = is_managed_local_type(&ret_ty);
+    let user_params = params
+        .iter()
+        .skip(captures.len())
+        .map(|(name, _)| name.clone())
+        .collect::<Vec<_>>();
+    let body_code = if ret_is_ref
+        && closure_result(body_node, captures, &user_params) == Some(ClosureResult::Mixed)
+    {
+        compile_mixed_closure_result(body_node, captures, &user_params, &ret_ty, &ctx)
+    } else {
+        compile_expr(body_node, &ctx)
+    }
+    .map_err(|e| format!("in closure '{}': {}", name, e))?;
     let mut cleanup_local_defs = Vec::new();
     collect_current_scope_let_locals(body_node, &mut cleanup_local_defs);
     let mut ref_slots: Vec<ManagedRefSlot> = Vec::new();
@@ -18501,9 +19012,10 @@ fn compile_closure_func(
     out.push_str(&format!("    {}\n", body_code.replace('\n', "\n    ")));
     out.push_str(&format!("    local.set {}\n", ret_slot));
     if ret_is_ref
-        && returns_projected_ref_from_managed_local(
-            &body_node.expr,
+        && returns_borrow_from_managed_local(
+            body_node,
             &managed_ref_slot_names(&ctx.locals, &ref_slots),
+            lambda_bindings,
         )
     {
         out.push_str(&format!("    local.get {}\n", ret_slot));
@@ -18555,6 +19067,16 @@ fn emit_release_unique_refs_except(
             out.push_str("    end\n");
         }
         for prev in ref_slots.iter().take(i) {
+            // Two owning callable locals each retain the closure. A move
+            // clears the source slot. With no outgoing owners, both live
+            // slots must be released even when their pointers compare equal.
+            if except_slots.is_empty()
+                && reference.kind == RcKind::Callable
+                && prev.kind == RcKind::Callable
+                && reference.slot != prev.slot
+            {
+                continue;
+            }
             out.push_str(&format!("    local.get {}\n", scratch_slot));
             out.push_str("    if\n");
             out.push_str(&format!("      local.get {}\n", slot));
@@ -18590,39 +19112,43 @@ fn managed_ref_slot_names(
         .collect()
 }
 
-fn returns_projected_ref_from_managed_local(
-    expr: &Expression,
+fn returns_borrow_from_managed_local(
+    node: &TypedExpression,
     managed_names: &HashSet<String>,
+    lambda_bindings: &HashMap<String, TypedExpression>,
 ) -> bool {
-    let Expression::Apply(items) = expr else {
+    let Expression::Apply(items) = &node.expr else {
         return false;
     };
     let Some(Expression::Word(head)) = items.first() else {
         return false;
     };
+    let borrowed_child = |index| {
+        apply_child_at(node, index).is_some_and(|child| {
+            returns_borrow_from_managed_local(child, managed_names, lambda_bindings)
+        })
+    };
     match head.as_str() {
-        "do" | "block" => items
-            .last()
-            .map(|last| returns_projected_ref_from_managed_local(last, managed_names))
-            .unwrap_or(false),
-        "if" => items
-            .iter()
-            .skip(2)
-            .any(|branch| returns_projected_ref_from_managed_local(branch, managed_names)),
-        "cond" => items
-            .iter()
-            .skip(1)
-            .step_by(2)
-            .any(|branch| returns_projected_ref_from_managed_local(branch, managed_names)),
-        "car" | "cdr" | "fst" | "snd" => items
+        "do" | "block" => borrowed_child(items.len() - 1),
+        "if" => (2..items.len()).any(borrowed_child),
+        "cond" => (1..items.len()).step_by(2).any(borrowed_child),
+        "car" | "cdr" | "fst" | "snd" | "get" => items
             .get(1)
-            .map(|target| expr_reads_from_managed_local(target, managed_names))
-            .unwrap_or(false),
-        "get" => items
-            .get(1)
-            .map(|target| expr_reads_from_managed_local(target, managed_names))
-            .unwrap_or(false),
-        _ => false,
+            .is_some_and(|target| expr_reads_from_managed_local(target, managed_names)),
+        // The callee may forward a projection without taking ownership.
+        // Fresh results already carry their own reference.
+        _ if managed_names.contains(head) => true,
+        _ => {
+            let Some((params, body)) = lambda_bindings.get(head).and_then(lambda_params_and_body)
+            else {
+                return false;
+            };
+            if let Some(origins) = recursive_passthrough_param_origins(&body.expr, head, &params) {
+                return origins.into_iter().any(|index| borrowed_child(index + 1));
+            }
+            (1..items.len()).any(borrowed_child)
+                && is_borrowed_managed_rhs_expr(node, lambda_bindings)
+        }
     }
 }
 
@@ -18871,7 +19397,7 @@ fn compile_partial_helper_func(
     Ok(out)
 }
 
-fn compile_dynamic_partial_helper_func(h: &DynamicPartialHelper) -> String {
+fn compile_dynamic_partial_helper_func(h: &DynamicPartialHelper, curried: bool) -> String {
     let mut out = String::new();
     out.push_str(&format!("  (func ${}", ident(&h.name)));
     for _ in 0..1 + h.total_arity {
@@ -18882,7 +19408,15 @@ fn compile_dynamic_partial_helper_func(h: &DynamicPartialHelper) -> String {
     for i in 1..=h.total_arity {
         out.push_str(&format!("    local.get {}\n", i));
     }
-    out.push_str(&format!("    call $apply{}_i32\n", h.total_arity));
+    if h.own_result || curried {
+        out.push_str(&format!(
+            "    i32.const {}\n    call $__selected_apply{}_i32\n",
+            i32::from(h.own_result),
+            h.total_arity
+        ));
+    } else {
+        out.push_str(&format!("    call $apply{}_i32\n", h.total_arity));
+    }
     out.push_str("  )\n");
     out
 }
@@ -18891,6 +19425,7 @@ fn compile_program_to_wat_build_typed_with_opts(
     typed_ast: &TypedExpression,
     enable_optimizer: bool,
     requested_exports: &[String],
+    debug_rc: bool,
 ) -> Result<WatBuildOutput, String> {
     // Validate devirtualization mode early so invalid env values fail deterministically.
     let _ = devirtualize_mode_from_env()?;
@@ -18900,19 +19435,16 @@ fn compile_program_to_wat_build_typed_with_opts(
     // carried a captured closure, so validating only the optimized tree can
     // accidentally turn a definite rejection into a leaking program.
     validate_rc_cycles_typed(typed_ast)?;
-    let optimized_typed_ast = if enable_optimizer {
-        Some(crate::op::optimize_typed_ast(typed_ast))
-    } else {
-        None
-    };
-    let source_typed_ast = optimized_typed_ast.as_ref().unwrap_or(typed_ast);
+    let enable_optimizer = enable_optimizer && !crate::op::optimizations_disabled();
+    let source_typed_ast = &crate::op::prepare_for_codegen(typed_ast, enable_optimizer);
     // The analyzer and lowerer inspect the exact same optimized tree. Proven
     // facts may remove debug checks; unknown or conflicting occurrences keep
     // the conservative runtime guard.
     let _static_proof_guard = (parse_env_bool_like("QUE_OPT_PROOF_CODEGEN", false)
         || parse_env_bool_like("QUEC_DEBUG_ANALYSIS", false))
     .then(|| StaticProofFactsGuard::install(source_typed_ast));
-    let lowered_typed_ast = lower_data_last_core_forms(source_typed_ast);
+    let mut lowered_typed_ast = lower_data_last_core_forms(source_typed_ast);
+    factories::lower(&mut lowered_typed_ast);
     let typed_ast = &lowered_typed_ast;
     validate_no_rc_cycles(typed_ast)?;
 
@@ -19134,13 +19666,12 @@ fn compile_program_to_wat_build_typed_with_opts(
 
     let mut fn_sigs: HashMap<String, (Vec<Type>, Type)> = HashMap::new();
     let mut top_level_lambda_key_to_name: HashMap<String, String> = HashMap::new();
-    let mut top_def_names: HashSet<String> = top_defs.keys().cloned().collect();
-    top_def_names.extend(used_extern_defs.keys().cloned());
-    let mut dynamic_partial_specs: HashSet<(usize, usize)> = HashSet::new();
-    collect_dynamic_partial_specs(typed_ast, &top_def_names, &mut dynamic_partial_specs);
+    let mut dynamic_partial_specs = HashSet::new();
+    collect_dynamic_partial_specs(typed_ast, &mut dynamic_partial_specs);
     let mut call_specs: HashMap<String, CallSpecialization> = HashMap::new();
     if enable_optimizer {
         collect_call_specializations(typed_ast, &top_defs, &mut call_specs);
+        propagate_direct_call_specializations(&top_defs, &mut call_specs);
     }
     for (name, def) in &top_defs {
         let is_lambda_def = matches!(
@@ -19154,13 +19685,7 @@ fn compile_program_to_wat_build_typed_with_opts(
                 .typ
                 .as_ref()
                 .ok_or_else(|| format!("Missing type for def '{}'", name))?;
-            let (mut decl_ps, decl_ret) = function_parts(t);
-            let syn_arity = lambda_syntax_arity(&def.expr);
-            if syn_arity == 0 && decl_ps.len() == 1 && matches!(decl_ps[0], Type::Unit) {
-                decl_ps.clear();
-            } else if decl_ps.len() >= syn_arity {
-                decl_ps.truncate(syn_arity);
-            }
+            let (decl_ps, decl_ret) = lambda_parts(t, lambda_syntax_arity(&def.expr));
             match call_specs.get(name) {
                 Some(CallSpecialization::Unique(spec_ps, spec_ret))
                     if spec_ps.len() == decl_ps.len() =>
@@ -19281,6 +19806,23 @@ fn compile_program_to_wat_build_typed_with_opts(
     let unique_main_lambda_keys = collect_unique_main_lambda_keys(&main_node, &lambda_nodes);
     let mut lambda_bindings: HashMap<String, TypedExpression> = HashMap::new();
     collect_top_level_lambda_bindings(&top_defs, &mut lambda_bindings);
+    // Ownership analysis must see the same function-valued return type
+    // as the emitted worker. A generic selector can otherwise look like
+    // a borrowed identity even though its specialised branches retain.
+    for (name, lambda) in &mut lambda_bindings {
+        let Some((params, result @ Type::Function(_, _))) = fn_sigs.get(name) else {
+            continue;
+        };
+        let Some(declared) = lambda.typ.as_ref() else {
+            continue;
+        };
+        let (_, ret) = lambda_parts(declared, params.len());
+        let mut subst = HashMap::new();
+        collect_type_subst(&ret, result, &mut subst);
+        if !subst.is_empty() {
+            *lambda = specialize_typed_expr(lambda, &subst);
+        }
+    }
     let direct_main_lambda_candidates = if devirtualize_mode_from_env()? == DevirtualizeMode::Off {
         HashMap::new()
     } else {
@@ -19327,26 +19869,14 @@ fn compile_program_to_wat_build_typed_with_opts(
             next_lambda_idx += 1;
             lambda_names.insert(key.clone(), name.clone());
             if let Some(t) = node.typ.as_ref() {
-                let (mut ps, ret) = function_parts(t);
-                let syn_arity = lambda_syntax_arity(&node.expr);
-                if syn_arity == 0 && ps.len() == 1 && matches!(ps[0], Type::Unit) {
-                    ps.clear();
-                } else if ps.len() >= syn_arity {
-                    ps.truncate(syn_arity);
-                }
+                let (ps, ret) = lambda_parts(t, lambda_syntax_arity(&node.expr));
                 fn_sigs.insert(name.clone(), (ps, ret));
             }
         } else {
             let name = format!("__closure_lambda{}", next_closure_idx);
             next_closure_idx += 1;
             if let Some(t) = node.typ.as_ref() {
-                let (mut ps, ret) = function_parts(t);
-                let syn_arity = lambda_syntax_arity(&node.expr);
-                if syn_arity == 0 && ps.len() == 1 && matches!(ps[0], Type::Unit) {
-                    ps.clear();
-                } else if ps.len() >= syn_arity {
-                    ps.truncate(syn_arity);
-                }
+                let (ps, ret) = lambda_parts(t, lambda_syntax_arity(&node.expr));
                 let direct_only = direct_main_lambdas
                     .values()
                     .any(|candidate| candidate.expr.to_lisp() == key);
@@ -19393,7 +19923,7 @@ fn compile_program_to_wat_build_typed_with_opts(
     // Ensure those dynamic helper functions are always available.
     for (_name, (ps, ret)) in &fn_sigs {
         if ps.len() > 1 && ps.iter().all(is_i32ish_type) && is_i32ish_type(ret) {
-            dynamic_partial_specs.insert((ps.len(), 1));
+            dynamic_partial_specs.insert((ps.len(), 1, false));
         }
     }
     for tag in [
@@ -19402,15 +19932,15 @@ fn compile_program_to_wat_build_typed_with_opts(
     ] {
         if let Some(arity) = builtin_tag_arity(tag) {
             if arity > 1 {
-                dynamic_partial_specs.insert((arity, 1));
+                dynamic_partial_specs.insert((arity, 1, false));
             }
         }
     }
 
     let mut dynamic_partial_specs_sorted = dynamic_partial_specs.into_iter().collect::<Vec<_>>();
     dynamic_partial_specs_sorted.sort_unstable();
-    for (total, provided) in dynamic_partial_specs_sorted {
-        let name = format!("__partial_dyn_{}_{}", total, provided);
+    for (total, provided, own_result) in dynamic_partial_specs_sorted {
+        let name = partial_helper_name(total, provided, own_result);
         if fn_sigs.contains_key(&name) {
             continue;
         }
@@ -19426,7 +19956,7 @@ fn compile_program_to_wat_build_typed_with_opts(
         let captures = (0..cap_count)
             .map(|i| format!("__cap{}", i))
             .collect::<Vec<_>>();
-        let key = format!("__partial_dyn_key_{}_{}", total, provided);
+        let key = format!("__partial_dyn_key_{total}_{provided}_{own_result}");
         closure_defs.insert(
             key.clone(),
             ClosureDef {
@@ -19439,6 +19969,7 @@ fn compile_program_to_wat_build_typed_with_opts(
             },
         );
         dynamic_partial_helpers.push(DynamicPartialHelper {
+            own_result,
             name,
             total_arity: total,
         });
@@ -19493,7 +20024,14 @@ fn compile_program_to_wat_build_typed_with_opts(
     let mut fn_ids: HashMap<String, i32> = HashMap::new();
     let mut next_fn_id = 100i32;
     for (name, (ps, _ret)) in &fn_sigs {
-        if !ps.is_empty() {
+        // A nullary lambda is callable even when captured by another
+        // closure. Zero-argument getters for top-level values are not.
+        let nullary_lambda = ps.is_empty()
+            && top_defs.get(name).is_some_and(|def| {
+                matches!(&def.expr, Expression::Apply(items)
+                if matches!(items.first(), Some(Expression::Word(op)) if op == "lambda"))
+            });
+        if !ps.is_empty() || nullary_lambda {
             fn_ids.insert(name.clone(), next_fn_id);
             next_fn_id += 1;
         }
@@ -19605,8 +20143,19 @@ fn compile_program_to_wat_build_typed_with_opts(
             &lambda_bindings,
         )?);
     }
+    // The runtime also supplies fallback partials for ordinary builtins.
+    // Only route scalar calls through staged dispatch when a matching
+    // chain of lambdas exists in this program.
+    let curried_totals: HashSet<_> = lambda_nodes
+        .iter()
+        .filter_map(lambda_params_and_body)
+        .flat_map(|(params, body)| crate::op::curried_arities(params.len(), &body.expr))
+        .collect();
     for h in &dynamic_partial_helpers {
-        emitted_funcs.push(compile_dynamic_partial_helper_func(h));
+        emitted_funcs.push(compile_dynamic_partial_helper_func(
+            h,
+            curried_totals.contains(&h.total_arity),
+        ));
     }
     for h in &partial_helpers {
         let helper_id = fn_ids
@@ -19778,8 +20327,15 @@ fn compile_program_to_wat_build_typed_with_opts(
     ));
     main_func.push_str("  )\n");
     if wasi_codegen {
+        let report = if debug_rc {
+            "\n    call $__rc_report"
+        } else {
+            ""
+        };
         if wasi_no_result {
-            main_func.push_str("  (func (export \"_start\")\n    call $__que_main\n    drop)\n");
+            main_func.push_str(&format!(
+                "  (func (export \"_start\")\n    call $__que_main\n    drop{report})\n"
+            ));
         } else {
             let render = match main_ret_ty {
                 Type::List(inner) if matches!(inner.as_ref(), Type::Char) => {
@@ -19798,7 +20354,7 @@ fn compile_program_to_wat_build_typed_with_opts(
             } else {
                 String::new()
             };
-            main_func.push_str(&format!("  (func (export \"_start\")\n    (local $value i32) (local $text i32) (local $tmp i32)\n    call $__que_main\n    local.set $value\n    i32.const 0\n    i32.const 0\n    call $vec_new_i32\n    local.set $text\n    {render}\n    {release_value}local.get $text\n    i32.const 10\n    call $vec_push_i32\n    drop\n    i32.const 1\n    local.get $text\n    call $__wasi_write_text\n    drop\n    local.get $text\n    call $rc_release_vec\n    drop)\n"));
+            main_func.push_str(&format!("  (func (export \"_start\")\n    (local $value i32) (local $text i32) (local $tmp i32)\n    call $__que_main\n    local.set $value\n    i32.const 0\n    i32.const 0\n    call $vec_new_i32\n    local.set $text\n    {render}\n    {release_value}local.get $text\n    i32.const 10\n    call $vec_push_i32\n    drop\n    i32.const 1\n    local.get $text\n    call $__wasi_write_text\n    drop\n    local.get $text\n    call $rc_release_vec\n    drop{report})\n"));
         }
     }
 
@@ -19890,7 +20446,8 @@ fn compile_program_to_wat_build_typed_with_opts(
         extern_imports.push_str(&format!(" (result {})))\n", wasm_val_type(ret)?));
     }
     if wasi_host
-        && (wasi_prints_result
+        && (debug_rc
+            || wasi_prints_result
             || used_extern_defs.contains_key("print!")
             || used_extern_defs.contains_key("clear!")
             || used_extern_defs.contains_key("write!")
@@ -20102,7 +20659,31 @@ fn compile_program_to_wat_build_typed_with_opts(
         ));
     }
 
+    let mut emitted_funcs_body = String::new();
+    for func in &emitted_funcs {
+        emitted_funcs_body.push_str(func);
+    }
+    let mut selected = HashSet::new();
+    for code in [&main_func, &emitted_funcs_body] {
+        collect_call_arities(code, "call $__selected_apply", &mut selected);
+    }
+    if !selected.is_empty()
+        || main_func.contains("call $__selected_result")
+        || emitted_funcs_body.contains("call $__selected_result")
+    {
+        let helpers = emit_selected_result_helper(
+            &lambda_nodes,
+            &closure_defs,
+            &fn_ids,
+            &lambda_ids,
+            selected,
+            &dynamic_partial_helpers,
+        );
+        collect_apply_arities_from_code(&helpers, &mut apply_arities);
+        emitted_funcs_body.push_str(&helpers);
+    }
     let runtime_body = emit_vector_runtime(
+        debug_rc,
         &fn_ids,
         &fn_sigs,
         &closure_defs,
@@ -20112,10 +20693,6 @@ fn compile_program_to_wat_build_typed_with_opts(
     );
     let (generic_runtime_body, apply_runtime_body) =
         split_generic_runtime_and_apply_runtime(&runtime_body);
-    let mut emitted_funcs_body = String::new();
-    for func in &emitted_funcs {
-        emitted_funcs_body.push_str(func);
-    }
     let module_export_decls = module_exports
         .iter()
         .map(|export| {
@@ -20133,6 +20710,9 @@ fn compile_program_to_wat_build_typed_with_opts(
     monolithic_wat.push_str(&extern_imports);
     monolithic_wat.push_str(&cached_globals);
     monolithic_wat.push_str(&runtime_body);
+    if debug_rc {
+        monolithic_wat.push_str(&rc_stats::runtime());
+    }
     monolithic_wat.push_str(&emitted_funcs_body);
     monolithic_wat.push_str(&main_func);
     monolithic_wat.push_str(&module_export_decls);
@@ -20173,11 +20753,16 @@ fn compile_program_to_wat_build_typed_with_opts(
     })
 }
 
+pub(crate) fn compile_wasi_with_rc(typed: &TypedExpression) -> Result<String, String> {
+    compile_program_to_wat_build_typed_with_opts(typed, true, &[], true)
+        .map(|output| output.monolithic_wat)
+}
+
 pub fn compile_program_to_wat_typed_with_opts(
     typed_ast: &TypedExpression,
     enable_optimizer: bool,
 ) -> Result<String, String> {
-    compile_program_to_wat_build_typed_with_opts(typed_ast, enable_optimizer, &[])
+    compile_program_to_wat_build_typed_with_opts(typed_ast, enable_optimizer, &[], false)
         .map(|output| output.monolithic_wat)
 }
 
@@ -20185,7 +20770,7 @@ pub fn compile_program_to_split_wat_typed_with_opts(
     typed_ast: &TypedExpression,
     enable_optimizer: bool,
 ) -> Result<SplitWatModules, String> {
-    compile_program_to_wat_build_typed_with_opts(typed_ast, enable_optimizer, &[])
+    compile_program_to_wat_build_typed_with_opts(typed_ast, enable_optimizer, &[], false)
         .map(|output| output.split)
 }
 
@@ -20199,7 +20784,7 @@ pub fn compile_program_to_wat_typed_module_with_opts(
     exports: &[String],
     enable_optimizer: bool,
 ) -> Result<CompiledWatModule, String> {
-    compile_program_to_wat_build_typed_with_opts(typed_ast, enable_optimizer, exports).map(
+    compile_program_to_wat_build_typed_with_opts(typed_ast, enable_optimizer, exports, false).map(
         |output| CompiledWatModule {
             wat: output.monolithic_wat,
             exports: output.exports,

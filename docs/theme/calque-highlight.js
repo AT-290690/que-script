@@ -8,7 +8,7 @@
         // Keep these word-level categories aligned with the TextMate grammar
         // used by the Calque VS Code extension.
         keyword: [
-          "enum match sig extern block unless when when-not cond cons while alter mut do",
+          "enum match sig requires ensures extern block unless when when-not cond cons while alter mut do",
           "letrec let loop if lambda length as get at pop push pull swap emod not and or",
           "identity eq integer fixed boolean que string chars digits vector bigint tuple table",
           "fst snd car cdr has in-bounds apply comp matrix shell Vector String Matrix BigInt",

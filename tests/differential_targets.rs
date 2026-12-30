@@ -248,3 +248,82 @@ fn generated_programs_match_across_debug_opt_and_native_c() {
     assert_same("division-by-zero", source, &debug, &optimized, &native);
     assert_eq!(debug, Outcome::Failure(FailureKind::RuntimeTrap));
 }
+
+include!("fixtures/first_class_functions.rs");
+include!("fixtures/ownership.rs");
+
+#[test]
+fn strict_callback_diagnostics_match_the_written_call() {
+    for (callback, target) in [
+        ("square", "(map square)"),
+        ("(lambda (n) (square n))", "(square n)"),
+    ] {
+        let source =
+            format!("(let f (lambda (xs) (|> xs (filter even?) (map {callback})))) (f [2])");
+        let check = |program: &str| {
+            Command::new(env!("CARGO_BIN_EXE_que"))
+                .args(["--eval", program, "--strict-debug", "--emit", "types"])
+                .output()
+                .expect("native compiler should start")
+        };
+        let unsafe_call = check(&source);
+        let diagnostic = text(&unsafe_call.stderr);
+        let column = source.find(target).unwrap() + 1;
+        assert!(!unsafe_call.status.success());
+        assert!(
+            diagnostic.contains(&format!(":1:{column}: Int overflow")),
+            "{diagnostic}"
+        );
+        assert!(
+            diagnostic.lines().any(|line| line.trim() == target),
+            "{diagnostic}"
+        );
+
+        let guarded = check(&source.replace("even?", "(lambda (v) (*/safe? v v))"));
+        assert!(guarded.status.success(), "{}", text(&guarded.stderr));
+    }
+}
+
+#[test]
+#[ignore = "requires Wasmtime and a C compiler; run scripts/test-differential.sh"]
+fn first_class_functions_match_expected_values_across_backends() {
+    check_programs(FIRST_CLASS_FUNCTIONS);
+}
+
+#[test]
+#[ignore = "requires Wasmtime and a C compiler; run scripts/test-differential.sh"]
+fn ownership_regressions_match_across_backends() {
+    check_programs(OWNERSHIP_CASES);
+}
+
+fn check_programs(programs: &[(&str, &str, &str)]) {
+    let compiler = compiler();
+    let temp = TempDir::new("functions");
+    for &(name, program, expected) in programs {
+        let source = temp.0.join(format!("{name}.que"));
+        fs::write(&source, program).unwrap();
+        let expected = Outcome::Value(expected.to_owned());
+        for mode in ["--checked", "--opt"] {
+            assert_eq!(
+                run_wasm(&compiler, &source, mode),
+                expected,
+                "{name} {mode}"
+            );
+        }
+        let binary = temp.0.join(name);
+        let compiled = Command::new(&compiler)
+            .arg("compile-c")
+            .arg(&source)
+            .arg("--out")
+            .arg(&binary)
+            .output()
+            .expect("direct C compiler should start");
+        assert!(
+            compiled.status.success(),
+            "{name}: {}",
+            text(&compiled.stderr)
+        );
+        let result = Command::new(binary).output().expect("direct C should run");
+        assert_eq!(outcome(result), expected, "{name} direct C");
+    }
+}

@@ -1,0 +1,23 @@
+{
+  "alias-clear": "[[1]]",
+  "alias-replacement": "[[2] [1]]",
+  "capture-nullary-collision": "[7 3]",
+  "capture-nullary-scalar": "{ 7 3 }",
+  "capture-nullary-vector": "{ [7] [3] }",
+  "capture-unary-collision": "[7 3]",
+  "capture-unary-scalar": "{ 7 3 }",
+  "capture-unary-vector": "{ [7] [3] }",
+  "escape": "[1]",
+  "escape-nested": "[41 2]",
+  "factory-apply": "7",
+  "factory-layout-0": "[7]",
+  "factory-layout-1": "[7]",
+  "factory-literal-nullary": "7",
+  "factory-literal-unary": "7",
+  "factory-map": "[7]",
+  "factory-map-nullary": "7",
+  "factory-map-unary": "7",
+  "local": "7",
+  "nested-map": "[[2]]",
+  "queue": "[7]"
+}

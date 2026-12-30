@@ -60,5 +60,6 @@ cp "$runtime_dir"/* "$bundle_dir/wasm2c/runtime/"
 chmod 755 "$bundle_dir/calque-ai.mjs" "$bundle_dir/calque-ai-native.sh" "$bundle_dir/bin/wasm2c"
 
 mkdir -p "$out_dir"
+rm -f "$out_dir/calque-ai-native-linux-x86_64.zip"
 (cd "$stage_dir" && zip -q -r "$out_dir/calque-ai-native-linux-x86_64.zip" calque-ai-native-linux-x86_64)
 echo "$out_dir/calque-ai-native-linux-x86_64.zip"

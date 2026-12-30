@@ -97,13 +97,13 @@ fn help() -> &'static str {
     "que — Calque compiler, tooling, and runner
 
 Usage:
-  que <program.que> [program arguments...] [--checked|--opt|--debug] [--runtime <runtime>]
-  que run-wasi <program.que> [program arguments...] [--checked|--opt|--debug] [--runtime <runtime>]
-  que compile <program.que> [--checked|--opt|--debug] [--out <program.wasm>]
+  que <program.que> [program arguments...] [--checked|--opt|--debug|--strict-debug] [--runtime <runtime>]
+  que run-wasi <program.que> [program arguments...] [--checked|--opt|--debug|--strict-debug] [--runtime <runtime>]
+  que compile <program.que> [--checked|--opt|--debug|--strict-debug] [--out <program.wasm>]
   que compile-c <program.que> --out <program> [--native] [--silent]
   que wat <program.que>
   que wat --eval <source>
-  que --eval <source> [program arguments...] [--checked|--opt|--debug]
+  que --eval <source> [program arguments...] [--checked|--opt|--debug|--strict-debug]
   que <program.que> --emit <source|opt-source|wat|wasm|types> [--out <file>]
   que explain <program.que> [--json] [--checked|--opt|--debug] [--out <file>]
   que fmt <program.que> [--check|--stdout]
@@ -125,6 +125,7 @@ Commands:
   --env               List compiler and runtime environment settings.
 
 Running programs:
+  --debug-rc          Report managed object counts on stderr (WASI and compile-c).
   `que hello.que` is the usual command. `run-wasi` exists when you want the
   runtime step to be explicit, such as `que run-wasi hello.que --opt`.
   Calque compiles to WASI WebAssembly and then invokes a runtime installed on your
@@ -136,7 +137,8 @@ Running programs:
   retains every runtime bounds, overflow, and division-by-zero check it cannot
   prove redundant. `--checked` selects that mode explicitly. `--opt` is the
   unchecked speed mode. `--debug` is checked optimization plus static-analysis
-  warnings.
+  warnings. `--strict-debug` keeps the same runtime checks but rejects a
+  program when static analysis reports a warning.
 
 Learning:
   que --learn          Quick language reference, including enums and Tables.
@@ -144,8 +146,8 @@ Learning:
   que --style          Recommended code style and performance guidance.
   que --pitfalls       Common correctness traps and their fixes.
 
-Native-C compilation is intentionally a separate repository tool:
-  ./scripts/compile-native-c.sh hello.que"
+Direct-C compilation is available from the installed CLI:
+  que compile-c hello.que --out hello"
 }
 
 pub fn run() -> Result<(), String> {
@@ -486,15 +488,17 @@ enum CompileMode {
     Checked,
     Opt,
     Debug,
+    StrictDebug,
 }
 
 fn take_compile_mode(args: &mut Vec<String>) -> Result<Option<CompileMode>, String> {
     let checked = take_flag(args, "--checked");
     let opt = take_flag(args, "--opt");
     let debug = take_flag(args, "--debug");
-    let selected = checked as u8 + opt as u8 + debug as u8;
+    let strict_debug = take_flag(args, "--strict-debug");
+    let selected = checked as u8 + opt as u8 + debug as u8 + strict_debug as u8;
     if selected > 1 {
-        return Err("choose only one of --checked, --opt, or --debug".to_string());
+        return Err("choose only one of --checked, --opt, --debug, or --strict-debug".to_string());
     }
     Ok(if checked {
         Some(CompileMode::Checked)
@@ -502,6 +506,8 @@ fn take_compile_mode(args: &mut Vec<String>) -> Result<Option<CompileMode>, Stri
         Some(CompileMode::Opt)
     } else if debug {
         Some(CompileMode::Debug)
+    } else if strict_debug {
+        Some(CompileMode::StrictDebug)
     } else {
         None
     })
@@ -512,6 +518,7 @@ fn configure_compile_mode(mode: Option<CompileMode>) {
         Some(CompileMode::Checked) => enable_checked(),
         Some(CompileMode::Opt) => enable_opt(),
         Some(CompileMode::Debug) => enable_debug(),
+        Some(CompileMode::StrictDebug) => enable_debug(),
         // Ordinary invocations are optimized and checked. Configuration in
         // the caller's environment still wins, which keeps the QUE_* tuning
         // variables useful for project and CI builds.
@@ -704,13 +711,17 @@ fn write_output(path: Option<&str>, bytes: &[u8]) -> Result<(), String> {
 
 fn run_compile_c(mut args: Vec<String>) -> Result<(), String> {
     let mode = take_compile_mode(&mut args)?;
-    if matches!(mode, Some(CompileMode::Checked | CompileMode::Debug)) {
+    if matches!(
+        mode,
+        Some(CompileMode::Checked | CompileMode::Debug | CompileMode::StrictDebug)
+    ) {
         return Err(
             "compile-c currently targets the optimized direct-C subset; use --opt or omit the mode"
                 .into(),
         );
     }
     let native = take_flag(&mut args, "--native");
+    let debug_rc = take_flag(&mut args, "--debug-rc");
     let silent = take_flag(&mut args, "--silent");
     let out = take_value(&mut args, "--out")?
         .ok_or_else(|| "compile-c requires --out <native-executable>".to_string())?;
@@ -727,7 +738,19 @@ fn run_compile_c(mut args: Vec<String>) -> Result<(), String> {
         merged_project_program(path, &source).map_err(|error| source_error(path, error))?;
     let typed = infer_program(&source, &merged).map_err(|error| source_error(path, error))?;
     crate::wat::validate_rc_cycles_typed(&typed).map_err(|error| source_error(path, error))?;
-    let c = crate::c::compile_program_to_c_typed_with_output(&typed, !silent)
+    if matches!(
+        crate::lsp_native_core::static_analysis_directive(&source),
+        crate::lsp_native_core::StaticAnalysisDirective::Errors
+    ) {
+        let findings = emit_static_analysis_diagnostics(path, &source, &typed, true);
+        if findings > 0 {
+            return Err(format!(
+                "static analysis found {findings} blocking {}",
+                if findings == 1 { "error" } else { "errors" }
+            ));
+        }
+    }
+    let c = crate::c::compile_program_to_c_with_rc(&typed, !silent, debug_rc)
         .map_err(|error| source_error(path, error))?;
 
     let executable = Path::new(&out);
@@ -777,8 +800,9 @@ fn run_compile_c(mut args: Vec<String>) -> Result<(), String> {
 
 fn run_compile(mut args: Vec<String>, default: Option<EmitKind>) -> Result<(), String> {
     let mode = take_compile_mode(&mut args)?;
+    let debug_rc = take_flag(&mut args, "--debug-rc");
     let wasi = take_flag(&mut args, "--wasi");
-    if wasi {
+    if wasi || debug_rc {
         env::set_var("QUE_WASI_HOST", "1");
     }
     let out = take_value(&mut args, "--out")?;
@@ -809,8 +833,23 @@ fn run_compile(mut args: Vec<String>, default: Option<EmitKind>) -> Result<(), S
         infer_program(&source, &merged).map_err(|error| source_error(&display_path, error))?;
     crate::wat::validate_rc_cycles_typed(&typed)
         .map_err(|error| source_error(&display_path, error))?;
-    if env::var("QUEC_DEBUG_ANALYSIS").as_deref() == Ok("1") {
-        emit_debug_analysis_warnings(&display_path, &source, &typed);
+    let directive = crate::lsp_native_core::static_analysis_directive(&source);
+    let strict_diagnostics = matches!(mode, Some(CompileMode::StrictDebug))
+        || matches!(
+            directive,
+            crate::lsp_native_core::StaticAnalysisDirective::Errors
+        );
+    let show_diagnostics =
+        strict_diagnostics || env::var("QUEC_DEBUG_ANALYSIS").as_deref() == Ok("1");
+    if show_diagnostics {
+        let findings =
+            emit_static_analysis_diagnostics(&display_path, &source, &typed, strict_diagnostics);
+        if strict_diagnostics && findings > 0 {
+            return Err(format!(
+                "static analysis found {findings} blocking {}",
+                if findings == 1 { "error" } else { "errors" }
+            ));
+        }
     }
     if emit == EmitKind::Types {
         return write_output(
@@ -825,8 +864,12 @@ fn run_compile(mut args: Vec<String>, default: Option<EmitKind>) -> Result<(), S
             format!("{}\n", optimized.expr.to_lisp()).as_bytes(),
         );
     }
-    let wat = crate::wat::compile_program_to_wat_typed(&typed)
-        .map_err(|error| source_error(&display_path, error))?;
+    let wat = if debug_rc {
+        crate::wat::compile_wasi_with_rc(&typed)
+    } else {
+        crate::wat::compile_program_to_wat_typed(&typed)
+    }
+    .map_err(|error| source_error(&display_path, error))?;
     if emit == EmitKind::Wat {
         write_output(out.as_deref(), wat.as_bytes())
     } else {
@@ -839,6 +882,7 @@ fn run_compile(mut args: Vec<String>, default: Option<EmitKind>) -> Result<(), S
 
 fn run_wasi(mut args: Vec<String>) -> Result<(), String> {
     let mode = take_compile_mode(&mut args)?;
+    let debug_rc = take_flag(&mut args, "--debug-rc");
     let no_result = take_flag(&mut args, "--no-result");
     let runtime = take_value(&mut args, "--runtime")?;
     let permissions = if let Some(index) = args.iter().position(|arg| arg == "--allow") {
@@ -858,7 +902,7 @@ fn run_wasi(mut args: Vec<String>) -> Result<(), String> {
         .first()
         .cloned()
         .ok_or_else(|| {
-            "run-wasi needs a Calque source file.\n\nUsage: que run-wasi <program.que> [program arguments...] [--checked|--opt|--debug] [--runtime <runtime>]\n\nNormally you can omit `run-wasi`: `que <program.que>` compiles and runs it with Wasmtime (or the runtime selected by --runtime / QUE_WASM_RUNTIME). Run `que --help` for all commands."
+            "run-wasi needs a Calque source file.\n\nUsage: que run-wasi <program.que> [program arguments...] [--checked|--opt|--debug|--strict-debug] [--runtime <runtime>]\n\nNormally you can omit `run-wasi`: `que <program.que>` compiles and runs it with Wasmtime (or the runtime selected by --runtime / QUE_WASM_RUNTIME). Run `que --help` for all commands."
                 .to_string()
         })?;
     args.remove(0);
@@ -880,9 +924,13 @@ fn run_wasi(mut args: Vec<String>) -> Result<(), String> {
                 CompileMode::Checked => "--checked",
                 CompileMode::Opt => "--opt",
                 CompileMode::Debug => "--debug",
+                CompileMode::StrictDebug => "--strict-debug",
             }
             .to_string(),
         );
+    }
+    if debug_rc {
+        compile.push("--debug-rc".into());
     }
     run_compile(compile, Some(EmitKind::Wasm))?;
     let grants_filesystem = permissions
@@ -927,11 +975,18 @@ fn source_error(path: &str, error: impl std::fmt::Display) -> String {
     format!("in '{path}': {error}")
 }
 
-fn emit_debug_analysis_warnings(path: &str, source: &str, typed: &TypedExpression) {
-    for finding in crate::static_analysis::analyze_user_program_diagnostics_detailed(
+fn emit_static_analysis_diagnostics(
+    path: &str,
+    source: &str,
+    typed: &TypedExpression,
+    as_errors: bool,
+) -> usize {
+    let findings = crate::static_analysis::analyze_user_program_diagnostics_detailed(
         typed,
         user_form_count(source),
-    ) {
+    );
+    let label = if as_errors { "Error" } else { "Warning" };
+    for finding in &findings {
         let message = crate::lsp_native_core::restore_generated_source_names(&finding.message);
         let summary = crate::lsp_native_core::static_analysis_diagnostic_summary(&message);
         let range = crate::lsp_native_core::static_analysis_diagnostic_ranges_for_origin(
@@ -945,7 +1000,7 @@ fn emit_debug_analysis_warnings(path: &str, source: &str, typed: &TypedExpressio
         .next();
         if let Some(range) = range {
             eprintln!(
-                "Warning: {path}:{}:{}: {summary}",
+                "{label}: {path}:{}:{}: {summary}",
                 range.start.line + 1,
                 range.start.character + 1
             );
@@ -953,9 +1008,10 @@ fn emit_debug_analysis_warnings(path: &str, source: &str, typed: &TypedExpressio
                 eprintln!("  {}", snippet.replace('\n', " ").trim());
             }
         } else {
-            eprintln!("Warning: {path}: {message}");
+            eprintln!("{label}: {path}: {message}");
         }
     }
+    findings.len()
 }
 
 fn runtime_failure_message(
@@ -1189,6 +1245,13 @@ mod runtime_adapter_tests {
 
         let mut conflicting = vec!["--checked".to_string(), "--opt".to_string()];
         assert!(take_compile_mode(&mut conflicting).is_err());
+
+        let mut strict = vec!["--strict-debug".to_string(), "program.que".to_string()];
+        assert_eq!(
+            take_compile_mode(&mut strict).unwrap(),
+            Some(CompileMode::StrictDebug)
+        );
+        assert_eq!(strict, ["program.que"]);
     }
 
     #[test]

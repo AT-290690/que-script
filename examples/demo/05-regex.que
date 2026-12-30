@@ -1,0 +1,19 @@
+; Compile once when a pattern will be reused.
+(let identifier (String/regex "^[a-zA-Z_][a-zA-Z0-9_]*$"))
+
+(let candidates ["calque_2" "2calque" "with-dash"])
+(let identifiers
+  (map
+    (lambda text (String/regex/matches? identifier text))
+    candidates))
+
+; `contains?` searches anywhere in the text.
+(let ticket (String/regex "ticket-[0-9]+"))
+(let contains-ticket
+  (String/regex/contains? ticket "opened ticket-42 for review"))
+
+; Invalid patterns compile to a value that can be checked safely.
+(let invalid (String/regex "a{3}"))
+
+{identifiers {contains-ticket (String/regex/valid? invalid)}}
+; {[true false false] {true false}}

@@ -32,5 +32,6 @@ cp "$ai_dir/node_modules/binaryen/index.js" "$bundle_dir/vendor/binaryen/index.j
 chmod 755 "$bundle_dir/calque-ai.mjs"
 
 mkdir -p "$out_dir"
+rm -f "$out_dir/calque-ai-runner.zip"
 (cd "$stage_dir" && zip -q -r "$out_dir/calque-ai-runner.zip" calque-ai-runner)
 echo "$out_dir/calque-ai-runner.zip"

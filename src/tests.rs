@@ -988,6 +988,37 @@ xs)"#,
     }
 
     #[test]
+    fn test_table_scalar_key_does_not_alias_a_wasm_heap_address() {
+        // `65544` is large enough to overlap a live Wasm heap address in a
+        // small program. Table helpers must retain the concrete `Int` key
+        // type through their library call chain rather than guessing from the
+        // raw i32 bit pattern whether this is a vector pointer.
+        let source = r#"(do
+            (let table (Table/new))
+            (Table/set! 65544 1 table)
+            (Table/get* 65544 table))"#;
+        assert_eq!(
+            run_program_output_with_std_and_opts(source, true),
+            "Option{ Some 1 }"
+        );
+    }
+
+    #[test]
+    fn test_table_keep_preserves_values_not_keys() {
+        let source = r#"(do
+            (let table (Table/new))
+            (Table/set! 10 101 table)
+            (Table/set! 20 202 table)
+            (let kept (Table/keep [10] table))
+            (Table/get* 10 kept))"#;
+        assert_std_program_output_matches_with_and_without_optimizer(source);
+        assert_eq!(
+            run_program_output_with_std_and_opts(source, true),
+            "Option{ Some 101 }"
+        );
+    }
+
+    #[test]
     fn test_table_uses_structural_payload_enum_keys() {
         let source = r#"(do
             (enum Tree Empty (Node value Int left Tree right Tree))
@@ -2264,6 +2295,35 @@ xs)"#,
     }
 
     #[test]
+    fn test_lsp_base_environment_includes_contract_keywords() {
+        let (_, _, signatures, _) = crate::lsp_native_core::build_base_environment(&[]);
+        assert_eq!(
+            signatures.get("sig").map(String::as_str),
+            Some("name -> Type -> contract clauses... -> ()")
+        );
+        assert_eq!(
+            signatures.get("let").map(String::as_str),
+            Some("name -> value -> () (immutable binding)")
+        );
+        assert_eq!(
+            signatures.get("letrec").map(String::as_str),
+            Some("name -> value -> () (recursive immutable binding)")
+        );
+        assert_eq!(
+            signatures.get("requires").map(String::as_str),
+            Some("signature precondition clause")
+        );
+        assert_eq!(
+            signatures.get("ensures").map(String::as_str),
+            Some("signature postcondition clause")
+        );
+        assert_eq!(
+            signatures.get("old").map(String::as_str),
+            Some("postcondition call-entry snapshot: (old parameter)")
+        );
+    }
+
+    #[test]
     fn test_lsp_symbol_prefix_at_position_keeps_namespace_slash() {
         let prefix = crate::lsp_native_core::symbol_prefix_at_position(
             "(let data/department_id 1)\ndata/",
@@ -2844,6 +2904,199 @@ xs
         run_program_output_with_std_and_opts_unlocked(src, enable_optimizer)
     }
 
+    #[test]
+    fn queue_reverse_exchanges_owned_vectors() {
+        let src = r#"(do
+                (let q (Vector->Que [0 1 2 3 4]))
+                (let left (get 0 q))
+                (let right (get 1 q))
+                (Que/reverse! q)
+                (push! 5 left)
+                (push! 6 right)
+                (Que->Vector q))"#;
+        for opt in [false, true] {
+            assert_eq!(
+                run_program_output_with_std_and_opts(src, opt),
+                "[6 4 3 2 1 0 5]"
+            );
+            let wat = compile_std_program_to_wat(src, opt);
+            let swap = named_wat_function(&wat, "v_Que_slash_reverse_bang_");
+            assert_eq!(swap.matches("call $vec_set_i32").count(), 2, "{swap}");
+            assert!(
+                !swap.contains("loop") && !swap.contains("vec_new") && !swap.contains("copy"),
+                "{swap}"
+            );
+        }
+    }
+
+    #[test]
+    fn queue_fresh_polymorphic_storage() {
+        let src = r#"(do
+                (let a (Que/new))
+                (let b (Que/new))
+                (let c (Que/new))
+                (let d (Que/new))
+                (Que/push! 1 a)
+                (Que/push! 'x' b)
+                (Que/push! "hi" c)
+                (Que/push! [3 4] d)
+                (Que/prepend! [1 2] d)
+                (Que/reverse! d)
+                (Que/pop! d)
+                {(Que->Vector a) {(Que/first b) {(Que/first c) (Que->Vector d)}}})"#;
+        for opt in [false, true] {
+            assert_eq!(
+                run_program_output_with_std_and_opts(src, opt),
+                r#"{ [1] { (char 120) { "hi" [[3 4]] } } }"#
+            );
+        }
+        let crate::parser::Expression::Apply(items) = crate::baked::load_ast() else {
+            panic!("expected std definitions");
+        };
+        let invalid = "(do (let q (Que/new)) (Que/append! 7 q) (Que/push! true q) q)";
+        let expr = crate::parser::merge_std_and_program(invalid, items[1..].to_vec()).unwrap();
+        let err = crate::wat::compile_program_to_wat_with_opts(&expr, false).unwrap_err();
+        assert!(err.contains("Bool") && err.contains("Int"), "{err}");
+    }
+
+    #[test]
+    fn queue_constructor_captured_by_callback_is_fresh_per_call() {
+        let src = r#"(map (lambda n (do
+            (let q (Que/new))
+            (Que/append! n q)
+            (Que->Vector q))) [1 2 3])"#;
+        for opt in [false, true] {
+            assert_eq!(run_program_output_with_std_and_opts(src, opt), "[[1] [2] [3]]");
+        }
+    }
+
+    #[test]
+    fn queue_round_trip_and_balance() {
+        let src = r#"(do
+                (let round-trip (lambda xs (do
+                    (let q (Vector->Que xs))
+                    (let before (Que->Vector q))
+                    (Que/balance! q)
+                    [before (Que->Vector q)])))
+                [(round-trip []) (round-trip [0]) (round-trip [0 1])
+                 (round-trip [0 1 2]) (round-trip [0 1 2 3]) (round-trip [0 1 2 3 4])])"#;
+        assert_eq!(run_program_output_with_std_and_opts(src, true),
+                "[[[] []] [[0] [0]] [[0 1] [0 1]] [[0 1 2] [0 1 2]] [[0 1 2 3] [0 1 2 3]] [[0 1 2 3 4] [0 1 2 3 4]]]");
+    }
+
+    #[test]
+    fn queue_checked_bounds_and_parentheses() {
+        let _lock = runtime_exec_lock()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let _bounds = ScopedEnvVar::set("QUE_BOUNDS_CHECK", "1");
+        for read in [
+            "(Que/first q)",
+            "(Que/last q)",
+            "(Que/get 0 q)",
+            "(Que/at -1 q)",
+            "(Que/get -1 full)",
+            "(Que/get 2 full)",
+            "(Que/at -3 full)",
+        ] {
+            let src = format!(
+                "(do (let full (Vector->Que [1 2])) (let q (Vector->Que [3])) (Que/empty! q) {read})"
+            );
+            let err = run_program_error_with_std_unlocked(&src, false);
+            assert!(
+                err.contains("unreachable") || err.contains("bounds"),
+                "{read}: {err}"
+            );
+        }
+        assert_eq!(
+            run_program_output_with_std_and_opts_unlocked(
+                include_str!("../examples/demo/06-queue-parentheses.que"),
+                true
+            ),
+            "[true true false false]"
+        );
+    }
+
+    #[test]
+    fn queue_mixed_operations_match_vector_model() {
+        // Empty and singleton transitions, double reversal and opposite-end drains.
+        let mut ops = vec![
+            4, 2, 3, 0, 4, 2, 0, 3, 1, 2, 1, 3, 0, 0, 0, 1, 0, 4, 4, 4, 1, 0, 2, 3, 6,
+        ];
+        for (add, remove) in [(0, 2), (1, 3)] {
+            ops.extend([add; 17]);
+            ops.extend([4, 4]);
+            ops.extend([remove; 17]);
+        }
+        let mut seed = 12345u32;
+        for _ in 0..256 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ops.push([0, 0, 0, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 6][(seed >> 16) as usize % 14]);
+        }
+        let mut model = Vec::new();
+        let mut trace = Vec::new();
+        for (i, &op) in ops.iter().enumerate() {
+            match op {
+                0 => model.push(i),
+                1 => model.insert(0, i),
+                2 if !model.is_empty() => {
+                    model.remove(0);
+                }
+                3 => {
+                    model.pop();
+                }
+                4 => model.reverse(),
+                6 => model.clear(),
+                _ => {}
+            }
+            trace.push(model.len());
+            trace.extend_from_slice(&model);
+            for &v in &model {
+                trace.extend([v, v]);
+            }
+            if !model.is_empty() {
+                trace.extend([model[0], *model.last().unwrap()]);
+            }
+        }
+        let src = r#"(do
+                (let ops OPS)
+                (let q (Que/new))
+                (let trace [])
+                (mut i 0)
+                (while (< i (length ops)) (do
+                    (let op (get i ops))
+                    (cond
+                        (= op 0) (Que/append! i q)
+                        (= op 1) (Que/prepend! i q)
+                        (= op 2) (Que/deque! q)
+                        (= op 3) (Que/pop! q)
+                        (= op 4) (Que/reverse! q)
+                        (= op 5) (do (Que/balance! q) nil)
+                        (Que/empty! q))
+                    (let n (Que/length q))
+                    (push! n trace)
+                    (let xs (Que->Vector q))
+                    (mut j 0)
+                    (while (< j (length xs)) (do
+                        (push! (get j xs) trace)
+                        (alter! j (+ j 1))))
+                    (alter! j 0)
+                    (while (< j n) (do
+                        (push! (Que/get j q) trace)
+                        (push! (Que/at (- j n) q) trace)
+                        (alter! j (+ j 1))))
+                    (if (Que/empty? q) nil (do
+                        (push! (Que/first q) trace)
+                        (push! (Que/last q) trace)))
+                    (alter! i (+ i 1))))
+                trace)"#
+            .replace("OPS", &format!("{ops:?}").replace(',', ""));
+        let expected = format!("{trace:?}").replace(',', "");
+        for opt in [false, true] {
+            assert_eq!(run_program_output_with_std_and_opts(&src, opt), expected);
+        }
+    }
+
     fn assert_std_program_output_matches_with_and_without_optimizer(src: &str) {
         let output_no_opts = run_program_output_with_std_and_opts(src, false);
         let output_with_opts = run_program_output_with_std_and_opts(src, true);
@@ -3395,6 +3648,26 @@ xs
         assert_eq!(output, "{ BigInt{ digits [1]} BigInt{ digits [4]} }");
     }
 
+    fn assert_std_integer_division_trap(source: &str) {
+        // Other runtime tests change the process-wide guard setting.
+        let _lock = runtime_exec_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (guard, expected) in [
+            ("0", "divide by zero"),
+            ("1", "integer divide/modulo by zero (QUE_DIV_ZERO_CHECK)"),
+        ] {
+            let _div_zero = ScopedEnvVar::set("QUE_DIV_ZERO_CHECK", guard);
+            for enable_optimizer in [false, true] {
+                let error = run_program_error_with_std_unlocked(source, enable_optimizer);
+                assert!(
+                    error.contains(expected),
+                    "{source} (guard={guard}, optimizer={enable_optimizer}): expected {expected}, got {error}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_runtime_bigint_unsigned_underflow_and_zero_division_trap() {
         let underflow = r#"(BigInt/sub BigInt/zero BigInt/one)"#;
@@ -3402,13 +3675,7 @@ xs
         let signed_division_by_zero =
             r#"(SignedBigInt/div (SignedBigInt/new "12") SignedBigInt/zero)"#;
         for source in [underflow, division_by_zero, signed_division_by_zero] {
-            for enable_optimizer in [false, true] {
-                let error = run_program_error_with_std_unlocked(source, enable_optimizer);
-                assert!(
-                    error.contains("divide by zero"),
-                    "expected explicit arithmetic trap, got: {error}"
-                );
-            }
+            assert_std_integer_division_trap(source);
         }
     }
 
@@ -3427,13 +3694,7 @@ xs
         );
 
         let division_by_zero = r#"(StructBigDec/div (StructBigDec/from-int 12) StructBigDec/zero)"#;
-        for enable_optimizer in [false, true] {
-            let error = run_program_error_with_std_unlocked(division_by_zero, enable_optimizer);
-            assert!(
-                error.contains("divide by zero"),
-                "expected StructBigDec zero-divisor trap, got: {error}"
-            );
-        }
+        assert_std_integer_division_trap(division_by_zero);
     }
 
     #[test]
@@ -3929,6 +4190,31 @@ xs
             rendered.contains("(vector nil"),
             "empty cond should expand to nil, got: {}",
             rendered
+        );
+    }
+
+    #[test]
+    fn test_baked_multiplication_safety_predicate_refines_static_guard() {
+        // This goes through the same baked-library merge as the CLI. In
+        // particular, `*/safe?` uses `cond`, which must be expanded and then
+        // contribute its ordinary Boolean proof to the static analyser.
+        let std_ast = crate::baked::load_ast();
+        let defs = crate::baked::ast_to_definitions(std_ast, "active library")
+            .expect("embedded library should flatten to definitions");
+        let expr = crate::parser::merge_std_and_program(
+            "(let calc (lambda (a b) (if (*/safe? a b) (* a b) 0))) (calc 46341 46341)",
+            defs,
+        )
+        .expect("program should merge with the bundled library");
+        let (_typ, typed) = crate::infer::infer_with_builtins_typed(
+            &expr,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .expect("program should infer");
+        let diagnostics = crate::static_analysis::analyze_user_program_diagnostics(&typed, 1);
+        assert!(
+            diagnostics.is_empty(),
+            "the verified predicate should guard multiplication: {diagnostics:?}"
         );
     }
 
@@ -5385,6 +5671,22 @@ out"#,
     }
 
     #[test]
+    fn test_infer_generalizes_nonexpansive_letrec_after_solving_its_body() {
+        let expr = crate::parser::build(
+            "(do
+                (letrec f (lambda (b x) (if b x (f true x))))
+                {(f true 7) (f false true)})",
+        )
+        .expect("input should build");
+        let (typ, _) = crate::infer::infer_with_builtins_typed(
+            &expr,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .expect("a completed recursive identity should be generalized");
+        assert_eq!(typ.to_string(), "{Int Bool}");
+    }
+
+    #[test]
     fn test_infer_rejects_recursive_function_with_inconsistent_result_shape() {
         let err = crate::parser::build(
             r#"(letrec gray
@@ -6776,6 +7078,30 @@ out"#,
         );
     }
 
+    include!("../tests/fixtures/ownership.rs");
+
+    #[test]
+    fn ownership_regressions_preserve_expected_values() {
+        for &(name, source, expected) in OWNERSHIP_CASES {
+            for opt in [false, true] {
+                let actual = run_program_output_with_std_and_opts(source, opt);
+                assert_eq!(actual, expected, "{name} (opt={opt})");
+            }
+        }
+    }
+
+    include!("../tests/fixtures/first_class_functions.rs");
+
+    #[test]
+    fn first_class_functions_preserve_call_and_capture_semantics() {
+        for &(name, source, expected) in FIRST_CLASS_FUNCTIONS {
+            for opt in [false, true] {
+                let actual = run_program_output_with_std_and_opts(source, opt);
+                assert_eq!(actual, expected, "{name} (opt={opt})");
+            }
+        }
+    }
+
     #[test]
     fn test_wat_dynamic_apply_preserves_nested_unary_closure_semantics() {
         // `Int -> Int -> Int` does not encode whether the source was a
@@ -7153,6 +7479,23 @@ out"#,
 
             assert_eq!(item["kind"], "constant");
             assert_eq!(item["detail"], expected_detail);
+        }
+    }
+
+    #[test]
+    fn test_wasm_lsp_completions_include_contract_keywords() {
+        for (prefix, expected_label) in [("req", "requires"), ("ens", "ensures")] {
+            let completion_json =
+                crate::wasm_api::lsp_completions_at(prefix.to_string(), 0, prefix.len() as u32);
+            let items: serde_json::Value = serde_json::from_str(&completion_json)
+                .expect("completion response should be valid JSON");
+            let item = items
+                .as_array()
+                .expect("completion response should be an array")
+                .iter()
+                .find(|item| item["label"] == expected_label)
+                .expect("contract keyword should be offered as a completion");
+            assert_eq!(item["kind"], "keyword");
         }
     }
 
@@ -7574,6 +7917,10 @@ out"#,
         assert!(!crate::lsp_native_core::lsp_static_analysis_enabled(
             "(let x 1)\n; use-strict-warnings!"
         ));
+        assert_eq!(
+            crate::lsp_native_core::static_analysis_directive("; use-strict-errors!\n(get 3 [1])"),
+            crate::lsp_native_core::StaticAnalysisDirective::Errors
+        );
     }
 
     #[test]
@@ -8379,6 +8726,57 @@ parse-value"#;
     }
 
     #[test]
+    fn test_wasm_lsp_errors_for_strict_error_directive() {
+        let source = "; use-strict-errors!\n(let xs [1 2 3])\n(get 10 xs)";
+        let diagnostics_json = crate::wasm_api::lsp_diagnostics(source.to_string());
+        let diagnostics: serde_json::Value =
+            serde_json::from_str(&diagnostics_json).expect("diagnostics should be valid JSON");
+        let finding = diagnostics
+            .as_array()
+            .expect("diagnostics should be an array")
+            .iter()
+            .find(|item| {
+                item.get("message")
+                    .and_then(|value| value.as_str())
+                    .is_some_and(|message| message.contains("index not proven safe"))
+            })
+            .expect("unproven get should produce a static-analysis diagnostic");
+        assert_eq!(finding.get("severity"), Some(&serde_json::json!("error")));
+    }
+
+    #[test]
+    fn test_wasm_lsp_reports_forwarded_contract_violations() {
+        let source = r#"; use-strict-warnings!
+(let in-bounds? (lambda (i xs) (and (>= i 0) (< i (length xs)))))
+(sig at (Int -> [Int] -> Int) (requires (in-bounds? i xs)))
+(let at (lambda (i xs) (get i xs)))
+(let invoke (lambda (f i xs) (f i xs)))
+(let outer (lambda (f i xs) (invoke f i xs)))
+(let apply-at (invoke at))
+(outer at 99 [10 20 30])
+(apply-at 99 [10 20 30])"#;
+        let diagnostics_json = crate::wasm_api::lsp_diagnostics(source.to_string());
+        let diagnostics: serde_json::Value =
+            serde_json::from_str(&diagnostics_json).expect("diagnostics should be valid JSON");
+        let findings = diagnostics
+            .as_array()
+            .expect("diagnostics should be an array")
+            .iter()
+            .filter(|item| {
+                item.get("message")
+                    .and_then(|value| value.as_str())
+                    .is_some_and(|message| {
+                        message.contains("precondition definitely false for `at`")
+                    })
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(findings.len(), 2, "got: {diagnostics_json}");
+        assert!(findings
+            .iter()
+            .all(|finding| finding.get("severity") == Some(&serde_json::json!("warning"))));
+    }
+
+    #[test]
     fn test_wasm_lsp_empty_predicate_proves_only_its_false_branch() {
         let source = "; use-strict-warnings!\n(sig f ([Int] -> Int))\n(let f (lambda (xs)\n  (block\n    (if (empty? xs) 0 (car xs))\n    (car xs))))\n(f [7])";
         let diagnostics_json = crate::wasm_api::lsp_diagnostics(source.to_string());
@@ -8457,6 +8855,76 @@ parse-value"#;
     }
 
     #[test]
+    fn collection_bounds_reach_callbacks_only_while_valid() {
+        for mode in ["warnings", "errors"] {
+            let check = |body: &str| {
+                let source = format!("; use-strict-{mode}!\n{body}");
+                crate::wasm_api::lsp_diagnostics(source)
+            };
+            for body in [
+                "(let xs (range 1 346))\n(map (lambda (x) (* x x)) xs)",
+                "(map square (range -46340 46340))",
+                "(let xs [-46340 0 46340]) (map square xs)",
+                "(map square (filter even? (range/inclusive 1 346)))",
+                "(map (lambda (x) (/ 8 x)) (range 1 346))",
+            ] {
+                assert_eq!(check(body), "[]", "{body}");
+            }
+            for body in [
+                "(map square (range 1 46341))",
+                "(map (lambda (x) (* x x)) [-46341 0])",
+                "(let f (lambda (x) (map square [x 1]))) (f 50000)",
+                "(let range (lambda (a b) [50000])) (map square (range 1 3))",
+                "(let xs (range 1 3)) (push! 50000 xs) (map square xs)",
+                "(let xs [1 2]) (let ys xs) (set! 1 50000 ys) (map square xs)",
+                "(let xs [1 2]) (map (lambda (x) (block (set! 1 50000 xs) (* x x))) xs)",
+            ] {
+                let result = check(body);
+                assert!(result.contains("overflow"), "{body}: {result}");
+            }
+            assert!(check("(map (lambda (x) (/ 8 x)) [0 1 2])").contains("zero"));
+        }
+    }
+
+    #[test]
+    fn pipeline_callback_safety_survives_forwarding_lambdas() {
+        for (callback, target) in [
+            ("square", "(map square)"),
+            ("(lambda (x) (square x))", "(square x)"),
+        ] {
+            for (mode, severity) in [("warnings", "warning"), ("errors", "error")] {
+                let source = format!(
+                    r#"; use-strict-{mode}!
+(let input "1 2 3 4 5 6 7 8")
+
+(|> input
+  (split " ")
+  (map String->Integer)
+  (filter even?)
+  (map {callback}) ; unsafe
+  (sum))"#
+                );
+                let json = crate::wasm_api::lsp_diagnostics(source.clone());
+                let items: serde_json::Value = serde_json::from_str(&json).unwrap();
+                assert_eq!(items.as_array().unwrap().len(), 1, "{json}");
+                assert_eq!(items[0]["severity"], severity);
+                assert!(json.contains("Int overflow/underflow"), "{json}");
+                let column = source.lines().nth(7).unwrap().find(target).unwrap();
+                assert_eq!(
+                    items[0]["range"],
+                    serde_json::json!({
+                        "start": {"line": 7, "character": column},
+                        "end": {"line": 7, "character": column + target.len()}
+                    }),
+                    "{json}"
+                );
+                let safe = source.replace("even?", "(lambda (v) (*/safe? v v))");
+                assert_eq!(crate::wasm_api::lsp_diagnostics(safe), "[]");
+            }
+        }
+    }
+
+    #[test]
     fn test_wasm_lsp_maps_higher_order_callback_warnings_to_each_map_call() {
         let source = "; use-strict-warnings!\n(block\n  (map car [[1] []])\n  (map car [[2] []]))";
         let diagnostics_json = crate::wasm_api::lsp_diagnostics(source.to_string());
@@ -8516,6 +8984,28 @@ parse-value"#;
             "removing a known key must invalidate its lookup proof: {removed_json}"
         );
 
+        let equivalent_guard = "; use-strict-warnings!\n(let table (Table/new))\n(let key \"answer\")\n(if (Table/has? key table)\n  (Table/get-unsafe \"answer\" table)\n  0)";
+        let equivalent_guard_json = crate::wasm_api::lsp_diagnostics(equivalent_guard.to_string());
+        assert!(
+            !equivalent_guard_json.contains("key may be absent"),
+            "immutable key aliases should match their value in a membership guard: {equivalent_guard_json}"
+        );
+
+        let equivalent_removal = "; use-strict-warnings!\n(let table (Table/new))\n(Table/set! \"answer\" 42 table)\n(let key \"answer\")\n(Table/remove! key table)\n(Table/get-unsafe \"answer\" table)";
+        let equivalent_removal_json =
+            crate::wasm_api::lsp_diagnostics(equivalent_removal.to_string());
+        assert!(
+            equivalent_removal_json.contains("key may be absent"),
+            "equivalent key removal must invalidate its lookup proof: {equivalent_removal_json}"
+        );
+
+        let captured_removal = "; use-strict-warnings!\n(let table (Table/new))\n(Table/set! \"answer\" 42 table)\n(let erase (lambda () (Table/remove! \"answer\" table)))\n(erase)\n(Table/get-unsafe \"answer\" table)";
+        let captured_removal_json = crate::wasm_api::lsp_diagnostics(captured_removal.to_string());
+        assert!(
+            captured_removal_json.contains("key may be absent"),
+            "a captured table mutation must invalidate caller membership facts: {captured_removal_json}"
+        );
+
         let stale_boolean = "; use-strict-warnings!\n(let table (Table/new))\n(Table/set! \"answer\" 42 table)\n(let exists (Table/has? \"answer\" table))\n(Table/remove! \"answer\" table)\n(if exists (Table/get-unsafe \"answer\" table) 0)";
         let stale_boolean_json = crate::wasm_api::lsp_diagnostics(stale_boolean.to_string());
         assert!(
@@ -8527,7 +9017,18 @@ parse-value"#;
     #[test]
     fn test_wasm_lsp_checks_callable_references_partial_applications_and_wrappers() {
         let cases = [
-            ("; use-strict-warnings!\n(last [])", "index not proven safe"),
+            (
+                "; use-strict-warnings!\n(last [])",
+                "precondition definitely false for `last`",
+            ),
+            (
+                "; use-strict-warnings!\n(Matrix/for/i (lambda (cell y x) cell) [])",
+                "precondition definitely false for `Matrix/for/i`",
+            ),
+            (
+                "; use-strict-warnings!\n(at -4 [1 2 3])",
+                "precondition definitely false for `at`",
+            ),
             (
                 "; use-strict-warnings!\n(every? car [[true] [] [true]])",
                 "vector may be empty",
@@ -8557,6 +9058,393 @@ parse-value"#;
                     }),
                 "missing `{expected}` for {source}: {diagnostics_json}"
             );
+        }
+
+        let range_source = "; use-strict-warnings!\n(let xs (range 1 3))\n(first xs)";
+        let range_diagnostics = crate::wasm_api::lsp_diagnostics(range_source.to_string());
+        let range_diagnostics: serde_json::Value = serde_json::from_str(&range_diagnostics)
+            .expect("range diagnostics should be valid JSON");
+        assert!(
+            range_diagnostics
+                .as_array()
+                .expect("range diagnostics should be an array")
+                .is_empty(),
+            "a nonempty literal range should satisfy `first`: {range_diagnostics}"
+        );
+
+        let indexed_range_source = "; use-strict-warnings!\n(let xs (range 1 10))\n(get 5 xs)";
+        let indexed_range_diagnostics =
+            crate::wasm_api::lsp_diagnostics(indexed_range_source.to_string());
+        let indexed_range_diagnostics: serde_json::Value =
+            serde_json::from_str(&indexed_range_diagnostics)
+                .expect("indexed range diagnostics should be valid JSON");
+        assert!(
+            indexed_range_diagnostics
+                .as_array()
+                .expect("indexed range diagnostics should be an array")
+                .is_empty(),
+            "an exact literal range length should prove an indexed access: {indexed_range_diagnostics}"
+        );
+
+        let inclusive_source = "; use-strict-warnings!\n(let xs (range/inclusive 1 3))\n(first xs)";
+        let inclusive_diagnostics = crate::wasm_api::lsp_diagnostics(inclusive_source.to_string());
+        let inclusive_diagnostics: serde_json::Value = serde_json::from_str(&inclusive_diagnostics)
+            .expect("inclusive-range diagnostics should be valid JSON");
+        assert!(
+            inclusive_diagnostics
+                .as_array()
+                .expect("inclusive-range diagnostics should be an array")
+                .is_empty(),
+            "a nonempty inclusive range should satisfy `first`: {inclusive_diagnostics}"
+        );
+
+        let exclusive_source = "; use-strict-warnings!\n(let xs (range/exclusive 1 3))\n(first xs)";
+        let exclusive_diagnostics = crate::wasm_api::lsp_diagnostics(exclusive_source.to_string());
+        let exclusive_diagnostics: serde_json::Value = serde_json::from_str(&exclusive_diagnostics)
+            .expect("exclusive-range diagnostics should be valid JSON");
+        assert!(
+            exclusive_diagnostics
+                .as_array()
+                .expect("exclusive-range diagnostics should be an array")
+                .is_empty(),
+            "a nonempty exclusive range should satisfy `first`: {exclusive_diagnostics}"
+        );
+
+        let empty_exclusive_source =
+            "; use-strict-warnings!\n(let xs (range/exclusive 3 3))\n(first xs)";
+        let empty_exclusive_diagnostics =
+            crate::wasm_api::lsp_diagnostics(empty_exclusive_source.to_string());
+        let empty_exclusive_diagnostics: serde_json::Value =
+            serde_json::from_str(&empty_exclusive_diagnostics)
+                .expect("empty exclusive-range diagnostics should be valid JSON");
+        assert!(
+            empty_exclusive_diagnostics
+                .as_array()
+                .expect("empty exclusive-range diagnostics should be an array")
+                .iter()
+                .any(|diagnostic| diagnostic
+                    .get("message")
+                    .and_then(|message| message.as_str())
+                    .is_some_and(
+                        |message| message.contains("precondition definitely false for `first`")
+                    )),
+            "an empty exclusive range must not satisfy `first`: {empty_exclusive_diagnostics}"
+        );
+
+        let decimal_source = "; use-strict-warnings!\n(let xs (range/dec 1 3))\n(first xs)";
+        let decimal_diagnostics = crate::wasm_api::lsp_diagnostics(decimal_source.to_string());
+        let decimal_diagnostics: serde_json::Value = serde_json::from_str(&decimal_diagnostics)
+            .expect("decimal-range diagnostics should be valid JSON");
+        assert!(
+            decimal_diagnostics
+                .as_array()
+                .expect("decimal-range diagnostics should be an array")
+                .is_empty(),
+            "a nonempty decimal range should satisfy `first`: {decimal_diagnostics}"
+        );
+
+        let filter_contract_source = r#"; use-strict-warnings!
+(sig keep-positive
+  ([Int] -> [Int])
+  (ensures (<= (length result) (length xs))))
+(let keep-positive
+  (lambda (xs)
+    (filter (lambda (x) (> x 0)) xs)))
+(keep-positive [1 -1 2])"#;
+        let filter_contract_diagnostics =
+            crate::wasm_api::lsp_diagnostics(filter_contract_source.to_string());
+        let filter_contract_diagnostics: serde_json::Value =
+            serde_json::from_str(&filter_contract_diagnostics)
+                .expect("filter contract diagnostics should be valid JSON");
+        assert!(
+            filter_contract_diagnostics
+                .as_array()
+                .expect("filter contract diagnostics should be an array")
+                .is_empty(),
+            "filter's verified contract should compose: {filter_contract_diagnostics}"
+        );
+
+        let selection_contract_source = r#"; use-strict-warnings!
+(sig discard-positive
+  ([Int] -> [Int])
+  (ensures (<= (length result) (length xs))))
+(let discard-positive
+  (lambda (xs)
+    (exclude (lambda (x) (> x 0)) xs)))
+(sig keep-even-index
+  ([Int] -> [Int])
+  (ensures (<= (length result) (length xs))))
+(let keep-even-index
+  (lambda (xs)
+    (filter/i (lambda (x i) (= (% i 2) 0)) xs)))
+ (sig select-positive
+  ([Int] -> [Int])
+  (ensures (<= (length result) (length xs))))
+(let select-positive
+  (lambda (xs)
+    (select (lambda (x) (> x 0)) xs)))
+(sig without-last
+  ([Int] -> [Int])
+  (ensures (<= (length result) (length xs))))
+(let without-last
+  (lambda (xs)
+    (drop/last 1 xs)))
+(sig without-first
+  ([Int] -> [Int])
+  (requires (> (length xs) 0))
+  (ensures (= (length result) (- (length xs) 1))))
+(let without-first
+  (lambda (xs)
+    (drop/first 1 xs)))
+(sig prefix-one
+  ([Int] -> [Int])
+  (requires (> (length xs) 0))
+  (ensures (= (length result) 1)))
+(let prefix-one
+  (lambda (xs)
+    (take/first 1 xs)))
+(sig suffix-one
+  ([Int] -> [Int])
+  (requires (> (length xs) 0))
+  (ensures (= (length result) 1)))
+(let suffix-one
+  (lambda (xs)
+    (take/last 1 xs)))
+[(discard-positive [1 -1 2])
+ (keep-even-index [1 2 3])
+ (select-positive [1 -1 2])
+ (without-last [1 2 3])
+ (without-first [1 2 3])
+ (prefix-one [1 2 3])
+ (suffix-one [1 2 3])]"#;
+        let selection_contract_diagnostics =
+            crate::wasm_api::lsp_diagnostics(selection_contract_source.to_string());
+        let selection_contract_diagnostics: serde_json::Value =
+            serde_json::from_str(&selection_contract_diagnostics)
+                .expect("selection contract diagnostics should be valid JSON");
+        assert!(
+            selection_contract_diagnostics
+                .as_array()
+                .expect("selection contract diagnostics should be an array")
+                .is_empty(),
+            "selection contracts should compose: {selection_contract_diagnostics}"
+        );
+
+        let take_first_source = "; use-strict-warnings!\n(first (take/first 1 [7 8]))";
+        let take_first_diagnostics =
+            crate::wasm_api::lsp_diagnostics(take_first_source.to_string());
+        let take_first_diagnostics: serde_json::Value =
+            serde_json::from_str(&take_first_diagnostics)
+                .expect("take/first diagnostics should be valid JSON");
+        assert!(
+            take_first_diagnostics
+                .as_array()
+                .expect("take/first diagnostics should be an array")
+                .is_empty(),
+            "take/first's exact contract should satisfy `first`: {take_first_diagnostics}"
+        );
+
+        let slice_source = "; use-strict-warnings!\n(first (slice 1 3 [7 8 9]))";
+        let slice_diagnostics = crate::wasm_api::lsp_diagnostics(slice_source.to_string());
+        let slice_diagnostics: serde_json::Value = serde_json::from_str(&slice_diagnostics)
+            .expect("slice diagnostics should be valid JSON");
+        assert!(
+            slice_diagnostics
+                .as_array()
+                .expect("slice diagnostics should be an array")
+                .is_empty(),
+            "slice's exact contract should satisfy `first`: {slice_diagnostics}"
+        );
+
+        let take_last_source = "; use-strict-warnings!\n(first (take/last 1 [7 8]))";
+        let take_last_diagnostics = crate::wasm_api::lsp_diagnostics(take_last_source.to_string());
+        let take_last_diagnostics: serde_json::Value = serde_json::from_str(&take_last_diagnostics)
+            .expect("take/last diagnostics should be valid JSON");
+        assert!(
+            take_last_diagnostics
+                .as_array()
+                .expect("take/last diagnostics should be an array")
+                .is_empty(),
+            "take/last's exact contract should satisfy `first`: {take_last_diagnostics}"
+        );
+
+        let drop_first_source = "; use-strict-warnings!\n(first (drop/first 1 [7 8]))";
+        let drop_first_diagnostics =
+            crate::wasm_api::lsp_diagnostics(drop_first_source.to_string());
+        let drop_first_diagnostics: serde_json::Value =
+            serde_json::from_str(&drop_first_diagnostics)
+                .expect("drop/first diagnostics should be valid JSON");
+        assert!(
+            drop_first_diagnostics
+                .as_array()
+                .expect("drop/first diagnostics should be an array")
+                .is_empty(),
+            "drop/first's exact contract should satisfy `first`: {drop_first_diagnostics}"
+        );
+
+        let drop_last_source = "; use-strict-warnings!\n(first (drop/last 1 [7 8]))";
+        let drop_last_diagnostics = crate::wasm_api::lsp_diagnostics(drop_last_source.to_string());
+        let drop_last_diagnostics: serde_json::Value = serde_json::from_str(&drop_last_diagnostics)
+            .expect("drop/last diagnostics should be valid JSON");
+        assert!(
+            drop_last_diagnostics
+                .as_array()
+                .expect("drop/last diagnostics should be an array")
+                .is_empty(),
+            "drop/last's in-range branch should satisfy `first`: {drop_last_diagnostics}"
+        );
+
+        let empty_drop_last_source = "; use-strict-warnings!\n(first (drop/last 3 [7 8]))";
+        let empty_drop_last_diagnostics =
+            crate::wasm_api::lsp_diagnostics(empty_drop_last_source.to_string());
+        let empty_drop_last_diagnostics: serde_json::Value =
+            serde_json::from_str(&empty_drop_last_diagnostics)
+                .expect("empty drop/last diagnostics should be valid JSON");
+        assert!(
+            empty_drop_last_diagnostics
+                .as_array()
+                .expect("empty drop/last diagnostics should be an array")
+                .iter()
+                .any(|diagnostic| diagnostic
+                    .get("message")
+                    .and_then(|message| message.as_str())
+                    .is_some_and(
+                        |message| message.contains("precondition definitely false for `first`")
+                    )),
+            "drop/last's clipped branch must expose an empty result: {empty_drop_last_diagnostics}"
+        );
+    }
+
+    #[test]
+    fn test_higher_order_shape_contracts_require_nonmutating_callbacks() {
+        let mutating_callback = r#"; use-strict-warnings!
+(sig rv
+  ([Int] -> [Int])
+  (ensures (= (length result) (length xs))))
+(let rv
+  (lambda (xs)
+    (map
+      (lambda (x)
+        (when (= x 3)
+          (pop! xs))
+        x)
+      xs)))
+(rv [1 2 3])"#;
+        let diagnostics = crate::wasm_api::lsp_diagnostics(mutating_callback.to_string());
+        assert!(
+            diagnostics.contains("postcondition not proven"),
+            "a callback that mutates its traversed collection must not earn a length contract: {diagnostics}"
+        );
+
+        let pure_callback = r#"; use-strict-warnings!
+(sig rv
+  ([Int] -> [Int])
+  (ensures (= (length result) (length xs))))
+(let rv (lambda (xs) (map (lambda (x) x) xs)))
+(rv [1 2 3])"#;
+        let diagnostics = crate::wasm_api::lsp_diagnostics(pure_callback.to_string());
+        let diagnostics: serde_json::Value =
+            serde_json::from_str(&diagnostics).expect("diagnostics should be valid JSON");
+        assert!(
+            diagnostics
+                .as_array()
+                .expect("diagnostics should be an array")
+                .is_empty(),
+            "a pure callback should retain map's length relation: {diagnostics}"
+        );
+
+        let indexed_mutation = r#"; use-strict-warnings!
+(let xs [1 2])
+(map/i (lambda (x i) (pop! xs) x) xs)
+(get 1 xs)"#;
+        let diagnostics = crate::wasm_api::lsp_diagnostics(indexed_mutation.to_string());
+        assert!(
+            diagnostics.contains("index not proven safe"),
+            "an indexed callback mutation must invalidate later bounds facts: {diagnostics}"
+        );
+    }
+
+    #[test]
+    fn test_matrix_for_i_accepts_ragged_rows() {
+        let _lock = runtime_exec_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _wasi = ScopedEnvVar::set("QUE_WASI_HOST", "1");
+        let _result = ScopedEnvVar::set("QUE_WASI_NO_RESULT", "0");
+        let source = r#"(Matrix/for/i (lambda (cell row column) nil) [[1 2] [3]])"#;
+        let wat = compile_std_program_to_wat(source, true);
+        assert_eq!(
+            run_external_wat(&wat).expect("ragged matrix should run"),
+            "[[1 2] [3]]"
+        );
+    }
+
+    #[test]
+    fn selection_refines_higher_order_callbacks() {
+        fn check(body: &str, helpers: &str, expected: Option<&str>) {
+            let source =
+                format!("; use-strict-warnings!\n{helpers}\n(let f (lambda (xs) {body}))\n(f [1 2 3])");
+            let diagnostics = crate::wasm_api::lsp_diagnostics(source);
+            let items: serde_json::Value = serde_json::from_str(&diagnostics).unwrap();
+            match expected {
+                None => assert!(
+                    items.as_array().unwrap().is_empty(),
+                    "{body}: {diagnostics}"
+                ),
+                Some(message) => assert!(diagnostics.contains(message), "{body}: {diagnostics}"),
+            }
+        }
+
+        check(
+            "(|> xs (select (lambda (x) (*/safe? x x))) (map square))",
+            "",
+            None,
+        );
+        let helpers = r#"
+            (let fits? (lambda (n) (*/safe? n n)))
+            (sig checked (Int -> Int) (requires (*/safe? v v)))
+            (let checked (lambda (v) (* v v)))
+        "#;
+        for body in [
+            "(let keep select) (let ys (keep fits? xs)) (map checked ys)",
+            "(let transform map) (transform checked (select fits? xs))",
+            "(let keep (select fits?)) (map square (keep xs))",
+            "(let ok (lambda (v) (*/safe? v v))) (map square (select ok xs))",
+            "(let ys (select fits? xs)) (if (> (length ys) 0) (do (let n (get 0 ys)) (* n n)) 0)",
+            "(let ys (select (lambda (v) (>= v 0)) xs)) (map square (select (lambda (v) (< v 10)) ys))",
+            "(let ys (exclude (lambda (v) (= v 0)) xs)) (map (/ 12) ys)",
+        ] {
+            check(body, helpers, None);
+        }
+        check(
+            "(map square (kept xs))",
+            "(let kept (lambda (vs) (select (lambda (v) (and (>= v 0) (< v 10))) vs)))",
+            None,
+        );
+        let positive = r#"
+            (sig divide (Int -> Int) (requires (> v 0)))
+            (let divide (lambda (v) (/ 12 v)))
+        "#;
+        check(
+            "(map divide (select (lambda (v) (> v 2)) xs))",
+            positive,
+            None,
+        );
+        check(
+            "(map divide (select (lambda (v) (>= v 0)) xs))",
+            positive,
+            Some("precondition"),
+        );
+        for body in [
+            "(map square (select (lambda (v) (> v 0)) xs))",
+            "(let ys (select fits? xs)) (push! 50000 ys) (map square ys)",
+            "(let ys (select fits? xs)) (let alias ys) (push! 50000 alias) (map square ys)",
+            "(map square (map (lambda (v) 50000) (select fits? xs)))",
+            "(let keep (lambda (p vs) vs)) (map square (keep fits? xs))",
+            "(let transform map) (transform square xs)",
+            "(map (lambda (x) (map square xs)) (select fits? xs))",
+        ] {
+            check(body, helpers, Some("overflow"));
         }
     }
 
@@ -9280,6 +10168,60 @@ fn"#;
             "sig should not survive as a runtime dependency, got:\n{}",
             wat
         );
+    }
+
+    #[test]
+    fn test_sig_contract_predicates_are_checked_as_bool_in_lambda_scope() {
+        let invalid = crate::parser::build(
+            r#"(do
+                  (sig nonnegative (Int -> Int) (requires 42))
+                  (let nonnegative (lambda (x) x)))"#,
+        )
+        .expect("program should parse");
+        let error = crate::infer::infer_with_builtins_typed(
+            &invalid,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .expect_err("non-Boolean contract must not infer");
+        assert!(
+            error.contains("sig contract must be a Bool expression"),
+            "{error}"
+        );
+
+        let valid = crate::parser::build(
+            r#"(do
+                  (sig nonnegative (Int -> Int) (requires (>= x 0)))
+                  (let nonnegative (lambda (x) x)))"#,
+        )
+        .expect("program should parse");
+        crate::infer::infer_with_builtins_typed(
+            &valid,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .expect("parameter-scoped Boolean contract should infer");
+    }
+
+    #[test]
+    fn test_sig_contracts_retain_standard_library_predicates() {
+        let defs = crate::baked::ast_to_definitions(crate::baked::load_ast(), "active library")
+            .expect("active library definitions should load");
+        let expr = crate::parser::merge_std_and_program(
+            r#"(do
+                  (sig singleton
+                    (Int -> [Int])
+                    (ensures (not (empty? result))))
+                  (let singleton (lambda (x) [x]))
+                  (let xs (singleton 7))
+                  (car xs))"#,
+            defs,
+        )
+        .expect("program should merge with the standard library");
+
+        crate::infer::infer_with_builtins_typed(
+            &expr,
+            crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
+        )
+        .expect("contract predicates should retain standard-library helpers");
     }
 
     #[test]
@@ -13772,7 +14714,7 @@ image
         (let y (first xs))
         (let x (get 1 xs))
         (let visited (buckets 8))
-        (let queue (Que/new [Int]))
+        (let queue (Que/new))
         (let current (get y x matrix))
         (Set/add! (yx->key y x) visited)
         (Que/enque! [ y x ] queue)
@@ -13798,7 +14740,7 @@ image
         (let y (first xs))
         (let x (get 1 xs))
         (let visited (buckets 8))
-        (let queue (Que/new [Int]))
+        (let queue (Que/new))
         (let current (get y x matrix))
         (let root-key (yx->key y x))
         (Table/set! root-key 1 visited)
@@ -14016,7 +14958,7 @@ D:=,=,=,+,=,=,=,+,=,=")
             ),
             (
                 r#"(let palindrome? (lambda str (do
-    (let q (Que/new '0'))
+    (let q (Que/new))
     (let s [])
 
     (for (lambda x (do
@@ -14785,7 +15727,7 @@ L82")
 (let part1 (lambda input (do
   (integer total 0)
   (let visited [[] [] [] [] [] [] [] [] []])
-  (let queue (Que/new [Int]))
+  (let queue (Que/new))
   (let start (points (lambda x (=# x 'S')) input))
   (Que/enque! (get 0 start) queue)
   (while (Que/not-empty? queue) (do
@@ -14802,7 +15744,7 @@ L82")
   (get total))))
 (let part2 (lambda input (do
   (integer total 0)
-  (let queue (Que/new [Int]))
+  (let queue (Que/new))
   (let start (first (points (lambda x (=# x 'S')) input)))
   (Que/enque! [(get 0 start) (get 1 start) 1] queue)
   (while (Que/not-empty? queue) (do

@@ -11,7 +11,29 @@ que explain program.que --opt
 ```
 
 Put `; use-strict-warnings!` at the top of a source file to surface these
-findings in editor diagnostics.
+findings as editor warnings:
+
+```que
+; use-strict-warnings!
+```
+
+When a program must not compile or run with unresolved findings, use either
+the command-line strict debug mode:
+
+```sh
+que program.que --strict-debug
+```
+
+or make that policy part of the source file:
+
+```que
+; use-strict-errors!
+```
+
+`--strict-debug` has the same checked runtime guards as `--debug`, but turns
+static-analysis findings into blocking errors. `use-strict-errors!` does the
+same for that file in the CLI and presents the same findings as errors in
+editor diagnostics. `use-strict-warnings!` remains advisory.
 
 | Finding | Meaning | Usual source-level proof or fix |
 |---|---|---|

@@ -3,7 +3,21 @@ use crate::parser::{self, Expression};
 use crate::types::{create_builtin_environment, Type, TypeEnv};
 use std::collections::{HashMap, HashSet};
 
-pub const LSP_SPECIAL_KEYWORD_SIGNATURES: [(&str, &str); 21] = [
+pub const LSP_SPECIAL_KEYWORD_SIGNATURES: [(&str, &str); 35] = [
+    ("sig", "name -> Type -> contract clauses... -> ()"),
+    ("let", "name -> value -> () (immutable binding)"),
+    (
+        "letrec",
+        "name -> value -> () (recursive immutable binding)",
+    ),
+    ("lambda", "parameters -> body... -> function"),
+    ("mut", "name -> value -> () (mutable binding)"),
+    ("block", "expression... -> T (lexical sequence)"),
+    ("do", "expression... -> T (sequence)"),
+    ("if", "Bool -> T -> T -> T"),
+    ("cond", "Bool -> T ... -> T"),
+    ("while", "Bool -> body... -> ()"),
+    ("loop", "binding -> Bool -> body... -> ()"),
     ("alter!", "T -> T -> ()"),
     ("&alter!", "[T] -> T -> ()"),
     ("vector", "T... -> [T]"),
@@ -24,6 +38,9 @@ pub const LSP_SPECIAL_KEYWORD_SIGNATURES: [(&str, &str); 21] = [
     ("enum", "Name [T K ...] -> Variant... -> ()"),
     ("record", "Name [T K ...] -> field -> Type ... -> ()"),
     ("match", "Enum -> Variant -> T ... -> T"),
+    ("requires", "signature precondition clause"),
+    ("ensures", "signature postcondition clause"),
+    ("old", "postcondition call-entry snapshot: (old parameter)"),
     ("=~", "Enum -> Enum -> Bool"),
 ];
 
@@ -870,6 +887,12 @@ fn block_source_name(name: &str) -> &str {
 }
 
 fn friendly_generated_name(name: &str) -> Option<&str> {
+    if name
+        .strip_prefix("__static_analysis_element_")
+        .is_some_and(|suffix| suffix.parse::<usize>().is_ok())
+    {
+        return Some("element");
+    }
     let block_name = block_source_name(name);
     if block_name != name {
         return Some(block_name);
@@ -1228,23 +1251,42 @@ pub fn desugared_top_level_form_counts(text: &str) -> Option<Vec<usize>> {
         .collect()
 }
 
-/// Static-analysis diagnostics are intentionally opt-in in editors.  Accept
-/// the directive anywhere in the leading blank/comment header, but not after
-/// program forms have begun.
-pub fn lsp_static_analysis_enabled(text: &str) -> bool {
+/// How a leading source directive asks editors and runners to surface static
+/// analysis findings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StaticAnalysisDirective {
+    Off,
+    Warnings,
+    Errors,
+}
+
+/// Static-analysis diagnostics are intentionally opt-in in editors. Accept a
+/// directive anywhere in the leading blank/comment header, but not after
+/// program forms have begun. `use-strict-errors!` is stronger than the older
+/// warnings directive: callers must treat findings as blocking errors.
+pub fn static_analysis_directive(text: &str) -> StaticAnalysisDirective {
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
         if !line.starts_with(';') {
-            return false;
+            return StaticAnalysisDirective::Off;
         }
-        if line == "; use-strict-warnings!" {
-            return true;
+        match line {
+            "; use-strict-errors!" => return StaticAnalysisDirective::Errors,
+            "; use-strict-warnings!" => return StaticAnalysisDirective::Warnings,
+            _ => {}
         }
     }
-    false
+    StaticAnalysisDirective::Off
+}
+
+pub fn lsp_static_analysis_enabled(text: &str) -> bool {
+    !matches!(
+        static_analysis_directive(text),
+        StaticAnalysisDirective::Off
+    )
 }
 
 pub fn strip_comment_bodies_preserve_newlines(text: &str) -> String {
@@ -1510,8 +1552,27 @@ pub fn diagnostic_ranges_in_user_form(
     let Some(form_end) = position_to_byte_offset(text, form_range.end) else {
         return Vec::new();
     };
+    // Named callbacks carry a call prefix because the collection argument
+    // may be supplied by a pipeline. Highlight the whole written stage.
+    let callback_prefix =
+        snippet.starts_with('(') && snippet.contains(' ') && !snippet.ends_with(')');
     let ranges: Vec<CoreRange> = infer_error_ranges(text, message, None, Some(snippet))
         .into_iter()
+        .filter_map(|mut range| {
+            if callback_prefix {
+                let start = position_to_byte_offset(text, range.start)?;
+                let end = position_to_byte_offset(text, range.end)?;
+                if text.get(start..end) == Some(snippet) {
+                    // A longer callback name can share this spelling.
+                    if !text[end..].starts_with(|c: char| c.is_whitespace() || c == ')') {
+                        return None;
+                    }
+                    let close = find_matching_surface_list_end_byte(text, start)?;
+                    range.end = byte_offset_to_position(text, close + 1);
+                }
+            }
+            Some(range)
+        })
         .filter(|range| {
             let Some(start) = position_to_byte_offset(text, range.start) else {
                 return false;

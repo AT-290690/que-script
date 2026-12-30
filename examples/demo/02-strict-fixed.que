@@ -1,0 +1,10 @@
+; use-strict-warnings!
+; Make the empty-input case part of the program instead of an assumption.
+
+(let first-reading
+  (lambda xs
+    (if (empty? xs)
+        0
+        (get 0 xs))))
+
+(first-reading [19 22 21])

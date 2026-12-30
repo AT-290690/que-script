@@ -1,0 +1,18 @@
+; Check a string of parentheses using the front of a deque as a stack.
+(let balanced? (lambda text (do
+  (let q (Que/new))
+  (mut ok true)
+  (mut i 0)
+  (while (< i (length text)) (do
+    (let ch (get i text))
+    (if (=# ch '(')
+        (Que/prepend! ch q)
+        (if (Que/empty? q)
+            (alter! ok false)
+            (if (=# (Que/first q) '(')
+                (Que/deque! q)
+                (alter! ok false))))
+    (alter! i (+ i 1))))
+  (and ok (Que/empty? q)))))
+
+[(balanced? "") (balanced? "(()())") (balanced? ")(") (balanced? "(()")]

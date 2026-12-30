@@ -1,10 +1,3 @@
-#[path = "../../miscs/transpilers/clojure.rs"]
-mod clojure_transpiler;
-#[path = "../../miscs/transpilers/js.rs"]
-mod js_transpiler;
-#[path = "../../miscs/transpilers/ocaml.rs"]
-mod ocaml_transpiler;
-
 use std::fs;
 use std::path::Path;
 
@@ -71,16 +64,7 @@ fn main() -> Result<(), String> {
     let program =
         fs::read_to_string(&src).map_err(|e| format!("failed to read '{}': {}", src, e))?;
 
-    let std_ast = que::baked::load_ast();
-    let lib_defs = que::baked::ast_to_definitions(std_ast, "active library")?;
-    let wrapped_ast = que::parser::merge_std_and_program(&program, lib_defs)?;
-
-    let output = match target {
-        "ml" => ocaml_transpiler::compile_program_to_ocaml(&wrapped_ast)?,
-        "js" => js_transpiler::compile_program_to_js(&wrapped_ast),
-        "clj" => clojure_transpiler::compile_program_to_clj(&wrapped_ast),
-        _ => unreachable!(),
-    };
+    let output = que::transpilers::transpile(&program, target)?;
 
     if let Some(path) = dst {
         if let Some(parent) = Path::new(&path).parent() {

@@ -443,9 +443,19 @@ Sets provide `intersection`, `union`, `difference`, and `xor`, as well as
 (Heap/pop! before? heap)
 ```
 
-`Que/new` creates a deque with a default value. Use `Que/append!`/`Que/push!`
-and `Que/prepend!` to add at either end; `Que/pop!` and `Que/tail!` remove;
-`Que/first`, `Que/last`, `Que/peek`, `Que/get`, and `Que/at` read it.
+Create an empty deque with `(Que/new)` or pass a single vector to
+`Vector->Que`. Guard reads when the deque might be empty.
+
+```que
+(let q (Que/new))
+(Que/append! 2 q)
+(Que/prepend! 1 q)
+(Que/append! 3 q)
+(Que/reverse! q)
+(Que/at -1 q)                             ; 1
+(Que/deque! q)
+(Que->Vector q)                           ; [2 1]
+```
 
 ```que
 (let matrix (Matrix/new (lambda (y x) (+ (* y 10) x)) 3 2))

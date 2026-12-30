@@ -1,0 +1,3 @@
+(let make (lambda (n) (lambda () n)))
+(let apply (lambda (f) (f)))
+(apply (make 7))

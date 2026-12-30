@@ -39,7 +39,13 @@ cp "$compiler" "$bundle_dir/bin/que"
 cp "$library" "$bundle_dir/que-lib.lisp"
 cp "$root_dir/miscs/ai/direct-c/calque-ai-direct-c.sh" "$bundle_dir/"
 cp "$root_dir/miscs/ai/direct-c/README.md" "$bundle_dir/"
+cp "$root_dir/miscs/ai/direct-c/CALQUE-AGENT-GUIDE.md" "$bundle_dir/"
+mkdir -p "$bundle_dir/docs/src" "$bundle_dir/examples/demo"
+cp -R "$root_dir/docs/src/." "$bundle_dir/docs/src/"
+cp -R "$root_dir/examples/demo/." "$bundle_dir/examples/demo/"
+find "$bundle_dir" -name .DS_Store -type f -delete
 chmod 755 "$bundle_dir/bin/que" "$bundle_dir/calque-ai-direct-c.sh"
 
+rm -f "$out_dir/$bundle_name.zip"
 (cd "$stage_dir" && zip -q -r "$out_dir/$bundle_name.zip" "$bundle_name")
 echo "$out_dir/$bundle_name.zip"

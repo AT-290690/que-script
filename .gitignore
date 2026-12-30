@@ -34,6 +34,8 @@ miscs/extension/que-lang/*.vsix
 # Examples are local scratch material, generated benchmark output, or
 # companion files for external demonstrations.
 examples/*
+!examples/demo/
+!examples/demo/**
 !docs/src/examples/
 !docs/src/examples/grid-paths.md
 !docs/src/examples/enum-table-serialization.md

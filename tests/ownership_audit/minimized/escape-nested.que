@@ -1,0 +1,5 @@
+(let id (lambda (x) x))
+(let f (lambda () (let a [[[41]]]) (id (get 0 (get 0 a)))))
+(let v (f))
+(push! 2 v)
+v

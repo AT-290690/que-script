@@ -1,0 +1,5 @@
+(let fresh (lambda () [[] []]))
+(let put! (lambda (x q)  (push! x (get 1 q))))
+(let q (fresh))
+(put! [7] q)
+(get 0 (get 1 q))

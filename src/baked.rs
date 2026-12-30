@@ -84,16 +84,28 @@ fn candidate_library_paths() -> Vec<PathBuf> {
             out.push(PathBuf::from(path));
         }
     }
-    out.push(default_external_library_path());
 
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
             out.push(dir.join("que-lib.lisp"));
+            // AI bundles deliberately keep the executable in `bin/` and the
+            // matching library at the bundle root.  Looking one directory up
+            // makes the archive self-contained while retaining the ordinary
+            // installed layouts above.
+            if let Some(bundle_root) = dir.parent() {
+                out.push(bundle_root.join("que-lib.lisp"));
+            }
             out.push(dir.join("../share/que/que-lib.lisp"));
         }
     }
 
+    // A repository-local bake must win while developing Calque. Otherwise a
+    // stale globally installed library can silently disagree with the binary
+    // just built from this checkout.
     out.push(PathBuf::from("./dist/que-lib.lisp"));
+    // An explicitly installed library remains the fallback for launchers
+    // that do not ship a colocated or repository-local copy.
+    out.push(default_external_library_path());
     out
 }
 
@@ -121,12 +133,13 @@ fn load_from_external_paths() -> Result<Option<Expression>, String> {
 /// always compiles against the exact library version it was built with.
 pub fn load_embedded_ast() -> Result<Expression, String> {
     let combined = format!(
-        "{}\n{}\n{}\n{}\n{}",
-        include_str!("../lisp/const.lisp"),
-        include_str!("../lisp/macros.lisp"),
-        include_str!("../lisp/types.lisp"),
-        include_str!("../lisp/fp.lisp"),
-        include_str!("../lisp/ds.lisp")
+        "{}\n{}\n{}\n{}\n{}\n{}",
+        include_str!("../lisp/const.que"),
+        include_str!("../lisp/macros.que"),
+        include_str!("../lisp/types.que"),
+        include_str!("../lisp/contracts.que"),
+        include_str!("../lisp/fp.que"),
+        include_str!("../lisp/ds.que")
     );
     parse_ast_source(&combined, "embedded Calque library")
 }

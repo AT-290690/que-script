@@ -4,6 +4,20 @@ This Linux x86_64 bundle contains the experimental Que direct-C compiler. It
 does not use Node.js, Wasm, Binaryen, or wasm2c. It does require a host C
 compiler (`clang` or `cc`).
 
+## Programming philosophy
+
+Calque is a functional-first, statically typed Lisp.
+
+Coding agents must follow the functional-first programming philosophy described in `CALQUE-AGENT-GUIDE.md`.
+
+Prefer pure functions, immutable bindings, algebraic data types, exhaustive pattern matching, pipelines, function composition, and declarative collection transformations.
+
+Imperative loops and mutation are secondary tools. Use them only when explicitly requested or when performance optimization justifies them.
+
+Do not default to imperative programming simply because it is more familiar.
+
+**Correctness first. Functional by default. Imperative when necessary.**
+
 ## Using this with ChatGPT or another coding AI
 
 Upload the ZIP unchanged and ask the AI to extract it and read this file

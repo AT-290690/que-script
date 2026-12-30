@@ -1,10 +1,10 @@
-use que::parser::Expression;
+use crate::parser::Expression;
 
 // The JavaScript target deliberately represents nominal values with ordinary
 // JavaScript objects.  Keeping the tag/name alongside the fields makes the
 // representation easy to inspect in a browser while still giving `=~` and
 // `=` their Que semantics.
-const JS_RUNTIME: &str = r#"
+pub(super) const JS_RUNTIME: &str = r#"
 const q_enum = (name, tag, fields = []) => ({ __que_kind: "enum", __que_name: name, __que_tag: tag, __que_fields: fields });
 const q_record = (name, fields = []) => ({ __que_kind: "record", __que_name: name, __que_fields: fields });
 const q_tag_equal = (a, b) => a != null && b != null && a.__que_kind === "enum" && b.__que_kind === "enum" && a.__que_name === b.__que_name && a.__que_tag === b.__que_tag;
@@ -454,6 +454,7 @@ fn compile_expr_to_js_inner(expr: &Expression, in_lambda_body: bool) -> String {
                         compile_expr_to_js(&items[1]),
                         compile_expr_to_js(&items[2])
                     ),
+                    "empty!" => format!("(({}).length = 0, 0)", compile_expr_to_js(&items[1])),
                     "pop!" => format!("({}.pop(),0)", compile_expr_to_js(&items[1])),
                     "pop-val!" => format!("({}.pop())", compile_expr_to_js(&items[1])),
                     "alter!" => {

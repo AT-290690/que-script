@@ -1,3 +1,5 @@
+; use-syntax-only!
+
 (let Vector/append/raw! (lambda x xs (do (push! x xs) xs)))
 
 (let Vector/cons/raw
@@ -72,12 +74,12 @@
 
 (let Dec/scaling 1000000.0)
 
-(let Que/offset-left (lambda q (* (- (length (get 0 q)) 1) -1)))
+(let Que/offset-left (lambda q (* (length (get 0 q)) -1)))
 
 (let Que/offset-right (lambda q (length (get 1 q))))
 
 (let Que/empty/raw! (lambda q (do
-    (set! 0 [(get 0 0 q)] q)
+    (set! 0 [] q)
     (set! 1 [] q)
     q)))
 
@@ -348,7 +350,7 @@ q)))
     (let key (get i keys))
     (let hit (Table/get/raw key table))
     (if (> (length hit) 0)
-        (do (Table/set/raw! key (fst (get 0 hit)) out) nil)
+        (do (Table/set/raw! key (snd (get 0 hit)) out) nil)
         nil)
     (alter! i (+ i 1))))
   out)))
@@ -721,21 +723,23 @@ q)))
 
 (let Integer->Chars (lambda x (Integer->Chars-base x 10)))
 
-(let Que/new (lambda def [[ def ] []]))
+; Logical order is reverse(left) followed by right.
+(sig Que/new (() -> [[T]]))
+(let Que/new (lambda () [[] []]))
 
-(let Que/length (lambda q (+ (length (get 0 q)) (length (get 1 q)) -1)))
+(let Que/length (lambda q (+ (length (get 0 q)) (length (get 1 q)))))
 
 (let Que/empty? (lambda q (= (Que/length q) 0)))
 
 (let Que/get (lambda offset q (do
-  (let offset-index (+ offset (Que/offset-left q)))
-  (let index (if (< offset-index 0) (* offset-index -1) offset-index))
-  (if (>= offset-index 0)
-       (get index (get 1 q))
-       (get index (get 0 q))))))
+  (let d (+ offset (Que/offset-left q)))
+  (if (< d 0)
+      (get (- (* d -1) 1) (get 0 q))
+      (get d (get 1 q))))))
 
-(let Vector->Que (lambda init initial (do
- (let q (Que/new init))
+(sig Vector->Que ([T] -> [[T]]))
+(let Vector->Que (lambda initial (do
+ (let q (Que/new))
  (let half (/ (length initial) 2))
  (mut left (- half 1))
  (while (>= left 0) (do
@@ -748,14 +752,15 @@ q)))
    (alter! right (+ right 1))))
     q)))
 
-(let Que->Vector (lambda q (if (Que/empty? q) [(get 0 0 q)] (do
+(sig Que->Vector ([[T]] -> [T]))
+(let Que->Vector (lambda q (do
   (let out [])
   (mut index 0)
   (let len (Que/length q))
   (while (< index len) (do
       (set! (length out) (Que/get index q) out)
       (alter! index (+ index 1))))
-    out))))
+    out)))
 
 (let Que/peek (lambda q (Que/get 0 q)))
 
@@ -1672,6 +1677,13 @@ q)))
 
 (let Vector/equal? (lambda fn? xs ys (Vector/equal/raw? xs ys fn?)))
 
+(sig Que/reverse! ([[T]] -> ()))
+(let Que/reverse! (lambda q (do
+    (let left (get 0 q))
+    (set! 0 (get 1 q) q)
+    (set! 1 left q)
+    nil)))
+
 (let Que/empty! (lambda q (do (Que/empty/raw! q) nil)))
 (let Que/enque! (lambda v xs (do (Que/enqueue/raw! v xs) nil)))
 (let Que/deque! (lambda queue (do (Que/tail/raw! queue) nil)))
@@ -1682,7 +1694,7 @@ q)))
 (let Que/tail! (lambda queue (do (Que/tail/raw! queue) nil)))
 (let Que/append! (lambda v xs (do (Que/append/raw! v xs) nil)))
 
-(let Que/at (lambda i xs (if (< i 0) (Que/get (+ (length xs) i) xs) (Que/get i xs))))
+(let Que/at (lambda i xs (if (< i 0) (Que/get (+ (Que/length xs) i) xs) (Que/get i xs))))
 
 (let Vector/pop-val! pop-val!)
 (let Vector/last last)

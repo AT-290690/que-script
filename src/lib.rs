@@ -20,6 +20,9 @@ pub mod static_analysis;
 // run without default features; only this compiler-specific suite is gated.
 #[cfg(all(test, feature = "compiler"))]
 mod tests;
+#[cfg(feature = "repo-tools")]
+#[path = "../miscs/transpilers/mod.rs"]
+pub mod transpilers;
 pub mod wasm_api;
 #[cfg(feature = "compiler")]
 pub mod wat;

@@ -52,6 +52,7 @@ struct TypedTopDef {
 /// a product holding the captured Que values.
 #[derive(Clone)]
 struct ClosureDef {
+    owner: Option<String>,
     name: String,
     function: FunctionDef,
     captures: Vec<CaptureDef>,
@@ -99,12 +100,98 @@ struct Env {
     vector_ptrs: HashMap<String, String>,
 }
 
+// A partial stores its target and the supplied prefix. The suffix
+// dispatcher receives only the remaining arguments.
+#[derive(PartialEq)]
+struct PartialCall {
+    supplied: Vec<bool>,
+    remaining: usize,
+}
+
+// Preserve each call site's capture layout before C erases types. Two
+// scopes can spell the same call identically but capture different types.
+fn lower_partial_calls(
+    node: &mut TypedExpression,
+    functions: &BTreeMap<String, FunctionDef>,
+    tags: &mut Vec<(String, PartialCall)>,
+    words: &mut BTreeSet<String>,
+) -> bool {
+    let mut changed = false;
+    let Expression::Apply(items) = &mut node.expr else {
+        return changed;
+    };
+    let Some(offset) = items.len().checked_sub(node.children.len()) else {
+        return changed;
+    };
+    for (item, child) in items[offset..].iter_mut().zip(&mut node.children) {
+        if lower_partial_calls(child, functions, tags, words) {
+            *item = child.expr.clone();
+            changed = true;
+        }
+    }
+    if offset != 0 || items.len() < 2 || !matches!(node.typ, Some(Type::Function(_, _))) {
+        return changed;
+    }
+    let provided = items.len() - 1;
+    if let Expression::Word(name) = &items[0] {
+        // Direct factories consume their declared parameters immediately.
+        if functions
+            .get(name)
+            .is_some_and(|f| provided >= f.params.len())
+            || crate::wat::is_special_word(name)
+        {
+            return changed;
+        }
+    }
+    let Some(head) = node.children[0].typ.as_ref() else {
+        return changed;
+    };
+    let (params, _) = function_parts(head);
+    let total = params
+        .iter()
+        .take_while(|p| !matches!(p, Type::Unit))
+        .count();
+    if provided >= total {
+        return changed;
+    }
+    let spec = PartialCall {
+        supplied: params[..provided].iter().map(is_managed_type).collect(),
+        remaining: total - provided,
+    };
+    let op = if let Some((name, _)) = tags.iter().find(|(_, existing)| *existing == spec) {
+        name.clone()
+    } else {
+        let mut name = format!("__dc_partial_{}", tags.len());
+        while !words.insert(name.clone()) {
+            name.push('_');
+        }
+        tags.push((name.clone(), spec));
+        name
+    };
+    let expr = Expression::Word(op);
+    items.insert(0, expr.clone());
+    node.children.insert(
+        0,
+        TypedExpression {
+            expr,
+            typ: None,
+            effect: Default::default(),
+            children: vec![],
+        },
+    );
+    true
+}
+
 struct Emitter {
+    partial_calls: Vec<(String, PartialCall)>,
+    debug_rc: bool,
     functions: BTreeMap<String, FunctionDef>,
     c_functions: HashMap<String, String>,
     function_tags: HashMap<String, i32>,
     callable_bindings: HashMap<String, usize>,
     lambda_types: HashMap<String, Type>,
+    scoped_lambda_types: HashMap<String, HashMap<String, Type>>,
+    scoped_local_types: HashMap<String, Type>,
     closures: Vec<ClosureDef>,
     closure_ids: HashMap<String, usize>,
     records: BTreeMap<String, RecordDef>,
@@ -147,6 +234,7 @@ struct Emitter {
     /// classification for each optimized primitive occurrence.
     table_key_refs_expressions: HashMap<String, bool>,
     binding_types: HashMap<String, Type>,
+    lambda_scope: Option<String>,
     current_function: Option<String>,
     local_id: usize,
 }
@@ -219,9 +307,21 @@ pub fn compile_program_to_c_typed_with_output(
     typed: &TypedExpression,
     print_result: bool,
 ) -> Result<String, String> {
-    let optimized = crate::op::optimize_typed_ast(typed);
+    compile_program_to_c_with_rc(typed, print_result, false)
+}
+
+pub(crate) fn compile_program_to_c_with_rc(
+    typed: &TypedExpression,
+    print_result: bool,
+    debug_rc: bool,
+) -> Result<String, String> {
+    let mut optimized = crate::op::prepare_for_codegen(typed, !crate::op::optimizations_disabled());
     let result_type = optimized.typ.clone().unwrap_or(Type::Unit);
-    let (_, mut records, _) = split_program(&optimized.expr)?;
+    let (declared, mut records, _) = split_program(&optimized.expr)?;
+    let mut partial_calls = Vec::new();
+    let mut words = BTreeSet::new();
+    collect_words(&optimized.expr, &mut words);
+    lower_partial_calls(&mut optimized, &declared, &mut partial_calls, &mut words);
     let mut enums = BTreeMap::new();
     let mut binding_managed = HashMap::new();
     let mut binding_managed_expressions = HashMap::new();
@@ -235,21 +335,8 @@ pub fn compile_program_to_c_typed_with_output(
     let mut function_returns_managed = HashMap::new();
     let mut function_params_managed = HashMap::new();
     let mut lambda_types = HashMap::new();
-    collect_ownership_hints(
-        &optimized,
-        &mut binding_managed,
-        &mut binding_managed_expressions,
-        &mut vector_element_refs_expressions,
-        &mut binding_vector_element_refs_expressions,
-        &mut tuple_field_refs_expressions,
-        &mut table_key_refs_expressions,
-        &mut binding_types,
-        &mut function_returns_managed,
-        &mut function_params_managed,
-        &mut lambda_types,
-        &mut records,
-        &mut enums,
-    );
+    let mut scoped_lambda_types = HashMap::new();
+    let mut scoped_local_types = HashMap::new();
     // The standard library is deliberately polymorphic.  The i32 C ABI is
     // compact, but generic helpers such as Table/set/raw! and flat still need
     // to know whether their T is an immediate scalar or a retained handle.
@@ -259,10 +346,11 @@ pub fn compile_program_to_c_typed_with_output(
     // monomorphization.
     let (typed_definitions, typed_aliases) = top_level_typed_definitions(&optimized);
     for (name, definition) in &typed_definitions {
-        collect_scoped_binding_vector_layouts(
+        collect_scoped_binding_layouts(
             &definition.node,
             name,
             &mut scoped_binding_vector_element_refs,
+            &mut scoped_local_types,
         );
         collect_scoped_vector_layouts(&definition.node, name, &mut scoped_vector_element_refs);
     }
@@ -271,6 +359,7 @@ pub fn compile_program_to_c_typed_with_output(
         &optimized,
         &typed_definitions,
         &typed_aliases,
+        &partial_calls,
         &mut call_specializations,
     );
     for _ in 0..16 {
@@ -283,7 +372,9 @@ pub fn compile_program_to_c_typed_with_output(
                 continue;
             };
             for (params, result) in &specializations.0 {
-                let (declared_params, declared_result) = function_parts(declared_type);
+                let (declared_params, _) = function_parts(declared_type);
+                let (_, declared_result) =
+                    function_ownership_signature(declared_type, params.len());
                 if declared_params.len() < params.len() {
                     continue;
                 }
@@ -291,12 +382,13 @@ pub fn compile_program_to_c_typed_with_output(
                 for (declared, concrete) in declared_params.iter().zip(params) {
                     collect_type_subst(declared, concrete, &mut subst);
                 }
-                collect_type_subst(&declared_result, result, &mut subst);
+                collect_type_subst(declared_result, result, &mut subst);
                 let specialized = specialize_typed_expr(&definition.node, &subst);
                 collect_call_specializations(
                     &specialized,
                     &typed_definitions,
                     &typed_aliases,
+                    &partial_calls,
                     &mut call_specializations,
                 );
             }
@@ -329,7 +421,25 @@ pub fn compile_program_to_c_typed_with_output(
         &optimized,
         &typed_definitions,
         &typed_aliases,
+        &partial_calls,
         &function_variants,
+    );
+    // Ownership hints are keyed by expression text. Specialising a nested
+    // call changes the key of every enclosing tuple, vector and binding.
+    collect_ownership_hints(
+        &rewritten,
+        &mut binding_managed,
+        &mut binding_managed_expressions,
+        &mut vector_element_refs_expressions,
+        &mut binding_vector_element_refs_expressions,
+        &mut tuple_field_refs_expressions,
+        &mut table_key_refs_expressions,
+        &mut binding_types,
+        &mut function_returns_managed,
+        &mut function_params_managed,
+        &mut lambda_types,
+        &mut records,
+        &mut enums,
     );
     let (mut all_functions, rewritten_records, main_items) = split_program(&rewritten.expr)?;
     records.extend(rewritten_records);
@@ -342,7 +452,8 @@ pub fn compile_program_to_c_typed_with_output(
             continue;
         };
         for (params, result) in &specializations.0 {
-            let (declared_params, declared_result) = function_parts(declared_type);
+            let (declared_params, _) = function_parts(declared_type);
+            let (_, declared_result) = function_ownership_signature(declared_type, params.len());
             if declared_params.len() < params.len() {
                 continue;
             }
@@ -350,7 +461,7 @@ pub fn compile_program_to_c_typed_with_output(
             for (declared, concrete) in declared_params.iter().zip(params) {
                 collect_type_subst(declared, concrete, &mut subst);
             }
-            collect_type_subst(&declared_result, result, &mut subst);
+            collect_type_subst(declared_result, result, &mut subst);
             let specialized = specialize_typed_expr(&definition.node, &subst);
             let emitted_name = function_variants
                 .get(name)
@@ -361,12 +472,14 @@ pub fn compile_program_to_c_typed_with_output(
                 &specialized,
                 &typed_definitions,
                 &typed_aliases,
+                &partial_calls,
                 &function_variants,
             );
-            collect_scoped_binding_vector_layouts(
+            collect_scoped_binding_layouts(
                 &specialized,
                 &emitted_name,
                 &mut scoped_binding_vector_element_refs,
+                &mut scoped_local_types,
             );
             collect_scoped_vector_layouts(
                 &specialized,
@@ -384,7 +497,7 @@ pub fn compile_program_to_c_typed_with_output(
                 &mut binding_types,
                 &mut function_returns_managed,
                 &mut function_params_managed,
-                &mut lambda_types,
+                scoped_lambda_types.entry(emitted_name.clone()).or_default(),
                 &mut records,
                 &mut enums,
             );
@@ -395,8 +508,12 @@ pub fn compile_program_to_c_typed_with_output(
             function_returns_managed.insert(emitted_name.clone(), is_managed_type(result));
 
             if emitted_name != *name {
-                let function = parse_lambda(&specialized.expr)?
-                    .ok_or_else(|| "direct C backend: specialized definition is not a lambda".to_string())?;
+                if let Some(typ) = &specialized.typ {
+                    binding_types.insert(emitted_name.clone(), typ.clone());
+                }
+                let function = parse_lambda(&specialized.expr)?.ok_or_else(|| {
+                    "direct C backend: specialized definition is not a lambda".to_string()
+                })?;
                 all_functions.insert(emitted_name, function);
             }
         }
@@ -454,11 +571,15 @@ pub fn compile_program_to_c_typed_with_output(
         })
         .collect();
     let mut emitter = Emitter {
+        partial_calls,
+        debug_rc,
         functions,
         c_functions,
         function_tags,
         callable_bindings,
         lambda_types,
+        scoped_lambda_types,
+        scoped_local_types,
         closures: Vec::new(),
         closure_ids: HashMap::new(),
         records,
@@ -475,6 +596,7 @@ pub fn compile_program_to_c_typed_with_output(
         tuple_field_refs_expressions,
         table_key_refs_expressions,
         binding_types,
+        lambda_scope: None,
         current_function: None,
         local_id: 0,
     };
@@ -737,35 +859,58 @@ fn resolve_top_level_alias(name: &str, aliases: &HashMap<String, String>) -> Str
     current
 }
 
+// Direct calls and partials must agree on the eventual worker signature.
+// In a lowered partial the operator precedes the callable. The unsupplied
+// parameter types are still present on the result's function arrows.
+fn concrete_call(
+    node: &TypedExpression,
+    definitions: &HashMap<String, TypedTopDef>,
+    aliases: &HashMap<String, String>,
+    partials: &[(String, PartialCall)],
+) -> Option<(usize, String, Vec<Type>, Type)> {
+    let Expression::Apply(items) = &node.expr else {
+        return None;
+    };
+    let Expression::Word(op) = items.first()? else {
+        return None;
+    };
+    let index = usize::from(partials.iter().any(|(name, _)| name == op));
+    let Expression::Word(name) = items.get(index)? else {
+        return None;
+    };
+    let name = resolve_top_level_alias(name, aliases);
+    let function = parse_lambda(&definitions.get(&name)?.expr).ok()??;
+    let mut params = node
+        .children
+        .get(index + 1..)?
+        .iter()
+        .map(|arg| arg.typ.clone())
+        .collect::<Option<Vec<_>>>()?;
+    let mut result = node.typ.as_ref()?;
+    if index == 1 {
+        while params.len() < function.params.len() {
+            let Type::Function(input, output) = result else {
+                return None;
+            };
+            params.push((**input).clone());
+            result = output;
+        }
+    }
+    (params.len() == function.params.len()).then(|| (index, name, params, result.clone()))
+}
+
 fn collect_call_specializations(
     node: &TypedExpression,
     definitions: &HashMap<String, TypedTopDef>,
     aliases: &HashMap<String, String>,
+    partials: &[(String, PartialCall)],
     out: &mut HashMap<String, CallSpecializations>,
 ) {
-    if let Expression::Apply(items) = &node.expr {
-        if let Some(Expression::Word(name)) = items.first() {
-            let name = resolve_top_level_alias(name, aliases);
-            if let Some(definition) = definitions.get(&name) {
-                if let Ok(Some(function)) = parse_lambda(&definition.expr) {
-                    let supplied = node.children.len().saturating_sub(1);
-                    if supplied == function.params.len() {
-                        let params = node
-                            .children
-                            .iter()
-                            .skip(1)
-                            .map(|child| child.typ.clone())
-                            .collect::<Option<Vec<_>>>();
-                        if let (Some(params), Some(result)) = (params, node.typ.clone()) {
-                            record_call_specialization(&name, params, result, out);
-                        }
-                    }
-                }
-            }
-        }
+    if let Some((_, name, params, result)) = concrete_call(node, definitions, aliases, partials) {
+        record_call_specialization(&name, params, result, out);
     }
     for child in &node.children {
-        collect_call_specializations(child, definitions, aliases, out);
+        collect_call_specializations(child, definitions, aliases, partials, out);
     }
 }
 
@@ -785,12 +930,13 @@ fn rewrite_specialized_calls(
     node: &TypedExpression,
     definitions: &HashMap<String, TypedTopDef>,
     aliases: &HashMap<String, String>,
+    partials: &[(String, PartialCall)],
     variants: &HashMap<String, HashMap<String, String>>,
 ) -> TypedExpression {
     let children = node
         .children
         .iter()
-        .map(|child| rewrite_specialized_calls(child, definitions, aliases, variants))
+        .map(|child| rewrite_specialized_calls(child, definitions, aliases, partials, variants))
         .collect::<Vec<_>>();
     let mut expr = node.expr.clone();
     if let Expression::Apply(items) = &node.expr {
@@ -799,28 +945,14 @@ fn rewrite_specialized_calls(
                 .iter()
                 .map(|child| child.expr.clone())
                 .collect::<Vec<_>>();
-            if let Some(Expression::Word(name)) = items.first() {
-                let resolved = resolve_top_level_alias(name, aliases);
-                if let (Some(definition), Some(target)) = (
-                    definitions.get(&resolved),
-                    variants.get(&resolved),
-                ) {
-                    if let Ok(Some(function)) = parse_lambda(&definition.expr) {
-                        let supplied = node.children.len().saturating_sub(1);
-                        let params = node
-                            .children
-                            .iter()
-                            .skip(1)
-                            .map(|child| child.typ.clone())
-                            .collect::<Option<Vec<_>>>();
-                        if supplied == function.params.len() {
-                            if let (Some(params), Some(result)) = (params, node.typ.clone()) {
-                                if let Some(variant) = target.get(&call_signature_key(&params, &result)) {
-                                    rewritten_items[0] = Expression::Word(variant.clone());
-                                }
-                            }
-                        }
-                    }
+            if let Some((index, name, params, result)) =
+                concrete_call(node, definitions, aliases, partials)
+            {
+                if let Some(variant) = variants
+                    .get(&name)
+                    .and_then(|v| v.get(&call_signature_key(&params, &result)))
+                {
+                    rewritten_items[index] = Expression::Word(variant.clone());
                 }
             }
             expr = Expression::Apply(rewritten_items);
@@ -884,15 +1016,24 @@ fn scoped_expression_key(function: &str, expression: &Expression) -> String {
 /// `TypedExpression` deliberately has no source-node ID, but a function body
 /// is emitted exactly once, so this scope is sufficient to keep independent
 /// library locals (for example several `(let out [])` forms) separate.
-fn collect_scoped_binding_vector_layouts(
+fn collect_scoped_binding_layouts(
     node: &TypedExpression,
     function: &str,
     out: &mut HashMap<String, bool>,
+    types: &mut HashMap<String, Type>,
 ) {
     if let Expression::Apply(items) = &node.expr {
+        // Reading a scalar from a temporary vector ends the owner's
+        // lifetime. A managed element may still borrow from the vector.
+        if let Some(typ @ Type::List(_)) = &node.typ {
+            types.insert(scoped_expression_key(function, &node.expr), typ.clone());
+        }
         if let [Expression::Word(keyword), _, rhs] = &items[..] {
             if matches!(keyword.as_str(), "let" | "letrec" | "mut") {
                 if let Some(value) = typed_apply_child(node, items.len(), 2) {
+                    if let Some(typ) = &value.typ {
+                        types.insert(scoped_expression_key(function, &node.expr), typ.clone());
+                    }
                     if let (Expression::Apply(vector), Some(Type::List(item))) =
                         (rhs, value.typ.as_ref())
                     {
@@ -909,7 +1050,7 @@ fn collect_scoped_binding_vector_layouts(
         }
     }
     for child in &node.children {
-        collect_scoped_binding_vector_layouts(child, function, out);
+        collect_scoped_binding_layouts(child, function, out, types);
     }
 }
 
@@ -918,8 +1059,15 @@ fn collect_scoped_vector_layouts(
     function: &str,
     out: &mut HashMap<String, Vec<bool>>,
 ) {
-    fn visit(node: &TypedExpression, layouts: &mut HashMap<String, Vec<bool>>) {
-        if let (Expression::Apply(items), Some(Type::List(item))) = (&node.expr, node.typ.as_ref())
+    fn visit(
+        node: &TypedExpression,
+        expected: Option<&Type>,
+        layouts: &mut HashMap<String, Vec<bool>>,
+    ) {
+        // Sibling empty vectors may still have distinct inference variables.
+        // Their enclosing homogeneous vector fixes the type of every element.
+        if let (Expression::Apply(items), Some(Type::List(item))) =
+            (&node.expr, expected.or(node.typ.as_ref()))
         {
             if matches!(items.first(), Some(Expression::Word(head)) if matches!(head.as_str(), "vector" | "string"))
                 && !contains_unresolved_type(item)
@@ -928,15 +1076,21 @@ fn collect_scoped_vector_layouts(
                     .entry(node.expr.to_lisp())
                     .or_default()
                     .push(is_managed_type(item));
+                for index in 1..items.len() {
+                    if let Some(child) = typed_apply_child(node, items.len(), index) {
+                        visit(child, Some(item), layouts);
+                    }
+                }
+                return;
             }
         }
         for child in &node.children {
-            visit(child, layouts);
+            visit(child, None, layouts);
         }
     }
 
     let mut layouts = HashMap::new();
-    visit(node, &mut layouts);
+    visit(node, None, &mut layouts);
     for (expression, occurrences) in layouts {
         out.insert(format!("{function}\u{1f}{expression}"), occurrences);
     }
@@ -1118,6 +1272,13 @@ fn typed_apply_child(
 fn function_ownership_signature(typ: &Type, parameter_count: usize) -> (Vec<bool>, &Type) {
     let mut params = Vec::new();
     let mut current = typ;
+    if parameter_count == 0 {
+        if let Type::Function(input, result) = typ {
+            if matches!(**input, Type::Unit) {
+                return (params, result);
+            }
+        }
+    }
     for _ in 0..parameter_count {
         let Type::Function(parameter, result) = current else {
             break;
@@ -1212,7 +1373,8 @@ impl Emitter {
             callable: self.callable_bindings.clone(),
             vector_ptrs: HashMap::new(),
         };
-        for function in self.functions.clone().into_values() {
+        for (name, function) in self.functions.clone() {
+            self.lambda_scope = Some(name);
             let mut env = root.clone();
             for (index, parameter) in function.params.iter().enumerate() {
                 env.locals
@@ -1227,9 +1389,13 @@ impl Emitter {
             }
             self.collect_closures_in_expression(&function.body, &mut env)?;
         }
+        self.lambda_scope = None;
         let mut main_env = root;
         for item in main_items {
-            self.collect_closures_in_expression(item, &mut main_env)?;
+            // The root already maps top-level bindings to their global slots.
+            // Only nested bindings should introduce a new lexical local.
+            let value = binding_parts(item).map_or(item, |(_, rhs)| rhs);
+            self.collect_closures_in_expression(value, &mut main_env)?;
         }
         Ok(())
     }
@@ -1332,7 +1498,9 @@ impl Emitter {
             self.collect_closures_in_expression(rhs, env)?;
             env.locals
                 .insert(name.to_string(), format!("q_scan_{}", c_ident(name)));
-            let typ = self.binding_types.get(name);
+            let typ = self
+                .scoped_local_type(expression)
+                .or_else(|| self.binding_types.get(name));
             env.managed
                 .insert(name.to_string(), typ.is_some_and(is_managed_type));
             if let Some(arity) = typ.and_then(function_arity) {
@@ -1358,7 +1526,11 @@ impl Emitter {
             .map(|capture| capture.name.as_str())
             .collect::<Vec<_>>()
             .join("\u{1f}");
-        format!("{}\u{1e}{names}", lambda.to_lisp())
+        format!(
+            "{}\u{1e}{}\u{1e}{names}",
+            self.lambda_scope.as_deref().unwrap_or_default(),
+            lambda.to_lisp()
+        )
     }
 
     fn closure_captures(&self, function: &FunctionDef, env: &Env) -> Vec<CaptureDef> {
@@ -1369,7 +1541,12 @@ impl Emitter {
         }
         names
             .into_iter()
-            .filter(|name| env.locals.contains_key(name) && !self.globals.contains_key(name))
+            .filter(|name| {
+                env.locals.get(name).is_some_and(|local| {
+                    // A parameter or local may shadow a top-level binding.
+                    self.globals.get(name) != Some(local)
+                })
+            })
             .map(|name| CaptureDef {
                 callable_arity: env.callable.get(&name).copied(),
                 managed: env.managed.get(&name).copied().unwrap_or(false),
@@ -1378,8 +1555,18 @@ impl Emitter {
             .collect()
     }
 
+    // Identical lambda source can require different ownership in each
+    // concrete specialization of its enclosing function.
+    fn lambda_type(&self, owner: Option<&str>, lambda: &Expression) -> Option<&Type> {
+        let key = lambda.to_lisp();
+        owner
+            .and_then(|name| self.scoped_lambda_types.get(name))
+            .and_then(|types| types.get(&key))
+            .or_else(|| self.lambda_types.get(&key))
+    }
+
     fn configure_lambda_function(&self, lambda: &Expression, function: &mut FunctionDef) {
-        if let Some(typ) = self.lambda_types.get(&lambda.to_lisp()) {
+        if let Some(typ) = self.lambda_type(self.lambda_scope.as_deref(), lambda) {
             let (params, result) = function_ownership_signature(typ, function.params.len());
             function.param_managed = params;
             function.param_callable_arity =
@@ -1401,6 +1588,7 @@ impl Emitter {
         let index = self.closures.len();
         self.closure_ids.insert(key, index);
         self.closures.push(ClosureDef {
+            owner: self.lambda_scope.clone(),
             name: Self::closure_c_name(index),
             function,
             captures,
@@ -1423,7 +1611,12 @@ impl Emitter {
              #include <time.h>\n\
              #include <sys/stat.h>\n\
              #include <limits.h>\n\n\
-             #if defined(__GNUC__) || defined(__clang__)\n\
+             ",
+        );
+        if self.debug_rc {
+            out.push_str(include_str!("c/rc_stats.h"));
+        }
+        out.push_str("#if defined(__GNUC__) || defined(__clang__)\n\
              #define Q_ALWAYS_INLINE static inline __attribute__((always_inline))\n\
              #else\n\
              #define Q_ALWAYS_INLINE static inline\n\
@@ -1476,7 +1669,11 @@ impl Emitter {
                  value->data = (int32_t *)malloc((size_t)cap * sizeof(int32_t));\n\
                  if (!value->data) q_fail(\"Que C runtime error: out of memory\");\n\
                }\n\
-               if (cap > Q_VEC_INLINE) value->cap = cap; return handle;\n\
+               ");
+        if self.debug_rc {
+            out.push_str("q_rc_alloc();\n");
+        }
+        out.push_str("if (cap > Q_VEC_INLINE) value->cap = cap; return handle;\n\
              }\n\
              static int32_t q_vec_new_cap(int32_t cap) { return q_vec_new_cap_kind(cap, 0, 0); }\n\
              static int32_t q_vec_new_cap_refs(int32_t cap) { return q_vec_new_cap_kind(cap, 1, 0); }\n\
@@ -1516,10 +1713,26 @@ impl Emitter {
              // Negative values are non-capturing function tags.  They have no
              // heap ownership but deliberately share the value ABI with heap
              // handles, so retain/release must leave them alone.
-             static int32_t q_vec_retain(int32_t handle) { if (handle > 0) q_vec_at(handle)->refs++; return handle; }\n\
+             static int32_t q_vec_retain(int32_t handle) { ");
+        if self.debug_rc {
+            out.push_str("if (handle > 0) q_rc_retains++; ");
+        }
+        out.push_str(
+            "if (handle > 0) q_vec_at(handle)->refs++; return handle; }\n\
              static int32_t q_vec_release(int32_t handle) {\n\
-               if (handle <= 0) return 0; q_vec *value = q_vec_at(handle); if (--value->refs) return 0;\n\
-               if (value->elem_refs) for (int32_t i = 0; i < value->len; i++) q_vec_release(value->data[i]);\n\
+               if (handle <= 0) return 0; q_vec *value = q_vec_at(handle); ",
+        );
+        if self.debug_rc {
+            out.push_str("q_rc_releases++; ");
+        }
+        out.push_str(
+            "if (--value->refs) return 0;\n\
+               ",
+        );
+        if self.debug_rc {
+            out.push_str("q_rc_deallocations++;\n");
+        }
+        out.push_str("if (value->elem_refs) for (int32_t i = 0; i < value->len; i++) q_vec_release(value->data[i]);\n\
                else for (int32_t i = 0; i < value->len && i < 64; i++) if (value->ref_mask & (UINT64_C(1) << i)) q_vec_release(value->data[i]);\n\
                if (value->data != value->inline_data) free(value->data);\n\
                value->data = value->inline_data; value->len = 0; value->cap = Q_VEC_INLINE; value->elem_refs = 0; value->ref_mask = 0;\n\
@@ -1773,6 +1986,7 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
                 "static int32_t {c_name}({}) {{\n",
                 params.join(", ")
             ));
+            self.lambda_scope = Some(name.clone());
             let previous_function = self.current_function.replace(name.clone());
             self.scoped_vector_layout_offsets.clear();
             let body = self.emit_returning(
@@ -1783,16 +1997,22 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
                 1,
             );
             self.current_function = previous_function;
+            self.lambda_scope = None;
             out.push_str(&body?);
             out.push_str("}\n\n");
         }
 
         for closure in self.closures.clone() {
+            self.lambda_scope = closure.owner.clone();
             out.push_str(&self.emit_closure_definition(&closure)?);
+            self.lambda_scope = None;
             out.push_str("\n");
         }
 
         out.push_str("int main(void) {\n");
+        if self.debug_rc {
+            out.push_str("  atexit(q_rc_report);\n");
+        }
         let mut main_env = Env {
             locals: self.globals.clone().into_iter().collect(),
             managed: self.global_managed.clone(),
@@ -1886,22 +2106,62 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
     /// arity.  The type checker has already verified the richer argument and
     /// result types; direct C uses Que's uniform i32 value ABI here.
     fn emit_apply_trampolines(&self) -> String {
-        let mut arities = BTreeSet::new();
-        for arity in self.callable_bindings.values() {
-            arities.insert(*arity);
-        }
-        for function in self.functions.values() {
-            for arity in function.param_callable_arity.iter().flatten() {
-                arities.insert(*arity);
+        let mut arities: BTreeSet<_> = self.callable_bindings.values().copied().collect();
+        for function in self
+            .functions
+            .values()
+            .chain(self.closures.iter().map(|c| &c.function))
+        {
+            // The type encodes () -> T with a Unit arrow. Dispatch using
+            // actual parameter lists, including zero-argument tags.
+            let first = function.params.len();
+            arities.insert(first);
+            arities.extend(function.param_callable_arity.iter().flatten().copied());
+            if function.returns_managed {
+                for total in crate::op::curried_arities(first, &function.body) {
+                    arities.insert(total);
+                    arities.insert(total - first);
+                }
             }
         }
-        for closure in &self.closures {
-            arities.insert(closure.function.params.len());
-            for arity in closure.function.param_callable_arity.iter().flatten() {
-                arities.insert(*arity);
+        // Smaller dispatchers are emitted first. A literal lambda transfers
+        // its intermediate closure to us until the remaining call completes.
+        let curried_case = |arity: usize,
+                            tag: i32,
+                            function: &FunctionDef,
+                            name: &str,
+                            closure: bool| {
+            let first = function.params.len();
+            if !function.returns_managed
+                || !crate::op::curried_arities(first, &function.body).any(|n| n == arity)
+            {
+                return String::new();
             }
-        }
+            let env = if closure { "q_callable, " } else { "" };
+            let args = |range: std::ops::Range<usize>| {
+                range
+                    .map(|i| format!("q_arg_{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let rest = arity - first;
+            format!("    case {tag}: {{\n      int32_t next = {name}({env}{});\n      int32_t result = q_apply_{rest}(next, {});\n      q_vec_release(next);\n      return result;\n    }}\n", args(0..first), args(first..arity))
+        };
         let mut out = String::new();
+        // A partial resumes at a larger arity, so declare its dispatcher
+        // before the smaller one that calls it.
+        let mut targets = BTreeSet::new();
+        for (_, spec) in &self.partial_calls {
+            arities.insert(spec.remaining);
+            targets.insert(spec.supplied.len() + spec.remaining);
+        }
+        for total in targets {
+            arities.insert(total);
+            out.push_str(&format!(
+                "static int32_t q_apply_{total}(int32_t{});\n",
+                ", int32_t".repeat(total)
+            ));
+        }
         for arity in arities {
             let params = (0..arity)
                 .map(|index| format!("int32_t q_arg_{index}"))
@@ -1929,7 +2189,29 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
                         "      case {tag}: return {}({closure_values});\n",
                         closure.name,
                     ));
+                } else {
+                    out.push_str(&curried_case(
+                        arity,
+                        tag as i32,
+                        &closure.function,
+                        &closure.name,
+                        true,
+                    ));
                 }
+            }
+            for (index, (_, spec)) in self.partial_calls.iter().enumerate() {
+                if spec.remaining != arity {
+                    continue;
+                }
+                let tag = self.closures.len() + index;
+                let total = spec.supplied.len() + arity;
+                let prefix = (1..=spec.supplied.len() + 1)
+                    .map(|i| format!("q_closure->data[{i}]"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                out.push_str(&format!(
+                    "      case {tag}: return q_apply_{total}({prefix}, {values});\n"
+                ));
             }
             out.push_str("      default: q_fail(\"Que C runtime error: closure called with wrong arity\");\n    }\n  }\n");
             out.push_str("  switch (-q_callable - 1) {\n");
@@ -1939,6 +2221,14 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
                     out.push_str(&format!(
                         "    case {tag}: return {}({values});\n",
                         self.c_functions[name]
+                    ));
+                } else {
+                    out.push_str(&curried_case(
+                        arity,
+                        *tag as i32,
+                        function,
+                        &self.c_functions[name],
+                        false,
                     ));
                 }
             }
@@ -1974,32 +2264,75 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
         out
     }
 
+    // Acquire only the selected arm. A new closure already carries an
+    // owner, whereas a callback read from local storage needs a retain.
+    fn emit_owned_callable(&mut self, expr: &Expression, env: &mut Env) -> Result<String, String> {
+        if let Expression::Apply(items) = expr {
+            if let [Expression::Word(op), test, yes, no] = items.as_slice() {
+                if op == "if" {
+                    let test = self.emit_value(test, env)?;
+                    let yes = self.emit_owned_callable(yes, &mut env.clone())?;
+                    let no = self.emit_owned_callable(no, &mut env.clone())?;
+                    return Ok(format!("(({test}) ? ({yes}) : ({no}))"));
+                }
+            }
+        }
+        let value = self.emit_value(expr, env)?;
+        Ok(if self.is_fresh_managed(expr, env) {
+            value
+        } else {
+            format!("q_vec_retain({value})")
+        })
+    }
+
+    // Calls must resolve the same lexical binding as a word in value
+    // position, even when a top-level factory has the same name.
+    fn is_indirect_call(&self, name: &str, env: &Env) -> bool {
+        env.callable.contains_key(name)
+            && (env.locals.contains_key(name) || !self.c_functions.contains_key(name))
+    }
+
     fn emit_dynamic_apply(
         &mut self,
         callee: &Expression,
         args: &[Expression],
         env: &mut Env,
+        own_result: bool,
     ) -> Result<String, String> {
         // C does not define the order in which call arguments are evaluated.
         // Que does: evaluate the callee, then each argument from left to
         // right.  Materialize them before the apply call so closures and
         // mutable expressions cannot observe the host C compiler's choice.
-        let mut expressions = Vec::with_capacity(args.len() + 1);
-        expressions.push(callee.clone());
-        expressions.extend_from_slice(args);
-        let (prelude, values) = self.emit_ordered_values(&expressions, env, "apply_arg")?;
-        let callable = &values[0];
-        let values = &values[1..];
-        Ok(format!(
-            "({{ {prelude}q_apply_{}({}{}) ; }})",
-            args.len(),
-            callable,
-            if values.is_empty() {
-                String::new()
-            } else {
-                format!(", {}", values.join(", "))
-            }
-        ))
+        let choice = matches!(callee, Expression::Apply(parts) if matches!(parts.first(), Some(Expression::Word(op)) if op == "if"));
+        let value = if choice {
+            self.emit_owned_callable(callee, env)?
+        } else {
+            self.emit_value(callee, env)?
+        };
+        let callable = self.fresh_local("apply_arg");
+        let (args_code, mut values) = self.emit_ordered_values(args, env, "apply_arg")?;
+        let prelude = format!("int32_t {callable} = {value}; {args_code}");
+        values.insert(0, callable.clone());
+        let call = format!("q_apply_{}({})", args.len(), values.join(", "));
+        // Generated workers transfer their managed result. Builtin
+        // accessors use immediate tags and may return a borrowed element.
+        let call = if own_result {
+            let result = self.fresh_local("selected_result");
+            let first_builtin = self.functions.len() + 1;
+            format!("({{ int32_t {result} = {call}; if ({callable} <= -{first_builtin}) q_vec_retain({result}); {result}; }})")
+        } else {
+            call
+        };
+        // The trampoline borrows its environment. Finish the call before
+        // dropping a temporary owner, leaving named callables untouched.
+        if choice || self.is_fresh_managed(callee, env) {
+            let result = self.fresh_local("apply_result");
+            Ok(format!(
+                "({{ {prelude}int32_t {result} = {call}; q_vec_release({callable}); {result}; }})"
+            ))
+        } else {
+            Ok(format!("({{ {prelude}{call} ; }})"))
+        }
     }
 
     /// Generated Que functions borrow their arguments. A freshly created
@@ -2098,6 +2431,35 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
         returns_managed: bool,
         indent: usize,
     ) -> Result<String, String> {
+        // The selected branch determines whether to retain a borrowed
+        // result or transfer a fresh owner. Evaluate the test only once.
+        if returns_managed {
+            if let Expression::Apply(items) = expression {
+                if let [Expression::Word(op), test, yes, no] = &items[..] {
+                    if op == "if" {
+                        let test = self.emit_value(test, env)?;
+                        let yes = self.emit_return_value(
+                            yes,
+                            &mut env.clone(),
+                            base_env,
+                            true,
+                            indent + 1,
+                        )?;
+                        let no = self.emit_return_value(
+                            no,
+                            &mut env.clone(),
+                            base_env,
+                            true,
+                            indent + 1,
+                        )?;
+                        let padding = pad(indent);
+                        return Ok(format!(
+                            "{padding}if ({test}) {{\n{yes}{padding}}} else {{\n{no}{padding}}}\n"
+                        ));
+                    }
+                }
+            }
+        }
         let value = self.emit_value(expression, env)?;
         if !returns_managed {
             // The final scalar expression may still read a managed local:
@@ -2395,23 +2757,45 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
         indent: usize,
     ) -> Result<String, String> {
         if let Some((name, rhs)) = binding_parts(expression) {
-            if parse_lambda(rhs)?.is_some() {
-                return Err(format!(
-                    "direct C backend: local function '{}' is not supported yet; bind it at top level",
-                    name
-                ));
-            }
+            let lambda = parse_lambda(rhs)?;
+            let managed = lambda.is_some() || self.binding_managed_for(expression, name);
+            let (value, acquire) = match rhs {
+                Expression::Apply(items)
+                    if managed
+                        && self.callable_bindings.contains_key(name)
+                        && matches!(items.first(), Some(Expression::Word(op)) if op == "if") =>
+                {
+                    (self.emit_owned_callable(rhs, env)?, false)
+                }
+                Expression::Apply(items)
+                    if managed
+                        && match items.first() {
+                            Some(Expression::Apply(_)) => true,
+                            Some(Expression::Word(head)) => self.is_indirect_call(head, env),
+                            _ => false,
+                        } =>
+                {
+                    (
+                        self.emit_dynamic_apply(&items[0], &items[1..], env, true)?,
+                        false,
+                    )
+                }
+                _ => (
+                    self.emit_binding_value(expression, name, rhs, env)?,
+                    managed && !self.is_fresh_managed(rhs, env),
+                ),
+            };
             let c_name = self.fresh_local(name);
-            let managed = self.binding_managed_for(expression, name);
             env.locals.insert(name.to_string(), c_name.clone());
             env.managed.insert(name.to_string(), managed);
-            if let Some(arity) = self.callable_bindings.get(name) {
-                env.callable.insert(name.to_string(), *arity);
+            if let Some(arity) = lambda
+                .map(|f| f.params.len())
+                .or_else(|| self.callable_bindings.get(name).copied())
+            {
+                env.callable.insert(name.to_string(), arity);
             } else {
                 env.callable.remove(name);
             }
-            let value = self.emit_binding_value(expression, name, rhs, env)?;
-            let acquire = managed && !self.is_fresh_managed(rhs, env);
             let value = if acquire {
                 format!("q_vec_retain({value})")
             } else {
@@ -2442,7 +2826,18 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
         ))
     }
 
+    // Closure discovery and local emission must agree on the instantiated
+    // type, even when two workers share exactly the same binding syntax.
+    fn scoped_local_type(&self, expression: &Expression) -> Option<&Type> {
+        let owner = self.lambda_scope.as_deref()?;
+        self.scoped_local_types
+            .get(&scoped_expression_key(owner, expression))
+    }
+
     fn binding_managed_for(&self, expression: &Expression, name: &str) -> bool {
+        if let Some(typ) = self.scoped_local_type(expression) {
+            return is_managed_type(typ);
+        }
         self.binding_managed_expressions
             .get(&expression.to_lisp())
             .copied()
@@ -2640,11 +3035,24 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
             return Ok("0".into());
         }
         let Expression::Word(head) = &items[0] else {
-            return self.emit_dynamic_apply(&items[0], &items[1..], env);
+            return self.emit_dynamic_apply(&items[0], &items[1..], env, false);
         };
         let args = &items[1..];
-        if !self.c_functions.contains_key(head) && env.callable.contains_key(head) {
-            return self.emit_dynamic_apply(&items[0], args, env);
+        if let Some((index, (_, spec))) = self
+            .partial_calls
+            .iter()
+            .enumerate()
+            .find(|(_, (name, _))| name == head)
+        {
+            let tag = self.closures.len() + index;
+            let mut fields = vec![Expression::Int(tag as i32)];
+            fields.extend_from_slice(args);
+            let mut refs = vec![false, true];
+            refs.extend_from_slice(&spec.supplied);
+            return self.emit_product_kind(&fields, &refs, env, true);
+        }
+        if self.is_indirect_call(head, env) {
+            return self.emit_dynamic_apply(&items[0], args, env, false);
         }
         match head.as_str() {
             "as" | "char" => args
@@ -2805,15 +3213,23 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
             out.push_str(&self.emit_statement(item, &mut nested, 0)?);
         }
         let last = &items[items.len() - 1];
-        if self.is_binding(last) || self.is_while(last) {
+        let statement = self.is_binding(last) || self.is_while(last);
+        if statement {
             out.push_str(&self.emit_statement(last, &mut nested, 0)?);
-            out.push_str("int32_t q_block_result = 0; q_block_result; })");
+            out.push_str("int32_t q_block_result = 0; ");
         } else {
             let value = self.emit_value(last, &mut nested)?;
-            out.push_str(&format!(
-                "int32_t q_block_result = {value}; q_block_result; }})"
-            ));
+            out.push_str(&format!("int32_t q_block_result = {value}; "));
         }
+        // An inlined loop often ends in its scalar accumulator. Release
+        // the block's owners only when no result can alias one of them.
+        if statement
+            || matches!(last, Expression::Int(_) | Expression::Dec(_))
+            || matches!(last, Expression::Word(name) if nested.managed.get(name) == Some(&false))
+        {
+            out.push_str(&self.emit_scope_releases(env, &nested, None, 0));
+        }
+        out.push_str("q_block_result; })");
         Ok(out)
     }
 
@@ -3028,8 +3444,13 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
                 }
             });
         let handle = self.fresh_local("closure");
+        let count = if self.debug_rc {
+            "q_rc_closures++; "
+        } else {
+            ""
+        };
         let mut out = format!(
-            "({{ int32_t {handle} = q_vec_new_product({}, UINT64_C({ref_mask})); q_vec_set({handle}, 0, {tag}); ",
+            "({{ {count}int32_t {handle} = q_vec_new_product({}, UINT64_C({ref_mask})); q_vec_set({handle}, 0, {tag}); ",
             captures.len() + 1,
         );
         for (index, capture) in captures.iter().enumerate() {
@@ -3098,16 +3519,64 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
             .collect()
     }
 
+    // Managed returns from closure workers already carry an owner.
+    // Use the worker's inferred signature, since the i32 trampoline
+    // also carries scalar results which must never be released.
+    fn temporary_call_returns_managed(&self, callee: &Expression, arity: usize) -> bool {
+        let Expression::Apply(call) = callee else {
+            return false;
+        };
+        let Some(Expression::Word(name)) = call.first() else {
+            return false;
+        };
+        let mut lambda = if name == "lambda" {
+            callee
+        } else {
+            let Some(factory) = self.functions.get(name) else {
+                return false;
+            };
+            if factory.params.len() + 1 != call.len() {
+                return false;
+            }
+            &factory.body
+        };
+        while let Expression::Apply(forms) = lambda {
+            match forms.first() {
+                Some(Expression::Word(op)) if op == "lambda" && forms.len() == arity + 2 => {
+                    let owner = if name == "lambda" {
+                        self.lambda_scope.as_deref()
+                    } else {
+                        Some(name.as_str())
+                    };
+                    return self.lambda_type(owner, lambda).is_some_and(|typ| {
+                        is_managed_type(function_ownership_signature(typ, arity).1)
+                    });
+                }
+                Some(Expression::Word(op)) if (op == "do" || op == "block") && forms.len() > 1 => {
+                    lambda = forms.last().unwrap();
+                }
+                _ => break,
+            }
+        }
+        false
+    }
+
     fn is_fresh_managed(&self, expression: &Expression, env: &Env) -> bool {
         match expression {
             // A payload enum is boxed even for a zero-field variant. Its
             // source form is a word (`Empty`, `None`, ...), but evaluating it
             // allocates a new owned product handle.
             Expression::Word(word) => self.enum_variant(word).is_some_and(|(boxed, _)| boxed),
+            Expression::Apply(items) if matches!(items.first(), Some(Expression::Apply(_))) => {
+                self.temporary_call_returns_managed(&items[0], items.len() - 1)
+            }
             Expression::Apply(items) => {
                 let Some(Expression::Word(head)) = items.first() else {
                     return false;
                 };
+                if self.partial_calls.iter().any(|(name, _)| name == head) {
+                    return true;
+                }
                 if head == "vector" || head == "tuple" || self.records.contains_key(head) {
                     return true;
                 }
@@ -3436,12 +3905,66 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
             .flatten()
     }
 
+    // Dynamic calls can return an owned vector even though the callee
+    // is absent from the direct function table. Normalize builtin borrows
+    // through the same path as a managed let binding.
+    fn owned_vector_input(
+        &mut self,
+        expr: &Expression,
+        env: &mut Env,
+    ) -> Result<Option<String>, String> {
+        if let Expression::Apply(items) = expr {
+            if let Some(head) = items.first() {
+                if matches!(head, Expression::Apply(_))
+                    || matches!(head, Expression::Word(name) if self.is_indirect_call(name, env))
+                {
+                    return self
+                        .emit_dynamic_apply(head, &items[1..], env, true)
+                        .map(Some);
+                }
+            }
+        }
+        if self.is_fresh_managed(expr, env) {
+            return self.emit_value(expr, env).map(Some);
+        }
+        Ok(None)
+    }
+
+    fn read_temporary_scalar(
+        &mut self,
+        vector: &Expression,
+        index: &Expression,
+        env: &mut Env,
+    ) -> Result<Option<String>, String> {
+        if !matches!(self.scoped_local_type(vector), Some(Type::List(item))
+            if !contains_unresolved_type(item) && !is_managed_type(item))
+        {
+            return Ok(None);
+        }
+        let Some(input) = self.owned_vector_input(vector, env)? else {
+            return Ok(None);
+        };
+        let offset = self.emit_value(index, env)?;
+        let idx = self.fresh_local("get_index");
+        let vec = self.fresh_local("get_input");
+        let val = self.fresh_local("get_result");
+        Ok(Some(format!(
+            "({{ int32_t {idx} = {offset}; int32_t {vec} = {input}; int32_t {val} = q_vec_get({vec}, {idx}); q_vec_release({vec}); {val}; }})"
+        )))
+    }
+
     fn emit_vector_length(&mut self, args: &[Expression], env: &mut Env) -> Result<String, String> {
         if args.len() != 1 {
             return Err("direct C backend: vector length expects one operand".into());
         }
         if let Some(pointer) = self.scalar_vector_pointer(&args[0], env) {
             Ok(format!("q_vec_len_i32_ptr({pointer})"))
+        } else if let Some(input) = self.owned_vector_input(&args[0], env)? {
+            let vec = self.fresh_local("len_input");
+            let len = self.fresh_local("len_result");
+            Ok(format!(
+                "({{ int32_t {vec} = {input}; int32_t {len} = q_vec_len({vec}); q_vec_release({vec}); {len}; }})"
+            ))
         } else {
             self.emit_unary_call("q_vec_len", args, env)
         }
@@ -3454,6 +3977,8 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
         if let Some(pointer) = self.scalar_vector_pointer(&args[1], env) {
             let index = self.emit_value(&args[0], env)?;
             Ok(format!("q_vec_get_i32_ptr({pointer}, {index})"))
+        } else if let Some(read) = self.read_temporary_scalar(&args[1], &args[0], env)? {
+            Ok(read)
         } else {
             self.emit_binary_reversed("q_vec_get", args, env)
         }
@@ -3465,6 +3990,8 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
         }
         if let Some(pointer) = self.scalar_vector_pointer(&args[0], env) {
             Ok(format!("q_vec_get_i32_ptr({pointer}, 0)"))
+        } else if let Some(read) = self.read_temporary_scalar(&args[0], &Expression::Int(0), env)? {
+            Ok(read)
         } else {
             self.emit_unary_call_with_const("q_vec_get", args, env, 0)
         }
@@ -3677,6 +4204,16 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
         field_refs: &[bool],
         env: &mut Env,
     ) -> Result<String, String> {
+        self.emit_product_kind(args, field_refs, env, false)
+    }
+
+    fn emit_product_kind(
+        &mut self,
+        args: &[Expression],
+        field_refs: &[bool],
+        env: &mut Env,
+        closure: bool,
+    ) -> Result<String, String> {
         if args.len() != field_refs.len() {
             return Err("direct C backend: product field metadata is inconsistent".into());
         }
@@ -3697,18 +4234,32 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
             });
         let handle = self.fresh_local("product");
         let product = self.fresh_local("product_ptr");
+        let count = if self.debug_rc {
+            if closure {
+                "q_rc_closures++; "
+            } else {
+                "q_rc_records++; "
+            }
+        } else {
+            ""
+        };
         let mut out = format!(
-            "({{ int32_t {handle} = q_vec_new_product({}, UINT64_C({ref_mask})); q_vec *{product} = q_vec_at({handle}); ",
+            "({{ {count}int32_t {handle} = q_vec_new_product({}, UINT64_C({ref_mask})); q_vec *{product} = q_vec_at({handle}); ",
             args.len()
         );
         for (index, (arg, field_ref)) in args.iter().zip(field_refs).enumerate() {
             let item = self.fresh_local("field");
-            let value = self.emit_value(arg, env)?;
+            let callable = closure && index == 1;
+            let value = if callable {
+                self.emit_owned_callable(arg, env)?
+            } else {
+                self.emit_value(arg, env)?
+            };
             out.push_str(&format!("int32_t {item} = {value}; "));
             // A fresh managed field already owns exactly the reference being
             // transferred into this new product. Borrowed fields need one
             // retain. Scalar fields need neither operation.
-            if *field_ref && !self.is_fresh_managed(arg, env) {
+            if *field_ref && !callable && !self.is_fresh_managed(arg, env) {
                 out.push_str(&format!("q_vec_retain({item}); "));
             }
             out.push_str(&format!("{product}->data[{index}] = {item}; "));
@@ -4101,6 +4652,8 @@ mod tests {
         let (functions, records, main) = split_program(&source).unwrap();
         let needed = reachable_functions(&functions, &main);
         let mut emitter = Emitter {
+            partial_calls: Vec::new(),
+            debug_rc: false,
             functions: functions
                 .into_iter()
                 .filter(|(name, _)| needed.contains(name))
@@ -4109,6 +4662,8 @@ mod tests {
             function_tags: HashMap::from([("fib".into(), 0)]),
             callable_bindings: HashMap::new(),
             lambda_types: HashMap::new(),
+            scoped_lambda_types: HashMap::new(),
+            scoped_local_types: HashMap::new(),
             closures: Vec::new(),
             closure_ids: HashMap::new(),
             records,
@@ -4125,6 +4680,7 @@ mod tests {
             tuple_field_refs_expressions: HashMap::new(),
             table_key_refs_expressions: HashMap::new(),
             binding_types: HashMap::new(),
+            lambda_scope: None,
             current_function: None,
             local_id: 0,
         };
@@ -4192,11 +4748,15 @@ mod tests {
             .map(|(index, name)| (name, format!("q_global_{index}")))
             .collect();
         let mut emitter = Emitter {
+            partial_calls: Vec::new(),
+            debug_rc: false,
             functions,
             c_functions: HashMap::new(),
             function_tags: HashMap::new(),
             callable_bindings: HashMap::new(),
             lambda_types: HashMap::new(),
+            scoped_lambda_types: HashMap::new(),
+            scoped_local_types: HashMap::new(),
             closures: Vec::new(),
             closure_ids: HashMap::new(),
             records,
@@ -4213,6 +4773,7 @@ mod tests {
             tuple_field_refs_expressions: HashMap::new(),
             table_key_refs_expressions: HashMap::new(),
             binding_types: HashMap::new(),
+            lambda_scope: None,
             current_function: None,
             local_id: 0,
         };
@@ -4370,7 +4931,7 @@ mod tests {
     #[test]
     fn direct_c_keeps_integer_queue_storage_scalar() {
         let program = r#"(do
-            (let q (Vector->Que 0 (range 1 20)))
+            (let q (Vector->Que (range 1 20)))
             (mut acc 0)
             (while (not (Que/empty? q))
               (+= acc (Que/first q))
@@ -4389,8 +4950,8 @@ mod tests {
         .unwrap();
         let c = compile_program_to_c_typed(&typed).unwrap();
 
-        // Que/new stores its backing vector and its data vector together.
-        // The outer pair owns vectors, while the empty data vector for an
+        // Que/new stores the left and right vectors together.
+        // The outer pair owns vectors, while both inner vectors for an
         // Int queue must remain scalar storage.  Mixing those layouts makes
         // deque! read reference-count bits as queue elements and can loop.
         assert!(c.contains("q_vec_new_cap_refs(2)"), "{c}");
@@ -4400,8 +4961,8 @@ mod tests {
     #[test]
     fn direct_c_specializes_mixed_queue_element_layouts() {
         let program = r#"(do
-            (let a (Vector->Que 0 [1]))
-            (let b (Vector->Que [0] [[4 5] [6 7]]))
+            (let a (Vector->Que [1]))
+            (let b (Vector->Que [[4 5] [6 7]]))
             (let v (Que/first b))
             (sum v))"#;
         let std = crate::baked::load_ast();

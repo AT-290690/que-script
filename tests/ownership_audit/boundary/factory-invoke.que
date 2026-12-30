@@ -1,0 +1,1 @@
+(let make (lambda (n) (lambda () n))) (let invoke (lambda (f) (f))) (invoke (make 7))

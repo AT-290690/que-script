@@ -1,0 +1,2 @@
+(let run (lambda (n) (let f (lambda () n)) (empty! [1]) (f)))
+(run 7)

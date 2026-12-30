@@ -70,7 +70,8 @@ Set this to nil when another package manages the language server."
   '("lambda" "comp" "if" "let" "letrec" "letmacro" "mut" "variable"
     "do" "block" "while" "enum" "record" "match" "match/string" "cond"
     "unless" "when" "when-not" "loop" "and" "or" "not" "quote" "qq"
-    "uq" "uqs" "gensym" "macroexpand" "macroexpand-1" "as" "sig")
+    "uq" "uqs" "gensym" "macroexpand" "macroexpand-1" "as" "sig"
+    "requires" "ensures")
   "Calque special forms and control-flow words.")
 
 (defconst que--builtins
