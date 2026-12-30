@@ -1,6 +1,5 @@
 [book]
 title = "The Calque Scripting Language"
-authors = ["Anthony Tonev"]
 language = "en"
 src = "src"
 

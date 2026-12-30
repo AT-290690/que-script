@@ -1,15 +1,13 @@
 # Introduction
 
-Calque is a statically typed Lisp for writing scripts. I built it to find out
-how much a compiler can tell me about a program’s safety while I’m still
-writing it.
+Calque is a statically typed Lisp for writing scripts. A program is a
+sequence of expressions. The last expression gives the program its result.
 
-Take `(map square xs)`. I want to write those three words and have the
-compiler point to that call if the numbers in `xs` might be too large to
-square. I also want to be able to follow the code all the way down to the
-loop that runs it.
-
-— Anthony Tonev
+In a function call, the function comes first. For example, `(map square xs)`
+calls `map` with two arguments, the function `square` and the vector `xs`.
+If `xs` contains integers, the compiler infers that the result is also
+a vector of integers. In strict mode, it also checks whether each square
+fits in an `Int`.
 
 ## Discover Calque in five minutes
 
@@ -40,10 +38,11 @@ It’s written in Calque and updates a local running total. Callers can use
 `sum` without thinking about the index or accumulator. The implementation
 can use [explicit mutation](language/mutation.md) without changing its input.
 
-### Change one number
+### Check whether the arithmetic is safe
 
-Replace the final `6` with `50000`. Both programs still have the inferred
-result type `Int`. Now run the modified program in strict mode.
+Replace the final `6` with `50000`. The sum still has the inferred type
+`Int`, but the values flowing through the pipeline have changed.
+Run the modified program in strict mode.
 
 ```sh
 que tour.que --strict-debug
@@ -55,8 +54,8 @@ The compiler flags **`(map square)`** before the program runs. The number
 the largest signed 32-bit integer, 2,147,483,647.
 
 Try `346` in the same position. The verifier can bound the inputs to
-`square` and the warning goes away. With an unknown input, the same
-warning can mean the compiler lacks enough information to prove safety.
+`square` and the diagnostic goes away. With an unknown input, the same
+diagnostic can mean the compiler lacks enough information to prove safety.
 [Correctness analysis](language/correctness.md) explains what it can infer
 and how to inspect a warning.
 
@@ -119,7 +118,7 @@ Then look at the allocation counts. They give you a concrete way to ask
 what the functional pipeline costs. The report describes the generated
 code. Measuring runtime still takes a benchmark.
 
-### Test the compiler itself
+### Follow a shared vector through mutation
 
 What should happen to a row when you clear the vector that held it?
 
@@ -133,22 +132,20 @@ What should happen to a row when you clear the vector that held it?
 ; [[1]]
 ```
 
-This is a [reduced regression case](https://github.com/AT-290690/que-script/blob/fb2dbd13cf440c42a0bbc68d0db07bbca4bd9393/tests/ownership_audit/minimized/alias-clear.que)
-from the ownership audit. The names `r` and `q` refer to the same outer
-vector. Clearing it removes its reference to the inner row, but `x` still
-needs that row. The compiler must keep it alive.
+`(let r q)` gives the same vector a second name. Calling `(empty! r)`
+also empties `q`. By then, `x` already refers to the inner vector `[1]`,
+so that row stays alive. The final expression `[x]` puts it in a new
+outer vector, giving `[[1]]`.
 
 Run this example with `--debug` and you’ll also see a warning at
 `(get 0 q)`. This call supplies a row, but the function itself accepts an
 empty vector too. The test checks what happens to the row on this input.
 The verifier asks whether the read is safe for every input the function accepts.
 
-The original audit covered 677 programs. One class of failures involved
-mutations through aliases changing values read earlier. Today the
-[ownership tests](https://github.com/AT-290690/que-script/tree/fb2dbd13cf440c42a0bbc68d0db07bbca4bd9393/tests/ownership_audit)
-compare results against expected values across checked Wasm, optimized
-Wasm and native C. Separate checks count live objects, retains and releases.
-A program can print the right answer and still leak memory.
+Calque uses [reference counting](language/memory.md) to keep shared values
+alive until their last owner releases them. This example is also an
+[ownership regression test](https://github.com/AT-290690/que-script/blob/fb2dbd13cf440c42a0bbc68d0db07bbca4bd9393/tests/ownership_audit/minimized/alias-clear.que)
+for the WebAssembly and C backends.
 
 ### Read the same pipeline in Clojure
 

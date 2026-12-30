@@ -158,8 +158,95 @@ class DebugRc(unittest.TestCase):
         for name, (program, expected) in workloads():
             if name.startswith(("captures-", "polymorphic-")) and name.endswith("/10000"):
                 with self.subTest(workload=name):
-                    bound = 3 if name.startswith("polymorphic-") else 5
-                    self.check_closure_program(program, expected, max_live=bound, check_balance=True)
+                    bound = 5 if name.startswith(("captures-", "polymorphic-factory-wrapped/")) else 3
+                    self.check_closure_program(
+                        program, expected, max_live=bound, check_balance=True,
+                        modes=MODES + UNOPTIMIZED if name.startswith("polymorphic-factory") else MODES,
+                    )
+
+    def test_runtime_factory_selection(self):
+        for name, (program, expected) in workloads():
+            if name.startswith("dynamic-factory-") and name.endswith("/10000"):
+                with self.subTest(workload=name):
+                    self.check_closure_program(
+                        program, expected, 3, check_balance=True, modes=MODES + UNOPTIMIZED,
+                    )
+
+    def test_runtime_factory_selection_preserves_order(self):
+        for selector, expected in [
+            ("(if (= i 0) small large)", "514"),
+            ("(get i [small medium large])", "334"),
+        ]:
+            program = f"""(let small (lambda (x) (lambda (y) (+ x y))))
+(let medium (lambda (x) (lambda (y) (+ x y 10))))
+(let large (lambda (x) (lambda (y) (+ x y 100))))
+(let choose (lambda (i x)
+  (let maker {selector})
+  (maker x)))
+(let run (lambda (n)
+  (mut total 0)
+  (mut i 0)
+  (while (< i n)
+    (let f (choose i i))
+    (alter! total (+ total (* (+ 1 i) (f 1))))
+    (++ i))
+  total))
+(run 3)"""
+            with self.subTest(selector=selector):
+                self.check_closure_program(
+                    program, expected, 2, check_balance=True, modes=MODES + UNOPTIMIZED,
+                )
+
+    def test_checked_factory_lookup_preserves_bounds_check(self):
+        program = """(let first-maker (lambda (x) (lambda (y) (+ x y))))
+(let second-maker (lambda (x) (lambda (y) (- x y))))
+(let choose (lambda (i x)
+  (let maker (get i [first-maker second-maker]))
+  (maker x)))
+(let run (lambda (i)
+  (let f (choose i 5))
+  (f 2)))
+(run 2)"""
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "bounds.que"
+            source.write_text(program)
+            env = {k: v for k, v in os.environ.items() if not k.startswith("QUE_")}
+            result = execute(QUE, source, "checked", env, True)
+            self.assertEqual(result["status"], "error", result)
+            self.assertIn("runtime error", result["stderr"])
+
+    def test_factory_specialization_respects_lexical_names(self):
+        # A user function may have the same name as a generated worker.
+        # The callback parameter also shadows the top-level factory.
+        self.check_closure_program(
+            """(let __factory_0 (lambda (n) (+ 1 n)))
+(let make (lambda (x) (let saved x) (lambda (n) saved)))
+(let use-other (lambda (make x) (make x)))
+(let run (lambda (i)
+  (let f (make i))
+  (let g (make [i]))
+  (let row (g 0))
+  (+ (use-other __factory_0 i) (f 2) (get 0 row))))
+(run 7)""",
+            "22", 3, check_balance=True, modes=MODES + UNOPTIMIZED,
+        )
+
+    def test_length_releases_temporary_and_preserves_borrowed_vector(self):
+        for read, expected in [("(car (f 0))", "7"), ("(length (f 0))", "4"), ("(get 1 (f 0))", "3")]:
+            program = f"""(let make (lambda (x)
+  (let saved (if (= (length [1]) 1) x x))
+  (lambda (n) saved)))
+(let run (lambda (n)
+  (let row [n])
+  (let f (make row))
+  (let size (length row))
+  (push! size row)
+  (+ (length row) {read})))
+(run 5)"""
+            with self.subTest(read=read):
+                self.check_closure_program(
+                    program, expected, 3, check_balance=True, modes=MODES + UNOPTIMIZED,
+                )
 
     def test_partial_callbacks_survive_repeated_calls(self):
         for name, (program, expected) in workloads():

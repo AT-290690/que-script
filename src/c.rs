@@ -191,6 +191,7 @@ struct Emitter {
     callable_bindings: HashMap<String, usize>,
     lambda_types: HashMap<String, Type>,
     scoped_lambda_types: HashMap<String, HashMap<String, Type>>,
+    scoped_local_types: HashMap<String, Type>,
     closures: Vec<ClosureDef>,
     closure_ids: HashMap<String, usize>,
     records: BTreeMap<String, RecordDef>,
@@ -335,6 +336,7 @@ pub(crate) fn compile_program_to_c_with_rc(
     let mut function_params_managed = HashMap::new();
     let mut lambda_types = HashMap::new();
     let mut scoped_lambda_types = HashMap::new();
+    let mut scoped_local_types = HashMap::new();
     // The standard library is deliberately polymorphic.  The i32 C ABI is
     // compact, but generic helpers such as Table/set/raw! and flat still need
     // to know whether their T is an immediate scalar or a retained handle.
@@ -344,10 +346,11 @@ pub(crate) fn compile_program_to_c_with_rc(
     // monomorphization.
     let (typed_definitions, typed_aliases) = top_level_typed_definitions(&optimized);
     for (name, definition) in &typed_definitions {
-        collect_scoped_binding_vector_layouts(
+        collect_scoped_binding_layouts(
             &definition.node,
             name,
             &mut scoped_binding_vector_element_refs,
+            &mut scoped_local_types,
         );
         collect_scoped_vector_layouts(&definition.node, name, &mut scoped_vector_element_refs);
     }
@@ -472,10 +475,11 @@ pub(crate) fn compile_program_to_c_with_rc(
                 &partial_calls,
                 &function_variants,
             );
-            collect_scoped_binding_vector_layouts(
+            collect_scoped_binding_layouts(
                 &specialized,
                 &emitted_name,
                 &mut scoped_binding_vector_element_refs,
+                &mut scoped_local_types,
             );
             collect_scoped_vector_layouts(
                 &specialized,
@@ -575,6 +579,7 @@ pub(crate) fn compile_program_to_c_with_rc(
         callable_bindings,
         lambda_types,
         scoped_lambda_types,
+        scoped_local_types,
         closures: Vec::new(),
         closure_ids: HashMap::new(),
         records,
@@ -1011,15 +1016,24 @@ fn scoped_expression_key(function: &str, expression: &Expression) -> String {
 /// `TypedExpression` deliberately has no source-node ID, but a function body
 /// is emitted exactly once, so this scope is sufficient to keep independent
 /// library locals (for example several `(let out [])` forms) separate.
-fn collect_scoped_binding_vector_layouts(
+fn collect_scoped_binding_layouts(
     node: &TypedExpression,
     function: &str,
     out: &mut HashMap<String, bool>,
+    types: &mut HashMap<String, Type>,
 ) {
     if let Expression::Apply(items) = &node.expr {
+        // Reading a scalar from a temporary vector ends the owner's
+        // lifetime. A managed element may still borrow from the vector.
+        if let Some(typ @ Type::List(_)) = &node.typ {
+            types.insert(scoped_expression_key(function, &node.expr), typ.clone());
+        }
         if let [Expression::Word(keyword), _, rhs] = &items[..] {
             if matches!(keyword.as_str(), "let" | "letrec" | "mut") {
                 if let Some(value) = typed_apply_child(node, items.len(), 2) {
+                    if let Some(typ) = &value.typ {
+                        types.insert(scoped_expression_key(function, &node.expr), typ.clone());
+                    }
                     if let (Expression::Apply(vector), Some(Type::List(item))) =
                         (rhs, value.typ.as_ref())
                     {
@@ -1036,7 +1050,7 @@ fn collect_scoped_binding_vector_layouts(
         }
     }
     for child in &node.children {
-        collect_scoped_binding_vector_layouts(child, function, out);
+        collect_scoped_binding_layouts(child, function, out, types);
     }
 }
 
@@ -1484,7 +1498,9 @@ impl Emitter {
             self.collect_closures_in_expression(rhs, env)?;
             env.locals
                 .insert(name.to_string(), format!("q_scan_{}", c_ident(name)));
-            let typ = self.binding_types.get(name);
+            let typ = self
+                .scoped_local_type(expression)
+                .or_else(|| self.binding_types.get(name));
             env.managed
                 .insert(name.to_string(), typ.is_some_and(is_managed_type));
             if let Some(arity) = typ.and_then(function_arity) {
@@ -2269,6 +2285,13 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
         })
     }
 
+    // Calls must resolve the same lexical binding as a word in value
+    // position, even when a top-level factory has the same name.
+    fn is_indirect_call(&self, name: &str, env: &Env) -> bool {
+        env.callable.contains_key(name)
+            && (env.locals.contains_key(name) || !self.c_functions.contains_key(name))
+    }
+
     fn emit_dynamic_apply(
         &mut self,
         callee: &Expression,
@@ -2748,10 +2771,7 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
                     if managed
                         && match items.first() {
                             Some(Expression::Apply(_)) => true,
-                            Some(Expression::Word(head)) => {
-                                !self.c_functions.contains_key(head)
-                                    && env.callable.contains_key(head)
-                            }
+                            Some(Expression::Word(head)) => self.is_indirect_call(head, env),
                             _ => false,
                         } =>
                 {
@@ -2806,7 +2826,18 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
         ))
     }
 
+    // Closure discovery and local emission must agree on the instantiated
+    // type, even when two workers share exactly the same binding syntax.
+    fn scoped_local_type(&self, expression: &Expression) -> Option<&Type> {
+        let owner = self.lambda_scope.as_deref()?;
+        self.scoped_local_types
+            .get(&scoped_expression_key(owner, expression))
+    }
+
     fn binding_managed_for(&self, expression: &Expression, name: &str) -> bool {
+        if let Some(typ) = self.scoped_local_type(expression) {
+            return is_managed_type(typ);
+        }
         self.binding_managed_expressions
             .get(&expression.to_lisp())
             .copied()
@@ -3020,7 +3051,7 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
             refs.extend_from_slice(&spec.supplied);
             return self.emit_product_kind(&fields, &refs, env, true);
         }
-        if !self.c_functions.contains_key(head) && env.callable.contains_key(head) {
+        if self.is_indirect_call(head, env) {
             return self.emit_dynamic_apply(&items[0], args, env, false);
         }
         match head.as_str() {
@@ -3874,12 +3905,66 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
             .flatten()
     }
 
+    // Dynamic calls can return an owned vector even though the callee
+    // is absent from the direct function table. Normalize builtin borrows
+    // through the same path as a managed let binding.
+    fn owned_vector_input(
+        &mut self,
+        expr: &Expression,
+        env: &mut Env,
+    ) -> Result<Option<String>, String> {
+        if let Expression::Apply(items) = expr {
+            if let Some(head) = items.first() {
+                if matches!(head, Expression::Apply(_))
+                    || matches!(head, Expression::Word(name) if self.is_indirect_call(name, env))
+                {
+                    return self
+                        .emit_dynamic_apply(head, &items[1..], env, true)
+                        .map(Some);
+                }
+            }
+        }
+        if self.is_fresh_managed(expr, env) {
+            return self.emit_value(expr, env).map(Some);
+        }
+        Ok(None)
+    }
+
+    fn read_temporary_scalar(
+        &mut self,
+        vector: &Expression,
+        index: &Expression,
+        env: &mut Env,
+    ) -> Result<Option<String>, String> {
+        if !matches!(self.scoped_local_type(vector), Some(Type::List(item))
+            if !contains_unresolved_type(item) && !is_managed_type(item))
+        {
+            return Ok(None);
+        }
+        let Some(input) = self.owned_vector_input(vector, env)? else {
+            return Ok(None);
+        };
+        let offset = self.emit_value(index, env)?;
+        let idx = self.fresh_local("get_index");
+        let vec = self.fresh_local("get_input");
+        let val = self.fresh_local("get_result");
+        Ok(Some(format!(
+            "({{ int32_t {idx} = {offset}; int32_t {vec} = {input}; int32_t {val} = q_vec_get({vec}, {idx}); q_vec_release({vec}); {val}; }})"
+        )))
+    }
+
     fn emit_vector_length(&mut self, args: &[Expression], env: &mut Env) -> Result<String, String> {
         if args.len() != 1 {
             return Err("direct C backend: vector length expects one operand".into());
         }
         if let Some(pointer) = self.scalar_vector_pointer(&args[0], env) {
             Ok(format!("q_vec_len_i32_ptr({pointer})"))
+        } else if let Some(input) = self.owned_vector_input(&args[0], env)? {
+            let vec = self.fresh_local("len_input");
+            let len = self.fresh_local("len_result");
+            Ok(format!(
+                "({{ int32_t {vec} = {input}; int32_t {len} = q_vec_len({vec}); q_vec_release({vec}); {len}; }})"
+            ))
         } else {
             self.emit_unary_call("q_vec_len", args, env)
         }
@@ -3892,6 +3977,8 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
         if let Some(pointer) = self.scalar_vector_pointer(&args[1], env) {
             let index = self.emit_value(&args[0], env)?;
             Ok(format!("q_vec_get_i32_ptr({pointer}, {index})"))
+        } else if let Some(read) = self.read_temporary_scalar(&args[1], &args[0], env)? {
+            Ok(read)
         } else {
             self.emit_binary_reversed("q_vec_get", args, env)
         }
@@ -3903,6 +3990,8 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
         }
         if let Some(pointer) = self.scalar_vector_pointer(&args[0], env) {
             Ok(format!("q_vec_get_i32_ptr({pointer}, 0)"))
+        } else if let Some(read) = self.read_temporary_scalar(&args[0], &Expression::Int(0), env)? {
+            Ok(read)
         } else {
             self.emit_unary_call_with_const("q_vec_get", args, env, 0)
         }
@@ -4574,6 +4663,7 @@ mod tests {
             callable_bindings: HashMap::new(),
             lambda_types: HashMap::new(),
             scoped_lambda_types: HashMap::new(),
+            scoped_local_types: HashMap::new(),
             closures: Vec::new(),
             closure_ids: HashMap::new(),
             records,
@@ -4666,6 +4756,7 @@ mod tests {
             callable_bindings: HashMap::new(),
             lambda_types: HashMap::new(),
             scoped_lambda_types: HashMap::new(),
+            scoped_local_types: HashMap::new(),
             closures: Vec::new(),
             closure_ids: HashMap::new(),
             records,

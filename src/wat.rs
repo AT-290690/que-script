@@ -3105,6 +3105,7 @@ fn emit_high_arity_apply_i32(
     out
 }
 
+mod factories;
 mod rc_stats;
 
 fn emit_vector_runtime(
@@ -13625,7 +13626,16 @@ fn compile_get(node: &TypedExpression, ctx: &Ctx<'_>) -> Result<String, String> 
                 (compile_expr(xs_node, &nested_ctx)?, false)
             }
         }
-        _ => (compile_expr(xs_node, &nested_ctx)?, false),
+        _ => {
+            // A scalar read cannot borrow its temporary literal container.
+            let release_literal = node
+                .typ
+                .as_ref()
+                .is_some_and(|ty| !is_managed_local_type(ty))
+                && matches!(xs_node.children.first().map(|c| &c.expr),
+                    Some(Expression::Word(w)) if w == "vector");
+            (compile_expr(xs_node, &nested_ctx)?, release_literal)
+        }
     };
     let idx = compile_expr(
         node.children
@@ -16893,7 +16903,7 @@ fn compile_call(node: &TypedExpression, op: &str, ctx: &Ctx<'_>) -> Result<Strin
     if ctx.extern_names.contains(op)
         || (matches!(ret_ty, Type::Function(_, _))
             && !unit_arity_elided
-            && factory_closure(node, ctx).is_some())
+            && constructs_closure(node, ctx))
     {
         return compile_call_with_owned_argument_cleanup(op, args, &ret_ty, ctx);
     }
@@ -16929,9 +16939,10 @@ fn compile_call(node: &TypedExpression, op: &str, ctx: &Ctx<'_>) -> Result<Strin
     Ok(out.join("\n"))
 }
 
-// Resolve only exact calls to a known factory whose final expression
-// constructs a closure. Forwarders and partial calls can return aliases.
-fn factory_closure<'a>(call: &TypedExpression, ctx: &'a Ctx<'_>) -> Option<&'a TypedExpression> {
+// Only a saturated call to a known definition can prove that the
+// result owns its captures. A partial call or an alias needs separate
+// ownership information.
+fn exact_callee<'a>(call: &TypedExpression, ctx: &'a Ctx<'_>) -> Option<&'a TypedExpression> {
     let Expression::Apply(items) = &call.expr else {
         return None;
     };
@@ -16941,10 +16952,24 @@ fn factory_closure<'a>(call: &TypedExpression, ctx: &'a Ctx<'_>) -> Option<&'a T
     if ctx.locals.contains_key(name) {
         return None;
     }
-    let (params, mut body) = lambda_params_and_body(ctx.lambda_bindings.get(name)?)?;
-    if items.len() != params.len() + 1 {
-        return None;
-    }
+    let lambda = ctx.lambda_bindings.get(name)?;
+    (items.len() == lambda_syntax_arity(&lambda.expr) + 1).then_some(lambda)
+}
+
+fn constructs_closure(call: &TypedExpression, ctx: &Ctx<'_>) -> bool {
+    let Some(lambda) = exact_callee(call, ctx) else {
+        return false;
+    };
+    returned_closure(lambda).is_some()
+        || factories::dispatches_to_factories(lambda, |target, arity| {
+            ctx.lambda_bindings.get(target).is_some_and(|callee| {
+                lambda_syntax_arity(&callee.expr) == arity && returned_closure(callee).is_some()
+            })
+        })
+}
+
+fn returned_closure(lambda: &TypedExpression) -> Option<&TypedExpression> {
+    let (_, mut body) = lambda_params_and_body(lambda)?;
     while let Expression::Apply(forms) = &body.expr {
         match forms.first()? {
             Expression::Word(op) if op == "lambda" => return Some(body),
@@ -17048,7 +17073,9 @@ fn temporary_closure_result(
     arity: usize,
     ctx: &Ctx<'_>,
 ) -> Option<ClosureResult> {
-    let lambda = factory_closure(callee, ctx).unwrap_or(callee);
+    let lambda = exact_callee(callee, ctx)
+        .and_then(returned_closure)
+        .unwrap_or(callee);
     let (params, body) = lambda_params_and_body(lambda)?;
     let def = ctx.closure_defs.get(&lambda.expr.to_lisp())?;
     if arity != params.len() || def.direct_only {
@@ -17646,12 +17673,19 @@ fn compile_expr(node: &TypedExpression, ctx: &Ctx<'_>) -> Result<String, String>
                             compile_trusted_typed_vector_literal(op_full, node, ctx)
                         }
                         "length" => {
-                            let a = compile_expr(
-                                node.children
-                                    .get(1)
-                                    .ok_or_else(|| "length missing arg".to_string())?,
-                                ctx,
-                            )?;
+                            let input = node
+                                .children
+                                .get(1)
+                                .ok_or_else(|| "length missing arg".to_string())?;
+                            let a = compile_expr(input, ctx)?;
+                            if should_release_set_rhs(input, ctx.lambda_bindings) {
+                                // Keep the length on the stack while dropping the temporary.
+                                return Ok(format!(
+                                    "{a}\nlocal.tee {}\ni32.load\n{}",
+                                    ctx.tmp_i32,
+                                    emit_release_fresh_owned_temp(ctx.tmp_i32, input.typ.as_ref())
+                                ));
+                            }
                             // `$vec_len` is exactly `local.get $ptr; i32.load`.
                             // Keeping this load inline matters in append-heavy code:
                             // `push!` is lowered through `(length xs)`, so a
@@ -19409,7 +19443,8 @@ fn compile_program_to_wat_build_typed_with_opts(
     let _static_proof_guard = (parse_env_bool_like("QUE_OPT_PROOF_CODEGEN", false)
         || parse_env_bool_like("QUEC_DEBUG_ANALYSIS", false))
     .then(|| StaticProofFactsGuard::install(source_typed_ast));
-    let lowered_typed_ast = lower_data_last_core_forms(source_typed_ast);
+    let mut lowered_typed_ast = lower_data_last_core_forms(source_typed_ast);
+    factories::lower(&mut lowered_typed_ast);
     let typed_ast = &lowered_typed_ast;
     validate_no_rc_cycles(typed_ast)?;
 

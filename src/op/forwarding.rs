@@ -189,6 +189,100 @@ fn fold_aliases(forms: &mut Vec<TypedExpression>, scope: &Scope) {
     }
 }
 
+// A function type erases the distinction between a two-argument worker
+// and a unary factory returning a unary closure. For an immediately used
+// choice of known factories, dispatch before applying the arguments. The
+// selector still runs once, and only the selected call evaluates its args.
+fn selected_call(
+    binding: &TypedExpression,
+    call: &TypedExpression,
+    scope: &Scope,
+) -> Option<(TypedExpression, TypedExpression)> {
+    use Expression::{Apply, Word};
+    let (name, _) = top_level_let_def(&binding.expr)?;
+    let rhs = typed_child_at(binding, 2)?;
+    let (head, args) = call.children.split_first()?;
+    if !matches!(&head.expr, Word(w) if w == name)
+        || count_word_uses_expr(&call.expr, name) != 1
+        || !matches!(call.typ, Some(Type::Function(_, _)))
+    {
+        return None;
+    }
+    let int = |i: usize| TypedExpression {
+        expr: Expression::Int(i as i32),
+        typ: Some(Type::Int),
+        effect: EffectFlags::PURE,
+        children: vec![],
+    };
+    let apply = |children: Vec<TypedExpression>, typ, effect| TypedExpression {
+        expr: Apply(children.iter().map(|c| c.expr.clone()).collect()),
+        children,
+        typ,
+        effect,
+    };
+    let (selector, choices, boolean) = match rhs.children.as_slice() {
+        [op, test, choices @ ..]
+            if matches!(&op.expr, Word(w) if w == "if") && choices.len() == 2 =>
+        {
+            (test.clone(), choices, true)
+        }
+        [op, a, b] if matches!(&op.expr, Word(w) if w == "get") => {
+            // The optimiser uses receiver-first get internally. Keep the
+            // original get and bounds check, replacing function tags with
+            // their positions in the literal vector.
+            let pos = if matches!(a.typ, Some(Type::List(_))) {
+                1
+            } else {
+                2
+            };
+            let vector = if pos == 1 { a } else { b };
+            let (ctor, choices) = vector.children.split_first()?;
+            if !matches!(&ctor.expr, Word(w) if w == "vector") || choices.len() < 2 {
+                return None;
+            }
+            let mut get = rhs.children.clone();
+            let tags = std::iter::once(pure_word("vector"))
+                .chain((0..choices.len()).map(int))
+                .collect();
+            get[pos] = apply(
+                tags,
+                Some(Type::List(Box::new(Type::Int))),
+                EffectFlags::PURE,
+            );
+            (apply(get, Some(Type::Int), rhs.effect), choices, false)
+        }
+        _ => return None,
+    };
+    let invoke = |target: &TypedExpression| {
+        let Word(w) = &target.expr else { return None };
+        if w == name || !matches!(scope.get(w), Some(Shape::Factory(n)) if *n == args.len()) {
+            return None;
+        }
+        let mut children = call.children.clone();
+        children[0].expr = target.expr.clone();
+        Some(apply(children, call.typ.clone(), call.effect))
+    };
+    let (last, rest) = choices.split_last()?;
+    let mut result = invoke(last)?;
+    for (i, target) in rest.iter().enumerate().rev() {
+        let test = if boolean {
+            make_typed_word(name, Type::Bool)
+        } else {
+            apply(
+                vec![pure_word("="), make_typed_word(name, Type::Int), int(i)],
+                Some(Type::Bool),
+                EffectFlags::PURE,
+            )
+        };
+        result = apply(
+            vec![pure_word("if"), test, invoke(target)?, result],
+            call.typ.clone(),
+            call.effect,
+        );
+    }
+    Some((make_let_binding(name.clone(), selector).1, result))
+}
+
 fn visit(node: &mut TypedExpression, scope: &Scope, local: bool) -> bool {
     let Expression::Apply(items) = &node.expr else {
         return false;
@@ -209,7 +303,17 @@ fn visit(node: &mut TypedExpression, scope: &Scope, local: bool) -> bool {
         }
         Expression::Word(op) if op == "do" || op == "block" => {
             let mut nested = scope.clone();
-            for child in &mut node.children[1..] {
+            for i in 1..node.children.len() {
+                if local && i + 2 == node.children.len() {
+                    if let Some((selector, dispatch)) =
+                        selected_call(&node.children[i], &node.children[i + 1], &nested)
+                    {
+                        node.children[i] = selector;
+                        node.children[i + 1] = dispatch;
+                        changed = true;
+                    }
+                }
+                let child = &mut node.children[i];
                 if let Some(name) = binding_name(&child.expr) {
                     nested.remove(name);
                 }

@@ -1,10 +1,12 @@
 """Contrast transient objects with a collection that retains every row."""
 
+from dynamic_factories import cases as dynamic_factories
 from run import run
 
 
 def workloads():
     for n in (10, 100, 1000, 10000):
+        yield from dynamic_factories(n)
         for kind, make, observe in [
             ("vector", "[i]", "(get 0 item)"),
             ("closure", "(make i)", "(item)"),
@@ -245,6 +247,19 @@ def workloads():
             ("forward", """(let first (lambda (x y) x))
 (let bind (lambda (f x) (f x)))""", "bind first"),
             ("factory", "(let make (lambda (x) (lambda (n) x)))", "make"),
+            ("factory-alias", "(let make (lambda (x) (let saved x) (lambda (n) saved)))", "make"),
+            ("factory-local", "(let make (lambda (x) (let step (+ 1 2)) (lambda (n) x)))", "make"),
+            ("factory-wrapped", "(let make (lambda (x) (let temp [x]) (lambda (n) (get 0 temp))))", "make"),
+            ("factory-branch", "(let make (lambda (x) (let y (if true x x)) (lambda (n) y)))", "make"),
+            ("factory-forward", """(let store (lambda (x) (lambda (n) x)))
+(let make (lambda (x) (store x)))""", "make"),
+            ("factory-apply", """(let keep (lambda (x) (lambda (n) x)))
+(let call (lambda (f x) (f x)))
+(let make (lambda (x) (call keep x)))""", "make"),
+            ("factory-computed", """(let make (lambda (x)
+  (let saved x)
+  (let offset (+ 1 2))
+  (lambda (n) (if (< n offset) saved x))))""", "make"),
         ]:
             source = f"""{defs}
 (let run (lambda (count)

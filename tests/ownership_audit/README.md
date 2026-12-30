@@ -440,3 +440,92 @@ At 10,000 iterations, both backends peaked at eight live objects for
 `partial-escape` and three for `polymorphic-forward`. The `retained` workload
 keeps each row until the collection goes out of scope, peaking at 10,001
 objects. All three workloads finished at zero.
+
+### Polymorphic closure factories with local computations
+
+Seven more workloads call the same factory with an integer starting at
+65,536 and a vector. Both fit in an integer slot, so the compiler must use
+the concrete type to decide which captures to retain. The caller mutates
+the vector through one result and checks it through a second call.
+
+A minimal example of the binding that exposed this problem is
+
+```lisp
+(let make (lambda (x) (let saved x) (lambda (n) saved)))
+(let run (lambda (i)
+  (let f (make (+ 65536 i)))
+  (let g (make [i]))
+  (let row (g 0))
+  (+ (f 0) (get 0 row))))
+(run 7)
+```
+
+In the loop test, C tried to retain the integer through the local alias.
+Wasm left one object live after ten iterations. C now uses the local types
+of each emitted function. Wasm specialises statically resolved factory
+calls before choosing capture layouts. The tests also cover a local
+computation, a conditional alias, a nested vector, two forwarding paths
+and multiple captures.
+
+Run the focused checks after a release build with
+
+```sh
+python3 tests/ownership_audit/scaling.py --debug-rc --filter polymorphic-factory
+python3 tests/ownership_audit/scaling.py --debug-rc --filter polymorphic-factory --unoptimized
+python3 tests/ownership_audit/test_debug_rc.py
+```
+
+The expanded suite covers 75 workloads at four sizes across five modes.
+All 1,500 scaling checks passed with release compiler SHA-256
+`d67af2c842ed1322c63f121d8fcaef9edd9096c260d2a4389972b30585aa6f5c`.
+Twelve native checks exceeded the 15-second timeout during concurrent
+builds and passed on a two-job retry with the same compiler and inputs.
+The 584 replay and 71 follow-up programs also passed
+across all five modes, for another 3,275 execution checks. Together these
+account for 4,775 distinct checks. All 1,500 scaling runs ended with zero
+live objects and releases equal to allocations plus retains.
+
+The seven new workloads peaked at three live objects, or five for the
+wrapped vector, and ended at zero. The separate debug tests exercise
+`length` on a temporary and on a shared vector, then read callback results
+with `car`, `length` and `get`. Another test binds a user function named
+`__factory_0` and passes it to a parameter that shadows a global factory.
+The callback must take precedence over the global. Both C modes originally
+returned 17 for that case. All five modes now return 22.
+
+### Selecting a closure factory at runtime
+
+The two `dynamic-factory` workloads select a unary function that returns
+a unary closure. One uses `if` and the other uses `get` on a vector literal.
+Both alternate factories, pass integers and vectors through the same code,
+and mutate the captured vector between calls.
+
+Originally C treated the two function arrows as a single two-argument call
+and failed at runtime. Wasm returned the correct total of 655480 after ten
+iterations but left 45 objects live for the branch and 65 for the lookup.
+
+For a local selector immediately followed by a tail call to the selected
+factory, the compiler now preserves the arity of each known target.
+The selector runs once. A vector lookup reads a position from a vector of
+integer tags using the original index, so checked execution retains the
+bounds check. Each branch invokes its target directly. Wasm specialises
+the selected factories with the concrete argument types before releasing
+temporary arguments. The ownership check requires every branch to return
+a fresh closure.
+
+Run just the original ten-iteration examples or the scaling checks with
+
+```sh
+python3 tests/ownership_audit/dynamic_factories.py --debug-rc
+python3 tests/ownership_audit/dynamic_factories.py --debug-rc --unoptimized
+python3 tests/ownership_audit/scaling.py --debug-rc --filter dynamic-factory
+python3 tests/ownership_audit/scaling.py --debug-rc --filter dynamic-factory --unoptimized
+```
+
+Both selection workloads passed all 40 checks through 10,000 iterations.
+Peak usage stayed at or below three live objects across all five modes.
+
+The focused tests also use factories with distinct results, a three-way
+lookup and an out-of-bounds index in checked Wasm. This coverage does
+not establish ownership for arbitrary function values loaded from mutable
+collections or passed through unknown callbacks.
