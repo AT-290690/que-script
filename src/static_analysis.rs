@@ -283,8 +283,8 @@ struct IntInterval {
 /// A normalized affine expression without its constant term.  Keeping these
 /// relations lets the interval domain retain correlations such as
 /// `a <= INT-MAX - b`, which is exactly `a + b <= INT-MAX`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct AffineTerms(Vec<(String, i64)>);
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct AffineTerms<A = String>(Vec<(A, i64)>);
 
 impl IntInterval {
     const I32: Self = Self {
@@ -371,6 +371,47 @@ fn alternatives_for_key(key: &str, state: &AbstractState) -> Option<Vec<IntInter
 /// Abstract state at one program point.  This is deliberately independent of
 /// the runtime representation: later analyses (division, overflow, and so on)
 /// can add domains here without becoming part of WAT lowering.
+// Cloned branch states share the syntax of each immutable binding. Proofs
+// still use the current state's facts, and the cache dies with the binding.
+#[derive(Debug)]
+struct ScalarAlias {
+    text: String,
+    syntax: std::cell::OnceCell<Option<Expression>>,
+}
+
+impl ScalarAlias {
+    fn parsed(&self) -> Option<&Expression> {
+        self.syntax
+            .get_or_init(|| crate::parser::build(&self.text).ok())
+            .as_ref()
+            .map(single_built_expression)
+    }
+}
+
+impl PartialEq for ScalarAlias {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+    }
+}
+
+impl Eq for ScalarAlias {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CollectionRefiner {
+    Retain(bool),
+    InclusiveRange,
+}
+
+fn library_collection_refiners() -> HashMap<String, CollectionRefiner> {
+    use CollectionRefiner::*;
+    HashMap::from([
+        ("filter".into(), Retain(true)),
+        ("exclude".into(), Retain(false)),
+        ("range".into(), InclusiveRange),
+        ("range/inclusive".into(), InclusiveRange),
+    ])
+}
+
 #[derive(Clone, Default, PartialEq, Eq)]
 struct AbstractState {
     safe_pairs: HashSet<(String, String)>,
@@ -421,7 +462,7 @@ struct AbstractState {
     may_aliases: HashMap<String, HashSet<String>>,
     /// Symbolic values for immutable scalar bindings. This lets a guard on an
     /// expression prove an access through a later `let` bound to that expression.
-    scalar_aliases: HashMap<String, String>,
+    scalar_aliases: HashMap<String, std::rc::Rc<ScalarAlias>>,
     /// Raw fields of immutable tuples. Unlike `scalar_aliases`, this retains
     /// reference identity: `{xs 0}` must remember `xs`, not an expanded vector
     /// literal, so mutation through `(fst pair)` can invalidate `xs` facts.
@@ -453,11 +494,10 @@ struct AbstractState {
     /// has already captured one or more arguments, which must be restored
     /// when the resulting callable is eventually saturated.
     partial_contract_aliases: HashMap<String, String>,
-    /// Trusted collection operations whose result retains only elements for
-    /// which their predicate is true (`filter`) or false (`exclude`).  These
+    /// Trusted operations that constrain every output element. These
     /// contracts are installed after the bundled library is analysed and are
     /// invalidated by a user binding with the same name.
-    collection_refiners: HashMap<String, bool>,
+    collection_refiners: HashMap<String, CollectionRefiner>,
     callback_depth: usize,
     /// Universal predicates established for every element of a collection.
     /// Each expression uses the private placeholder
@@ -630,17 +670,7 @@ fn join_states(left: &AbstractState, right: &AbstractState) -> AbstractState {
         .filter(|(name, value)| right.boolean_condition_dependencies.get(*name) == Some(*value))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
-    let mut affine_candidates: HashSet<AffineTerms> =
-        left.affine_upper_bounds.keys().cloned().collect();
-    affine_candidates.extend(right.affine_upper_bounds.keys().cloned());
-    let affine_upper_bounds = affine_candidates
-        .into_iter()
-        .filter_map(|terms| {
-            let left_bound = affine_upper_bound(&terms, left)?;
-            let right_bound = affine_upper_bound(&terms, right)?;
-            Some((terms, left_bound.max(right_bound)))
-        })
-        .collect();
+    let affine_upper_bounds = join_affine_bounds(left, right);
     let mut product_candidates: HashSet<(String, String)> = left
         .product_upper_safe
         .union(&right.product_upper_safe)
@@ -991,9 +1021,9 @@ fn apply_symbolic_append_count_relation(
                     collections.insert(source.clone());
                 }
                 if let Some(alias) = facts.scalar_aliases.get(name) {
-                    if let Ok(parsed) = crate::parser::build(alias) {
+                    if let Some(parsed) = alias.parsed() {
                         referenced_collections(
-                            single_built_expression(&parsed),
+                            parsed,
                             facts,
                             collections,
                             depth + 1,
@@ -1291,8 +1321,8 @@ fn bounded_loop_source(
         }
         if let Expression::Word(name) = expr {
             if let Some(alias) = facts.scalar_aliases.get(name) {
-                if let Ok(parsed) = crate::parser::build(alias) {
-                    collect_candidates(single_built_expression(&parsed), facts, out, depth + 1);
+                if let Some(parsed) = alias.parsed() {
+                    collect_candidates(parsed, facts, out, depth + 1);
                 }
             }
             return;
@@ -1680,7 +1710,7 @@ fn canonical_scalar(expr: &Expression, state: &AbstractState) -> String {
                 let Some(next) = state.scalar_aliases.get(&current) else {
                     break;
                 };
-                current = next.clone();
+                current = next.text.clone();
             }
             current
         }
@@ -2028,9 +2058,9 @@ fn affine_expression(expr: &Expression, state: &AbstractState) -> Option<(Affine
             },
             Expression::Word(name) => {
                 if let Some(alias) = state.scalar_aliases.get(name) {
-                    let parsed = crate::parser::build(alias).ok()?;
+                    let parsed = alias.parsed()?;
                     return collect(
-                        single_built_expression(&parsed),
+                        parsed,
                         state,
                         scale,
                         terms,
@@ -2067,31 +2097,38 @@ fn negate_affine_terms(terms: &AffineTerms) -> AffineTerms {
     )
 }
 
-fn affine_interval_from_atoms(terms: &AffineTerms, state: &AbstractState) -> Option<IntInterval> {
+fn affine_scalar_range(atom: &str, state: &AbstractState) -> IntInterval {
+    state
+        .integer_ranges
+        .get(atom)
+        .copied()
+        .or_else(|| {
+            state
+                .integer_constants
+                .get(atom)
+                .copied()
+                .map(IntInterval::exact)
+        })
+        // `nonnegative` is an ordinary scalar range fact.  Affine
+        // evaluation must see it too: otherwise a relation such as
+        // `left <= right` cannot bound `right - left` after the mutable
+        // operands have widened beyond their original constants.
+        .or_else(|| {
+            state.nonnegative.contains(atom).then_some(IntInterval {
+                min: 0,
+                max: i32::MAX as i64,
+            })
+        })
+        .unwrap_or(IntInterval::I32)
+}
+
+fn affine_interval_from_atoms<A>(
+    terms: &AffineTerms<A>,
+    range_of: &impl Fn(&A) -> IntInterval,
+) -> Option<IntInterval> {
     let mut result = IntInterval { min: 0, max: 0 };
     for (atom, coefficient) in &terms.0 {
-        let range = state
-            .integer_ranges
-            .get(atom)
-            .copied()
-            .or_else(|| {
-                state
-                    .integer_constants
-                    .get(atom)
-                    .copied()
-                    .map(IntInterval::exact)
-            })
-            // `nonnegative` is an ordinary scalar range fact.  Affine
-            // evaluation must see it too: otherwise a relation such as
-            // `left <= right` cannot bound `right - left` after the mutable
-            // operands have widened beyond their original constants.
-            .or_else(|| {
-                state.nonnegative.contains(atom).then_some(IntInterval {
-                    min: 0,
-                    max: i32::MAX as i64,
-                })
-            })
-            .unwrap_or(IntInterval::I32);
+        let range = range_of(atom);
         let (min, max) = if *coefficient >= 0 {
             (
                 range.min.checked_mul(*coefficient)?,
@@ -2110,12 +2147,83 @@ fn affine_interval_from_atoms(terms: &AffineTerms, state: &AbstractState) -> Opt
 }
 
 fn affine_upper_bound(terms: &AffineTerms, state: &AbstractState) -> Option<i64> {
-    let interval_bound = affine_interval_from_atoms(terms, state)?.max;
-    let mut bound = state
+    affine_bound_from_facts(
+        terms,
+        &state.affine_upper_bounds,
+        |key| state.affine_upper_bounds.get(key).copied(),
+        |atom| affine_scalar_range(atom, state),
+    )
+}
+
+// A join queries every relation against every other relation on both
+// branches. Resolve names and scalar ranges once, outside that inner loop.
+// Assign IDs in lexical order so checked interval arithmetic is evaluated in
+// exactly the same order as for the original, normalized string terms.
+fn join_affine_bounds(left: &AbstractState, right: &AbstractState) -> HashMap<AffineTerms, i64> {
+    let candidates: HashSet<_> = left
         .affine_upper_bounds
-        .get(terms)
-        .copied()
-        .unwrap_or(interval_bound);
+        .keys()
+        .chain(right.affine_upper_bounds.keys())
+        .collect();
+    let mut ids = BTreeMap::new();
+    for terms in &candidates {
+        for (atom, _) in &terms.0 {
+            ids.insert(atom.as_str(), 0);
+        }
+    }
+    for (id, slot) in ids.values_mut().enumerate() {
+        *slot = id;
+    }
+    let encode = |terms: &AffineTerms| {
+        AffineTerms(
+            terms
+                .0
+                .iter()
+                .map(|(name, coefficient)| (ids[name.as_str()], *coefficient))
+                .collect(),
+        )
+    };
+    let prepare = |state: &AbstractState| {
+        let ranges: Vec<_> = ids
+            .keys()
+            .map(|name| affine_scalar_range(name, state))
+            .collect();
+        let facts: BTreeMap<_, _> = state
+            .affine_upper_bounds
+            .iter()
+            .map(|(terms, bound)| (encode(terms), *bound))
+            .collect();
+        move |target: &AffineTerms<usize>| {
+            affine_bound_from_facts(
+                target,
+                &facts,
+                |key| facts.get(key).copied(),
+                |id| ranges[*id],
+            )
+        }
+    };
+    let left_bound = prepare(left);
+    let right_bound = prepare(right);
+    candidates
+        .into_iter()
+        .filter_map(|terms| {
+            let target = encode(terms);
+            Some((
+                terms.clone(),
+                left_bound(&target)?.max(right_bound(&target)?),
+            ))
+        })
+        .collect()
+}
+
+fn affine_bound_from_facts<'a, A: Clone + Ord + 'a>(
+    terms: &AffineTerms<A>,
+    facts: impl IntoIterator<Item = (&'a AffineTerms<A>, &'a i64)>,
+    lookup: impl Fn(&AffineTerms<A>) -> Option<i64>,
+    range_of: impl Fn(&A) -> IntInterval,
+) -> Option<i64> {
+    let interval_bound = affine_interval_from_atoms(terms, &range_of)?.max;
+    let mut bound = lookup(terms).unwrap_or(interval_bound);
 
     // Recover a scalar bound from two affine facts without exploring every
     // pair.  For example, `left - right <= -1` plus `-left <= 0` entails
@@ -2123,22 +2231,21 @@ fn affine_upper_bound(terms: &AffineTerms, state: &AbstractState) -> Option<i64>
     // of the small affine elimination used by comparison proofs below.
     // Construct the required companion term and look it up directly, keeping
     // the query linear in the number of retained facts.
-    let target: BTreeMap<String, i64> = terms.0.iter().cloned().collect();
-    for (first_terms, first_bound) in &state.affine_upper_bounds {
-        let mut needed = target.clone();
+    let mut needed = AffineTerms(Vec::new());
+    for (first_terms, first_bound) in facts {
+        needed.0.clone_from(&terms.0);
         for (atom, coefficient) in &first_terms.0 {
-            *needed.entry(atom.clone()).or_default() -= coefficient;
+            match needed.0.binary_search_by(|(name, _)| name.cmp(atom)) {
+                Ok(i) => needed.0[i].1 -= coefficient,
+                Err(i) => needed.0.insert(i, (atom.clone(), -*coefficient)),
+            }
         }
-        needed.retain(|_, coefficient| *coefficient != 0);
-        let needed = AffineTerms(needed.into_iter().collect());
+        needed.0.retain(|(_, coefficient)| *coefficient != 0);
         // The companion may be an explicit relational fact, or an ordinary
         // scalar/sign interval.  The latter is what lets `left >= 0` combine
         // with `left < right` to establish `right >= 1` after loop widening.
-        let second_bound = state
-            .affine_upper_bounds
-            .get(&needed)
-            .copied()
-            .or_else(|| affine_interval_from_atoms(&needed, state).map(|range| range.max));
+        let second_bound = lookup(&needed)
+            .or_else(|| affine_interval_from_atoms(&needed, &range_of).map(|range| range.max));
         let Some(second_bound) = second_bound else {
             continue;
         };
@@ -3026,7 +3133,7 @@ fn validate_unary_callback_application(
 fn validate_unary_collection_callback(
     callback: &Expression,
     input: &Expression,
-    facts: &AbstractState,
+    facts: &mut AbstractState,
     diagnostics: &mut AnalysisSink,
 ) {
     // Nested callbacks must not inherit facts about an outer element.
@@ -3034,13 +3141,22 @@ fn validate_unary_collection_callback(
         "__static_analysis_element_{}",
         facts.callback_depth
     ));
-    // A collection produced by `filter` or `exclude` carries a fact about
-    // every element it retains.  Preserve that fact when checking a later
+    // Ranges, literals and selectors carry facts about every element.
+    // Preserve those facts when checking a later
     // higher-order callback.  This is intentionally about the predicate's
     // meaning, rather than any particular later operation: it proves both
     // `(map car (exclude empty? xs))` and, for example, a numeric predicate
     // used by a later division.
     let mut element_facts = facts.clone();
+    // A previous invocation can overwrite a later element via a capture.
+    // Check the callback with only surviving element facts while applying
+    // the full effects (including length changes) to the caller on exit.
+    if facts.call_summaries_enabled
+        && vector_length_info(input, facts).and_then(|info| info.exact) != Some(0)
+        && !invalidate_captured_callback_mutations(callback, facts).is_empty()
+    {
+        element_facts.element_refinements.clone_from(&facts.element_refinements);
+    }
     element_facts.callback_depth += 1;
     apply_element_templates(input, &element, &mut element_facts, true);
     validate_unary_callback_application(callback, &element, &element_facts, diagnostics, 0);
@@ -3291,6 +3407,9 @@ fn invalidate_captured_callback_mutations(
         mutated.insert(canonical.clone());
         let vector = canonical.as_str();
         let nested_prefix = "(get ".to_string();
+        facts
+            .element_refinements
+            .retain(|name, _| name != vector && !name.starts_with(&nested_prefix));
         forget_length_equalities_for(vector, facts);
         facts
             .fixed_lengths
@@ -3680,6 +3799,22 @@ fn invalidate_captured_callback_mutations(
     mutated
 }
 
+// Store numeric snapshots, never expressions that could be re-evaluated
+// after a binding changes. Unknown elements invalidate the entire hull.
+fn integer_element_bounds(items: &[Expression], facts: &AbstractState) -> Option<(i32, i32)> {
+    let mut values = items.iter().map(|item| integer_constant(item, facts));
+    let first = values.next()??;
+    values.try_fold((first, first), |(lo, hi), value| {
+        let value = value?;
+        Some((lo.min(value), hi.max(value)))
+    })
+}
+
+fn element_interval_template(min: i32, max: i32) -> String {
+    let x = REFINED_ELEMENT_PLACEHOLDER;
+    format!("(and (>= {x} {min}) (<= {x} {max}))")
+}
+
 /// Collect predicates over an arbitrary output element. Resolve the callable
 /// before consulting its retention semantics, so aliases and partially
 /// applied selectors carry the same facts as the original function.
@@ -3703,6 +3838,14 @@ fn collection_element_templates(
     if depth >= 16 || items.is_empty() || items.first().and_then(word) == Some("lambda") {
         return templates;
     }
+    if matches!(items.first().and_then(word), Some("vector" | "integers")) {
+        if facts.call_summaries_enabled {
+            if let Some((lo, hi)) = integer_element_bounds(&items[1..], facts) {
+                templates.push(element_interval_template(lo, hi));
+            }
+        }
+        return templates;
+    }
     // Most bindings are unrelated to transformations. Avoid copying an
     // entire argument tree for ordinary calls and vector literals.
     if let Some(name) = items.first().and_then(word) {
@@ -3722,7 +3865,16 @@ fn collection_element_templates(
         if let Some(input) = args.last() {
             templates.extend(collection_element_templates(input, facts, depth + 1));
         }
-    } else if let (Some(retain), [callback, input]) =
+    } else if let (Some(CollectionRefiner::InclusiveRange), [start, end]) =
+        (facts.collection_refiners.get(&op), args.as_slice())
+    {
+        if let (Some(lo), Some(hi)) = (integer_constant(start, facts), integer_constant(end, facts))
+        {
+            if lo <= hi {
+                templates.push(element_interval_template(lo, hi));
+            }
+        }
+    } else if let (Some(CollectionRefiner::Retain(retain)), [callback, input]) =
         (facts.collection_refiners.get(&op), args.as_slice())
     {
         templates.extend(collection_element_templates(input, facts, depth + 1));
@@ -6059,7 +6211,7 @@ fn invalidate_collection_length_relations(vector: &str, facts: &mut AbstractStat
     facts.nonzero.retain(|name| !lengths.contains(name));
     facts
         .scalar_aliases
-        .retain(|_, value| !lengths.contains(value));
+        .retain(|_, value| !lengths.contains(&value.text));
     // A named `len` is a snapshot, not a live view. Once this collection
     // shrinks, later bounds checks must not reinterpret that old scalar as
     // the current `length(xs)`.
@@ -10125,8 +10277,7 @@ fn immutable_tuple_field(
                 return Some(single_built_expression(&parsed).clone());
             }
             let encoded = facts.scalar_aliases.get(name)?;
-            let parsed = crate::parser::build(encoded).ok()?;
-            immutable_tuple_field(single_built_expression(&parsed), field, facts, depth + 1)
+            immutable_tuple_field(encoded.parsed()?, field, facts, depth + 1)
         }
         Expression::Apply(items) if matches!(items.first(), Some(Expression::Word(op)) if op == "tuple") => {
             items.get(field + 1).cloned()
@@ -11548,7 +11699,13 @@ fn validate_static_bounds_expr(
                         .insert(name.clone(), dependencies);
                 }
                 if let Some(scalar_alias) = scalar_alias {
-                    facts.scalar_aliases.insert(name.clone(), scalar_alias);
+                    facts.scalar_aliases.insert(
+                        name.clone(),
+                        std::rc::Rc::new(ScalarAlias {
+                            text: scalar_alias,
+                            syntax: Default::default(),
+                        }),
+                    );
                 }
                 if let Some(tuple_fields) = tuple_fields {
                     facts.tuple_fields.insert(name.clone(), tuple_fields);
@@ -11688,9 +11845,13 @@ fn validate_static_bounds_expr(
             }
             // Check the loop once using the stabilized invariant.
             validate_static_bounds_expr(&items[1], &mut header, diagnostics);
-            let mut checked_body = state_for_true_branch(&items[1], &header);
-            for child in items.iter().skip(2) {
-                validate_static_bounds_expr(child, &mut checked_body, diagnostics);
+            // The checked body only emits diagnostics. Its state never
+            // contributes to the exit of an enclosing speculative iteration.
+            if !diagnostics.suppress_output {
+                let mut checked_body = state_for_true_branch(&items[1], &header);
+                for child in items.iter().skip(2) {
+                    validate_static_bounds_expr(child, &mut checked_body, diagnostics);
+                }
             }
             // The loop may execute zero times; only header facts are valid on
             // entry, but code following it is reached only through the false
@@ -11764,17 +11925,6 @@ fn validate_static_bounds_expr(
             validate_unary_collection_callback(&items[1], &items[2], facts, diagnostics);
             if matches!(&items[1], Expression::Word(_)) {
                 diagnostics.pop_diagnostic_origin();
-            }
-            // These eager collection operations invoke their callback for
-            // every element. Propagate any known mutation of an enclosing
-            // captured vector to the caller state once the callback has been
-            // checked.
-            // A statically empty input invokes no callback, so it preserves
-            // existing facts.
-            if facts.call_summaries_enabled
-                && vector_length_info(&items[2], facts).and_then(|info| info.exact) != Some(0)
-            {
-                let _ = invalidate_captured_callback_mutations(&items[1], facts);
             }
         }
         _ => {
@@ -11920,8 +12070,7 @@ pub fn analyze_user_program_report(
     // are deliberately installed only after its forms have been processed:
     // a user `let filter ...` or `let exclude ...` invalidates the matching
     // contract before any later use is analysed.
-    facts.collection_refiners =
-        HashMap::from([("filter".to_string(), true), ("exclude".to_string(), false)]);
+    facts.collection_refiners = library_collection_refiners();
     let mut report = StaticAnalysisReport::default();
     for (user_form_index, expression) in all_expressions[start..].iter().enumerate() {
         let mut diagnostics = AnalysisSink {
@@ -12700,8 +12849,7 @@ pub fn explain_termination(
     for expression in &all_expressions[..start] {
         validate_static_bounds_expr(expression, &mut facts, &mut ignored_diagnostics);
     }
-    facts.collection_refiners =
-        HashMap::from([("filter".to_string(), true), ("exclude".to_string(), false)]);
+    facts.collection_refiners = library_collection_refiners();
     facts.call_summaries_enabled = true;
     let mut findings = Vec::new();
     for expression in &all_expressions[start..] {
@@ -13428,6 +13576,32 @@ fn guard_path_from_params(expr: &Expression, params: &[&str]) -> Option<(usize, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_affine_join_matches_named_queries() {
+        let mut left = AbstractState::default();
+        let mut right = AbstractState::default();
+        let relation = AffineTerms(vec![("a".to_string(), 1), ("z".to_string(), -1)]);
+        left.affine_upper_bounds.insert(relation.clone(), 4);
+        right.affine_upper_bounds.insert(relation, 8);
+        left.affine_upper_bounds
+            .insert(AffineTerms(vec![("a".to_string(), 1)]), 5);
+        right.affine_upper_bounds
+            .insert(AffineTerms(vec![("b".to_string(), i64::MAX)]), 1);
+        right.integer_ranges.insert("z".to_string(), IntInterval { min: -2, max: 3 });
+        let expected: HashMap<_, _> = left
+            .affine_upper_bounds
+            .keys()
+            .chain(right.affine_upper_bounds.keys())
+            .filter_map(|terms| {
+                let bound = affine_upper_bound(terms, &left)?.max(affine_upper_bound(terms, &right)?);
+                Some((terms.clone(), bound))
+            })
+            .collect();
+        assert!(!expected.is_empty());
+        assert_eq!(join_affine_bounds(&left, &right), expected);
+        assert_eq!(join_affine_bounds(&right, &left), expected);
+    }
 
     fn analyze(source: &str, user_form_count: usize) -> Result<(), String> {
         let expression = crate::parser::build(source)?;

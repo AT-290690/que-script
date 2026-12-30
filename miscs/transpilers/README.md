@@ -9,6 +9,16 @@ The maintained common subset includes scalar code, vectors/tuples, functions,
 mutation, records, zero-payload and payload enums (including generic and
 recursive declarations), `=~`, and `match`.
 
+From the repository root, run `./scripts/build-transpilers.sh` to build all
+three targets. The native build produces `target/release/que-trs` and its
+`que-lib.lisp` library. The browser build writes `dist/transpilers/` and
+updates `miscs/website/app/pkg/transpilers/` when the site is present.
+Run `npm --prefix miscs/website run build` to bundle the updated site.
+
+Use `--native-only` for the Rust CLI or `--wasm-only` for the browser.
+The browser build requires `rustup target add wasm32-unknown-unknown` and
+`wasm-bindgen-cli` matching the `wasm-bindgen` version in `Cargo.lock`.
+
 ```sh
 miscs/transpilers/js.sh ./example/main.que ./example/dist/main.js
 miscs/transpilers/clj.sh ./example/main.que ./example/dist/main.clj

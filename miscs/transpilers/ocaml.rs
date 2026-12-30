@@ -1,6 +1,6 @@
-use que::infer::TypedExpression;
-use que::parser::Expression;
-use que::types::Type;
+use crate::infer::TypedExpression;
+use crate::parser::Expression;
+use crate::types::Type;
 use std::collections::HashSet;
 
 fn raw_word(expr: &Expression) -> Option<&str> {
@@ -897,7 +897,7 @@ pub fn compile_expr(node: &TypedExpression) -> String {
     compile_expr_inner(node, &HashSet::new())
 }
 
-const OCAML_PRELUDE: &str = r#"[@@@warning "-26-27"]
+pub(super) const OCAML_PRELUDE: &str = r#"[@@@warning "-26-27"]
 
 type q_enum = {
   q_name: string;
@@ -1044,9 +1044,9 @@ pub fn compile_program_to_ocaml_typed(typed_ast: &TypedExpression) -> String {
 }
 
 pub fn compile_program_to_ocaml(expr: &Expression) -> Result<String, String> {
-    let (_typ, typed_ast) = que::infer::infer_with_builtins_typed(
+    let (_typ, typed_ast) = crate::infer::infer_with_builtins_typed(
         expr,
-        que::types::create_builtin_environment(que::types::TypeEnv::new()),
+        crate::types::create_builtin_environment(crate::types::TypeEnv::new()),
     )?;
     Ok(compile_program_to_ocaml_typed(&typed_ast))
 }

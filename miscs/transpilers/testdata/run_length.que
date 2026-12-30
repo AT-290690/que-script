@@ -1,0 +1,9 @@
+; Encode consecutive equal integers as value/count pairs.
+(letrec encode
+  (lambda (xs)
+    (if (empty? xs) []
+      (block
+        (let x (car xs))
+        (let n (length (take/while (= x) xs)))
+        (cons [{x n}] (encode (drop/first n xs)))))))
+(encode [1 1 1 2 2 3 1 1])

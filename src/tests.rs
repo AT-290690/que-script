@@ -8855,6 +8855,38 @@ parse-value"#;
     }
 
     #[test]
+    fn collection_bounds_reach_callbacks_only_while_valid() {
+        for mode in ["warnings", "errors"] {
+            let check = |body: &str| {
+                let source = format!("; use-strict-{mode}!\n{body}");
+                crate::wasm_api::lsp_diagnostics(source)
+            };
+            for body in [
+                "(let xs (range 1 346))\n(map (lambda (x) (* x x)) xs)",
+                "(map square (range -46340 46340))",
+                "(let xs [-46340 0 46340]) (map square xs)",
+                "(map square (filter even? (range/inclusive 1 346)))",
+                "(map (lambda (x) (/ 8 x)) (range 1 346))",
+            ] {
+                assert_eq!(check(body), "[]", "{body}");
+            }
+            for body in [
+                "(map square (range 1 46341))",
+                "(map (lambda (x) (* x x)) [-46341 0])",
+                "(let f (lambda (x) (map square [x 1]))) (f 50000)",
+                "(let range (lambda (a b) [50000])) (map square (range 1 3))",
+                "(let xs (range 1 3)) (push! 50000 xs) (map square xs)",
+                "(let xs [1 2]) (let ys xs) (set! 1 50000 ys) (map square xs)",
+                "(let xs [1 2]) (map (lambda (x) (block (set! 1 50000 xs) (* x x))) xs)",
+            ] {
+                let result = check(body);
+                assert!(result.contains("overflow"), "{body}: {result}");
+            }
+            assert!(check("(map (lambda (x) (/ 8 x)) [0 1 2])").contains("zero"));
+        }
+    }
+
+    #[test]
     fn pipeline_callback_safety_survives_forwarding_lambdas() {
         for (callback, target) in [
             ("square", "(map square)"),

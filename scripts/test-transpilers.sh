@@ -23,14 +23,15 @@ compile() {
 run_fixture() {
   local fixture=$1
   local expected=$2
+  local expected_js=${3:-$expected}
   local stem
   stem=$(basename "$fixture" .que)
 
   compile js "$fixture" "$work_dir/$stem.js"
-  test "$(node "$work_dir/$stem.js")" = "$expected"
+  test "$(node "$work_dir/$stem.js")" = "$expected_js"
 
   compile clj "$fixture" "$work_dir/$stem.clj"
-  test "$(clojure -M -e "(println (load-file \"$work_dir/$stem.clj\"))")" = "$expected"
+  test "$(clojure -M -e "(load-file \"$work_dir/$stem.clj\")")" = "$expected"
 
   compile ml "$fixture" "$work_dir/$stem.ml"
   ocamlc -o "$work_dir/$stem-ml" "$work_dir/$stem.ml"
@@ -41,5 +42,8 @@ run_fixture "$root_dir/miscs/transpilers/testdata/adt.que" 7
 run_fixture "$root_dir/miscs/transpilers/testdata/recursive_enum.que" 7
 
 run_fixture "$root_dir/miscs/transpilers/testdata/empty.que" 7
+
+run_fixture "$root_dir/miscs/transpilers/testdata/run_length.que" \
+  '[[1 3] [2 2] [3 1] [1 2]]' '[ [ 1, 3 ], [ 2, 2 ], [ 3, 1 ], [ 1, 2 ] ]'
 
 echo "transpiler regressions passed"
