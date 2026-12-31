@@ -248,10 +248,10 @@ struct ClosureDef {
     // a slice/view supplied by an arbitrary caller.
     materialized_scalar_captures: HashSet<String>,
     user_arity: usize,
-    // True when this is one member of a top-level named helper group that is
+    // Source name when this is one member of a top-level named helper group that is
     // only ever called directly. Such helpers can omit captured helper
     // closures and pass their concrete state directly instead.
-    direct_only: bool,
+    direct_name: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -10751,7 +10751,7 @@ fn compile_do(
                             .unwrap_or(false) &&
                         (val_node
                             .and_then(|n| ctx.closure_defs.get(&n.expr.to_lisp()))
-                            .map(|def| def.direct_only)
+                            .map(|def| def.direct_name.is_some())
                             .unwrap_or(false)
                             || !local_lambda_binding_needs_runtime_value(
                                 name,
@@ -11280,7 +11280,7 @@ fn compile_tail_do(
                             .unwrap_or(false) &&
                         (val_node
                             .and_then(|n| ctx.closure_defs.get(&n.expr.to_lisp()))
-                            .map(|def| def.direct_only)
+                            .map(|def| def.direct_name.is_some())
                             .unwrap_or(false)
                             || !local_lambda_binding_needs_runtime_value(
                                 name,
@@ -11681,16 +11681,35 @@ fn compile_tail_do(
         nonnegative_int_locals: &scoped_nonnegative_int_locals,
         tmp_i32: ctx.tmp_i32,
     };
-    let Some(last) = compile_tail_expr(
+    // A branch may introduce additional owners. Only clean up the scopes
+    // entered on this path, including when the branch ends in a scalar.
+    let mut live = releasable_ref_slots.to_vec();
+    let scalar_exit = last_node
+        .typ
+        .as_ref()
+        .is_some_and(|t| !is_managed_local_type(t));
+    if scalar_exit {
+        for (_, slot) in managed_do_locals {
+            if !live.contains(&slot) {
+                live.push(slot);
+            }
+        }
+    }
+    let last = match compile_tail_expr(
         last_node,
         &scoped_ctx,
         self_name,
         arity,
-        releasable_ref_slots,
+        &live,
         direct_self_tail_mode,
-    )?
-    else {
-        return Ok(None);
+    )? {
+        Some(code) => code,
+        None if scalar_exit && !live.is_empty() => {
+            let value = compile_expr(last_node, &scoped_ctx)?;
+            let cleanup = emit_release_unique_refs_except(&live, &[], ctx.tmp_i32);
+            format!("{value}\n{cleanup}return")
+        }
+        None => return Ok(None),
     };
     parts.push(last);
     Ok(Some(parts.join("\n")))
@@ -17078,7 +17097,7 @@ fn temporary_closure_result(
         .unwrap_or(callee);
     let (params, body) = lambda_params_and_body(lambda)?;
     let def = ctx.closure_defs.get(&lambda.expr.to_lisp())?;
-    if arity != params.len() || def.direct_only {
+    if arity != params.len() || def.direct_name.is_some() {
         return None;
     }
     closure_result(body, &def.captures, &params)
@@ -18290,17 +18309,25 @@ fn compile_tail_expr(
 ) -> Result<Option<String>, String> {
     match &node.expr {
         Expression::Apply(items) if !items.is_empty() => match &items[0] {
-            Expression::Word(op) if op == self_name => {
+            Expression::Word(op) if op == self_name && !ctx.locals.contains_key(op) => {
                 let args = &node.children[1..];
                 if args.len() != arity {
                     return Ok(None);
                 }
+                // Lifted main helpers take their immutable captures before
+                // the source parameters. Reuse those borrowed slots unchanged.
+                let target = ctx.current_function.unwrap_or(self_name);
+                let captures = ctx
+                    .fn_sigs
+                    .get(target)
+                    .map_or(0, |(ps, _)| ps.len().saturating_sub(arity));
                 let managed_param_flags: Vec<bool> = ctx
                     .fn_sigs
-                    .get(self_name)
+                    .get(target)
                     .map(|(params, _)| {
                         params
                             .iter()
+                            .skip(captures)
                             .take(arity)
                             .map(is_managed_local_type)
                             .collect::<Vec<_>>()
@@ -18345,10 +18372,13 @@ fn compile_tail_expr(
                 }
                 match direct_self_tail_mode {
                     DirectSelfTailMode::ReturnCall => {
+                        for i in 0..captures {
+                            out.push(format!("local.get {i}"));
+                        }
                         for i in 0..args.len() {
                             out.push(format!("local.get {}", arg_base_tmp + i));
                         }
-                        out.push(format!("return_call ${}", ident(self_name)));
+                        out.push(format!("return_call ${}", ident(target)));
                     }
                     DirectSelfTailMode::Loop => {
                         // All arguments were evaluated into temporary locals before
@@ -18356,14 +18386,14 @@ fn compile_tail_expr(
                         // semantics when a later argument reads an earlier one.
                         for i in 0..args.len() {
                             out.push(format!("local.get {}", arg_base_tmp + i));
-                            out.push(format!("local.set {i}"));
+                            out.push(format!("local.set {}", captures + i));
                         }
                         out.push("br $que_tail_recur".to_string());
                     }
                 }
                 Ok(Some(out.join("\n")))
             }
-            Expression::Word(op) if op == "do" => compile_tail_do(
+            Expression::Word(op) if op == "do" || op == "block" => compile_tail_do(
                 items,
                 node,
                 ctx,
@@ -18415,10 +18445,17 @@ fn compile_tail_expr(
                 } else {
                     compile_expr(else_node, ctx)?
                 };
+                // A recursive arm has already branched or returned. On a
+                // normal exit the scalar stays on the stack during cleanup.
+                let cleanup = if node.typ.as_ref().is_some_and(is_managed_local_type) {
+                    String::new()
+                } else {
+                    emit_release_unique_refs_except(releasable_ref_slots, &[], ctx.tmp_i32)
+                };
                 Ok(
                         Some(
                             format!(
-                                "{cond}\n(if (result {result_ty})\n  (then\n{}\n  )\n  (else\n{}\n  )\n)\nreturn",
+                                "{cond}\n(if (result {result_ty})\n  (then\n{}\n  )\n  (else\n{}\n  )\n)\n{cleanup}return",
                                 indent_block(&then_code, 2),
                                 indent_block(&else_code, 2)
                             )
@@ -18593,7 +18630,12 @@ fn compile_lambda_func(
     let has_managed_locals = local_defs.iter().any(|(_, t)| is_managed_local_type(t));
     let tco_safe = match tail_call_mode {
         TailCallMode::Off => false,
-        TailCallMode::Conservative => !is_managed_local_type(&ret_ty) && !has_managed_locals,
+        TailCallMode::Conservative => {
+            !ret_is_ref
+                && (!has_managed_locals
+                    || (params.iter().all(|(_, t)| !is_managed_local_type(t))
+                        && crate::op::has_self_tail_call(&body_node.expr, name, params.len())))
+        }
         TailCallMode::Aggressive => true,
     };
     let guarded_tail_body = if tco_safe {
@@ -18848,6 +18890,8 @@ fn compile_lambda_func(
 }
 
 fn compile_closure_func(
+    tail_call_mode: TailCallMode,
+    direct_name: Option<&str>,
     name: &str,
     lambda_node: &TypedExpression,
     captures: &[String],
@@ -18975,14 +19019,6 @@ fn compile_closure_func(
         .skip(captures.len())
         .map(|(name, _)| name.clone())
         .collect::<Vec<_>>();
-    let body_code = if ret_is_ref
-        && closure_result(body_node, captures, &user_params) == Some(ClosureResult::Mixed)
-    {
-        compile_mixed_closure_result(body_node, captures, &user_params, &ret_ty, &ctx)
-    } else {
-        compile_expr(body_node, &ctx)
-    }
-    .map_err(|e| format!("in closure '{}': {}", name, e))?;
     let mut cleanup_local_defs = Vec::new();
     collect_current_scope_let_locals(body_node, &mut cleanup_local_defs);
     let mut ref_slots: Vec<ManagedRefSlot> = Vec::new();
@@ -18993,6 +19029,44 @@ fn compile_closure_func(
             }
         }
     }
+    let tail = direct_name.filter(|binding| {
+        tail_call_mode != TailCallMode::Off
+            && !ret_is_ref
+            && all_ps[captures.len()..]
+                .iter()
+                .all(|t| !is_managed_local_type(t))
+            && crate::op::has_self_tail_call(&body_node.expr, binding, user_params.len())
+    });
+    let tail_code = if let Some(binding) = tail {
+        let mode = direct_self_tail_mode_from_env()?;
+        compile_tail_expr(
+            body_node,
+            &ctx,
+            binding,
+            user_params.len(),
+            &ref_slots,
+            mode,
+        )?
+        .map(|code| match mode {
+            DirectSelfTailMode::Loop => {
+                format!("(loop $que_tail_recur\n{}\n)", indent_block(&code, 2))
+            }
+            DirectSelfTailMode::ReturnCall => code,
+        })
+    } else {
+        None
+    };
+    let is_tail = tail_code.is_some();
+    let body_code = if let Some(code) = tail_code {
+        Ok(code)
+    } else if ret_is_ref
+        && closure_result(body_node, captures, &user_params) == Some(ClosureResult::Mixed)
+    {
+        compile_mixed_closure_result(body_node, captures, &user_params, &ret_ty, &ctx)
+    } else {
+        compile_expr(body_node, &ctx)
+    }
+    .map_err(|e| format!("in closure '{}': {}", name, e))?;
     let base_local_count = params.len() + local_defs.len();
     let scratch_i32_locals =
         scratch_i32_locals_needed(base_local_count, &[&body_code], !ref_slots.is_empty());
@@ -19007,6 +19081,11 @@ fn compile_closure_func(
         out.push_str(&format!("    (local {})\n", wasm_val_type(t)?));
     }
     emit_i32_locals(&mut out, scratch_i32_locals);
+    if is_tail {
+        out.push_str(&indent_block(&body_code, 4));
+        out.push_str("\n    unreachable\n  )\n");
+        return Ok(out);
+    }
     out.push_str(&format!("    (local {})\n", wasm_val_type(&ret_ty)?));
     let ret_slot = base_local_count + scratch_i32_locals;
     out.push_str(&format!("    {}\n", body_code.replace('\n', "\n    ")));
@@ -19877,10 +19956,10 @@ fn compile_program_to_wat_build_typed_with_opts(
             next_closure_idx += 1;
             if let Some(t) = node.typ.as_ref() {
                 let (ps, ret) = lambda_parts(t, lambda_syntax_arity(&node.expr));
-                let direct_only = direct_main_lambdas
-                    .values()
-                    .any(|candidate| candidate.expr.to_lisp() == key);
-                let captures = if direct_only {
+                let direct_name = direct_main_lambdas.iter().find_map(|(binding, candidate)| {
+                    (candidate.expr.to_lisp() == key).then(|| binding.clone())
+                });
+                let captures = if direct_name.is_some() {
                     lifted_main_lambda_capture_names(node, &top_defs, &direct_main_lambdas)
                 } else {
                     lambda_capture_names(node, &top_defs)
@@ -19912,7 +19991,7 @@ fn compile_program_to_wat_build_typed_with_opts(
                         captures,
                         materialized_scalar_captures,
                         user_arity: ps.len(),
-                        direct_only,
+                        direct_name,
                     },
                 );
             }
@@ -19965,7 +20044,7 @@ fn compile_program_to_wat_build_typed_with_opts(
                 captures,
                 materialized_scalar_captures: HashSet::new(),
                 user_arity: total - provided,
-                direct_only: false,
+                direct_name: None,
             },
         );
         dynamic_partial_helpers.push(DynamicPartialHelper {
@@ -20190,6 +20269,8 @@ fn compile_program_to_wat_build_typed_with_opts(
     for def in closure_defs.values() {
         if let Some(node) = lambda_nodes.iter().find(|n| n.expr.to_lisp() == def.key) {
             emitted_funcs.push(compile_closure_func(
+                tail_call_mode,
+                def.direct_name.as_deref(),
                 &def.name,
                 node,
                 &def.captures,

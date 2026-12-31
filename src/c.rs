@@ -1989,13 +1989,31 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
             self.lambda_scope = Some(name.clone());
             let previous_function = self.current_function.replace(name.clone());
             self.scoped_vector_layout_offsets.clear();
-            let body = self.emit_returning(
-                &function.body,
-                &mut env,
-                &base_env,
-                function.returns_managed,
-                1,
-            );
+            // A scalar signature cannot pass an owner or a borrow from this
+            // frame into the next iteration. Unknown types must stay calls.
+            let scalar = !function.returns_managed
+                && !function.param_managed.contains(&true)
+                && self.binding_types.get(&name).is_some_and(|ty| {
+                    let (params, result) = function_parts(ty);
+                    params.len() == function.params.len()
+                        && !contains_unresolved_type(ty)
+                        && !params.iter().any(is_managed_type)
+                        && !is_managed_type(&result)
+                });
+            let body = if scalar
+                && crate::op::has_self_tail_call(&function.body, &name, params.len())
+            {
+                out.push_str("q_tail_recur: ;\n");
+                self.emit_scalar_tail(&function.body, &name, params.len(), &mut env, &base_env, 1)
+            } else {
+                self.emit_returning(
+                    &function.body,
+                    &mut env,
+                    &base_env,
+                    function.returns_managed,
+                    1,
+                )
+            };
             self.current_function = previous_function;
             self.lambda_scope = None;
             out.push_str(&body?);
@@ -2379,6 +2397,70 @@ static int32_t q_time_now(void) { return (int32_t)time(NULL); }
                 .position(|(candidate, _)| *candidate == name)
                 .map(|index| self.functions.len() as i32 + index as i32)
         })
+    }
+
+    fn emit_scalar_tail(
+        &mut self,
+        expr: &Expression,
+        name: &str,
+        arity: usize,
+        env: &mut Env,
+        base_env: &Env,
+        indent: usize,
+    ) -> Result<String, String> {
+        if !crate::op::has_self_tail_call(expr, name, arity) {
+            return self.emit_returning(expr, env, base_env, false, indent);
+        }
+        let padding = pad(indent);
+        if let Expression::Apply(items) = expr {
+            match items.as_slice() {
+                [Expression::Word(op), args @ ..]
+                    if op == name && args.len() == arity && !env.locals.contains_key(name) =>
+                {
+                    // Evaluate left to right while all locals and old parameters are live.
+                    let (prelude, values) = self.emit_ordered_values(args, env, "tail_arg")?;
+                    let mut out = format!("{padding}{prelude}\n");
+                    out.push_str(&self.emit_scope_releases(base_env, env, None, indent));
+                    for (i, value) in values.iter().enumerate() {
+                        out.push_str(&format!("{padding}q_arg_{i} = {value};\n"));
+                    }
+                    out.push_str(&format!("{padding}goto q_tail_recur;\n"));
+                    return Ok(out);
+                }
+                [Expression::Word(op), prefix @ .., last] if op == "do" || op == "block" => {
+                    let mut out = String::new();
+                    for item in prefix {
+                        out.push_str(&self.emit_statement(item, env, indent)?);
+                    }
+                    out.push_str(&self.emit_scalar_tail(last, name, arity, env, base_env, indent)?);
+                    return Ok(out);
+                }
+                [Expression::Word(op), test, yes, no] if op == "if" => {
+                    let test = self.emit_value(test, env)?;
+                    let yes = self.emit_scalar_tail(
+                        yes,
+                        name,
+                        arity,
+                        &mut env.clone(),
+                        base_env,
+                        indent + 1,
+                    )?;
+                    let no = self.emit_scalar_tail(
+                        no,
+                        name,
+                        arity,
+                        &mut env.clone(),
+                        base_env,
+                        indent + 1,
+                    )?;
+                    return Ok(format!(
+                        "{padding}if ({test}) {{\n{yes}{padding}}} else {{\n{no}{padding}}}\n"
+                    ));
+                }
+                _ => {}
+            }
+        }
+        self.emit_return_value(expr, env, base_env, false, indent)
     }
 
     fn emit_returning(

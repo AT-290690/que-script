@@ -99,6 +99,35 @@ class DebugRc(unittest.TestCase):
                         self.assertEqual(stats["live"], 0)
                         self.assertLessEqual(stats["peak_live"], max_live)
 
+    def test_tail_call_releases_managed_locals_after_evaluating_arguments(self):
+        # Both scopes own a vector. The swap needs the old a, and the base
+        # case reads xs before releasing it. Depth exceeds a normal Wasm stack.
+        self.check_closure_program(
+            """(letrec walk (lambda (n a b)
+              (let xs [n a b])
+              (if (= n 0) (get 1 xs)
+                (do (let step [1]) (walk (- n (get 0 step)) (get 2 xs) a)))))
+            (walk 100001 7 9)""",
+            "9", 2, check_balance=True, modes=MODES + UNOPTIMIZED,
+        )
+
+    def test_tail_call_preserves_keys_inserted_into_captured_set(self):
+        # +N, 1-N repeats N after 2N steps. The final lookup uses the first
+        # key after the frame that inserted it has released its own reference.
+        self.check_closure_program(
+            """(let seen (Set/new))
+            (Set/add! "0" seen)
+            (let nums [10000 -9999])
+            (letrec search? (lambda (acc i)
+              (let s (+ acc (get i nums)))
+              (let key (Integer->String s))
+              (if (not (Set/has? key seen))
+                (do (Set/add! key seen) (search? s (% (+ i 1) (length nums))))
+                s)))
+            (search? 0 0)""",
+            "10000",
+        )
+
     def test_ownership_without_typed_optimisation(self):
         programs = dict(workloads())
         for kind, peak in [

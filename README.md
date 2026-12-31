@@ -528,6 +528,21 @@ cargo test
 ./miscs/native-c/test.sh
 ```
 
+The default Rust suite includes 80 end-to-end correctness cases and checks
+vector mutation sequences through three operations. Run the longer checks
+separately, one test at a time:
+
+```bash
+# Extended — 33 more puzzle programs and vector mutations through depth five
+cargo test --lib extended_ -- --ignored --test-threads=1
+
+# Stress — repeated allocation and cleanup of closures and nested vectors
+cargo test --lib stress_ -- --ignored --test-threads=1
+```
+
+These filters leave the manual benchmarks out. To run the default Rust
+suite sequentially too, use `cargo test -j 1 -- --test-threads=1`.
+
 Run the cross-target differential corpus:
 
 ```bash

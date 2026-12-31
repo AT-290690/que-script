@@ -298,7 +298,7 @@ fn enumerate_mutations(depth: usize, prefix: &mut Vec<Mutation>, out: &mut Vec<V
     }
 }
 
-fn mutation_program(initial_length: usize, sequence: &[Mutation]) -> (String, usize, usize) {
+fn mutation_program(initial_length: usize, sequence: &[Mutation]) -> Option<(String, usize, usize)> {
     let mut length = initial_length;
     let mut forms = vec![format!("(let xs {})", vector_literal(initial_length))];
     for mutation in sequence {
@@ -310,7 +310,8 @@ fn mutation_program(initial_length: usize, sequence: &[Mutation]) -> (String, us
             Mutation::ReplaceFirst if length > 0 => {
                 forms.push("(set! 0 7 xs)".to_string());
             }
-            Mutation::ReplaceFirst => continue,
+            // Omitting an invalid operation would repeat a shorter sequence.
+            Mutation::ReplaceFirst => return None,
             Mutation::AppendWithSet => {
                 forms.push("(set! (length xs) 7 xs)".to_string());
                 length += 1;
@@ -323,24 +324,37 @@ fn mutation_program(initial_length: usize, sequence: &[Mutation]) -> (String, us
                 forms.push("(pop-val! xs)".to_string());
                 length -= 1;
             }
-            Mutation::PopValue => continue,
+            Mutation::PopValue => return None,
         }
     }
     for final_index in FINAL_MUTATION_INDICES {
         forms.push(format!("(get {final_index} xs)"));
     }
     let user_form_count = forms.len() - 1;
-    (forms.join(" "), length, user_form_count)
+    Some((forms.join(" "), length, user_form_count))
 }
 
 #[test]
-fn model_check_all_vector_mutation_sequences_through_depth_five() {
+fn model_check_vector_mutations_through_depth_three() {
+    check_vector_mutations(3);
+}
+
+#[test]
+#[ignore = "extended: exhaustive vector mutation sequences"]
+fn extended_vector_mutations_through_depth_five() {
+    check_vector_mutations(5);
+}
+
+fn check_vector_mutations(depth: usize) {
     let mut sequences = Vec::new();
-    enumerate_mutations(5, &mut Vec::new(), &mut sequences);
+    enumerate_mutations(depth, &mut Vec::new(), &mut sequences);
     for initial_length in 0..=5usize {
         for sequence in &sequences {
-            let (source, final_length, user_form_count) =
-                mutation_program(initial_length, sequence);
+            let Some((source, final_length, user_form_count)) =
+                mutation_program(initial_length, sequence)
+            else {
+                continue;
+            };
             let found = diagnostics(&source, user_form_count);
             for final_index in FINAL_MUTATION_INDICES {
                 let expected_safe = final_index >= 0 && (final_index as usize) < final_length;

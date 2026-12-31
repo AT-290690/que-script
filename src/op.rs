@@ -3,6 +3,25 @@ use crate::parser::{DecimalLiteral, Expression};
 use crate::types::Type;
 use std::collections::{HashMap, HashSet};
 
+/// Only the final expression of a sequence and the arms of a conditional
+/// inherit tail position. Never descend into an argument or another lambda.
+#[cfg(feature = "compiler")]
+pub(crate) fn has_self_tail_call(expr: &Expression, name: &str, arity: usize) -> bool {
+    let Expression::Apply(items) = expr else {
+        return false;
+    };
+    match items.as_slice() {
+        [Expression::Word(op), args @ ..] if op == name => args.len() == arity,
+        [Expression::Word(op), .., last] if op == "do" || op == "block" => {
+            has_self_tail_call(last, name, arity)
+        }
+        [Expression::Word(op), _, yes, no] if op == "if" => {
+            has_self_tail_call(yes, name, arity) || has_self_tail_call(no, name, arity)
+        }
+        _ => false,
+    }
+}
+
 /// Argument counts at which a direct chain of returned lambdas can
 /// stop. Function types alone erase the grouping of source parameters.
 /// A zero-argument lambda requires an explicit call, so stop before it.
