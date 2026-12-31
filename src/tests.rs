@@ -6151,63 +6151,85 @@ out"#,
     }
 
     #[test]
-    fn test_typed_optimization_map_short_name_fuses_to_direct_loop() {
-        let typed = infer_typed(
-            "(do (let vector-map (lambda xs fn (fn (get 0 xs)))) (let map (lambda fn xs (vector-map xs fn))) (map (lambda x (+ x 1)) (vector 41)))"
-        );
-        let optimized = crate::op::optimize_typed_ast(&typed);
-        let optimized_lisp = optimized.expr.to_lisp();
-
-        assert!(
-            !optimized_lisp.contains("(map "),
-            "short map call should be inlined, got: {}",
-            optimized_lisp
-        );
-        assert!(
-            optimized_lisp.contains("(while (< __fuse_i __fuse_i_end)"),
-            "map chain should lower to one loop, got: {}",
-            optimized_lisp
-        );
+    fn fusion_respects_user_definitions_with_library_names() {
+        for (source, expected) in [
+            ("(do (let vector-map (lambda xs fn (fn (get 0 xs)))) (let map (lambda fn xs (vector-map xs fn))) (map (lambda x (+ x 1)) (vector 41)))", "42"),
+            ("(do (let vector-filter (lambda xs fn (fn (get 0 xs)))) (let filter (lambda fn xs (vector-filter xs fn))) (filter (lambda x (> x 0)) (vector 41)))", "true"),
+            ("(do (let vector-reduce (lambda xs fn init (fn init (get 0 xs)))) (let reduce (lambda fn init xs (vector-reduce xs fn init))) (reduce (lambda a x (+ a x)) 10 (vector 32 100)))", "42"),
+        ] {
+            let optimized = crate::op::optimize_typed_ast(&infer_typed(source)).expr.to_lisp();
+            assert!(!optimized.contains("__fuse_"), "{optimized}");
+            assert_eq!(run_program_output(source), expected);
+        }
     }
 
     #[test]
-    fn test_typed_optimization_filter_short_name_fuses_to_direct_loop() {
-        let typed = infer_typed(
-            "(do (let vector-filter (lambda xs fn (fn (get 0 xs)))) (let filter (lambda fn xs (vector-filter xs fn))) (filter (lambda x (> x 0)) (vector 41)))"
-        );
-        let optimized = crate::op::optimize_typed_ast(&typed);
-        let optimized_lisp = optimized.expr.to_lisp();
-
-        assert!(
-            !optimized_lisp.contains("(filter "),
-            "short filter call should be inlined, got: {}",
-            optimized_lisp
-        );
-        assert!(
-            optimized_lisp.contains("(> (get __fuse_i __fuse_xs) 0)"),
-            "filter predicate should be preserved in optimized expression, got: {}",
-            optimized_lisp
-        );
+    fn fusion_preserves_search_and_mean_edge_cases() {
+        for (source, expected) in [
+            ("(let xs (filter even? [1 3 5]))
+              {(find even? xs) [(some? even? xs) (every? even? xs)]}", "{ -1 [false true] }"),
+            ("(find (lambda (x) (> x 3)) (filter even? [1 2 3 4 5 6]))", "1"),
+            ("(find even? [1 3 5])", "-1"),
+            ("(mean (filter even? [1 2 3 4 5 6]))", "4"),
+            // Eager upstream work must finish even if the first value matches.
+            ("(&mut calls 0)
+              (let touch (lambda (x) (&alter! calls (+ 1 (&get calls))) x))
+              {(some? even? (map touch [2 3 4])) (&get calls)}", "{ true 3 }"),
+        ] {
+            for opt in [false, true] {
+                assert_eq!(run_program_output_with_std_and_opts(source, opt), expected, "{source}");
+            }
+        }
     }
 
     #[test]
-    fn test_typed_optimization_reduce_short_name_fuses_to_direct_loop() {
-        let typed = infer_typed(
-            "(do (let vector-reduce (lambda xs fn init (fn init (get 0 xs)))) (let reduce (lambda fn init xs (vector-reduce xs fn init))) (reduce (lambda a x (+ a x)) 10 (vector 32)))"
-        );
-        let optimized = crate::op::optimize_typed_ast(&typed);
-        let optimized_lisp = optimized.expr.to_lisp();
+    fn fusion_rejects_similar_but_inequivalent_terminals() {
+        let source = "(let tally (lambda (xs)
+            (mut a 10)
+            (mut i 0)
+            (while (< i (length xs)) (do (alter! a (+ a (get i xs))) (alter! i (+ i 1))))
+            a))
+            (let mean (lambda (xs) (/ (tally xs) (length xs))))
+            (mean [1 3])";
+        assert_eq!(run_program_output(source), "7");
+        let source = "(let some? (lambda (p xs)
+            (mut k 0)
+            (let n (length xs))
+            (while (and (< k n) (not (p (get k xs)))) (alter! k (+ k 1)))
+            (not (> n k))))
+            (some? (lambda (x) (= x 1)) [1 2])";
+        assert_eq!(run_program_output(source), "false");
+    }
 
-        assert!(
-            !optimized_lisp.contains("(reduce (lambda a x (+ a x)) 10 (vector 32))"),
-            "reduce call should be lowered into direct loop, got: {}",
-            optimized_lisp
-        );
-        assert!(
-            optimized_lisp.contains("(while (< __fuse_i __fuse_i_end)"),
-            "reduce should lower to one loop, got: {}",
-            optimized_lisp
-        );
+    #[test]
+    fn fusion_recognizes_user_loops_and_preserves_the_reducer() {
+        let program = "(let twice (lambda (xs)
+            (let out [])
+            (mut i 0)
+            (while (< i (length xs)) (do (push! (* 2 (get i xs)) out) (alter! i (+ i 1))))
+            out))
+            (let debit (lambda (xs)
+            (mut balance 25)
+            (mut i 0)
+            (while (< i (length xs)) (do (alter! balance (- balance (get i xs))) (alter! i (+ i 1))))
+            balance))
+            (debit (twice [1 2 3]))";
+        let optimized = crate::op::optimize_typed_ast(&infer_typed_built(program))
+            .expr
+            .to_lisp();
+        assert_eq!(optimized.matches("(while ").count(), 1, "{optimized}");
+        assert!(optimized.contains("(- __fuse_out"), "{optimized}");
+        assert_eq!(run_program_output_with_std_and_opts(program, true), "13");
+        for changed in [
+            program.replace("(* 2 (get i xs))", "(+ i (get i xs))"),
+            program.replace("(push!", "(alter! i (+ i 1)) (push!"),
+            program.replace("(* 2 (get i xs))", "(/ 2 (get i xs))"),
+        ] {
+            let optimized = crate::op::optimize_typed_ast(&infer_typed_built(&changed))
+                .expr
+                .to_lisp();
+            assert!(!optimized.contains("__fuse_"), "{optimized}");
+        }
     }
 
     #[test]
@@ -6419,7 +6441,7 @@ out"#,
             int_fused
         );
         assert!(
-            float_fused.contains("(/. (get 0 __fuse_sum) (Int->Dec (get 0 __fuse_count)))"),
+            float_fused.contains("(/. __fuse_sum (Int->Dec __fuse_count))"),
             "mean/dec should emit dec division by Int->Dec(count), got: {}",
             float_fused
         );
@@ -6767,7 +6789,7 @@ out"#,
             fused_lisp
         );
         assert!(
-            fused_lisp.contains("(set! 0") && fused_lisp.contains("__fuse_out)"),
+            fused_lisp.contains("(alter! __fuse_out __fuse_idx_after_filter_0)"),
             "find fusion should update output index inside fused loop, got: {}",
             fused_lisp
         );
@@ -6869,6 +6891,60 @@ out"#,
             fused_lisp.matches("(while ").count() >= 2,
             "flat-map reduce fusion should emit nested loops, got: {}",
             fused_lisp
+        );
+    }
+
+    #[test]
+    fn fusion_keeps_private_loop_state_in_locals() {
+        for source in [
+            "(sum xs)",
+            "(product xs)",
+            "(sum/dec xs)",
+            "(mean xs)",
+            "(mean/dec xs)",
+            "(some? even? xs)",
+            "(every? even? xs)",
+            "(reduce/until + (lambda a x (> x 3)) 0 xs)",
+            "(reduce + 0 (flat xs))",
+            "(sum (filter even? (filter positive? xs)))",
+        ] {
+            let expr = crate::parser::parse(source).unwrap().remove(0);
+            let fused = crate::op::fuse_map_filter_reduce_for_test(&expr).to_lisp();
+            assert!(fused.contains("(while "), "{source}: {fused}");
+            assert!(!fused.contains("(vector "), "{source}: {fused}");
+            assert!(
+                !fused.contains("__fuse_idx_after_filter"),
+                "{source}: {fused}"
+            );
+        }
+    }
+
+    #[test]
+    fn fusion_evaluates_scalar_mapper_once_per_input() {
+        let program = r#"(&mut calls 0)
+            (let bump (lambda (x) (&alter! calls (+ (&get calls) 1)) (* x x)))
+            [(sum (filter even? (map bump (range 1 10)))) (&get calls)]"#;
+        for opt in [false, true] {
+            assert_eq!(
+                run_program_output_with_std_and_opts(program, opt),
+                "[220 10]"
+            );
+        }
+    }
+
+    #[test]
+    fn fusion_preserves_managed_reductions_alongside_scalar_ones() {
+        // An invalid mutable vector binding would make the entire fusion
+        // pass fail re-inference, including the independent scalar loop.
+        let source = "{ (reduce (lambda (xs x) (cons xs [x])) [] (range 1 4))
+                        (sum (range 1 4)) }";
+        let wat = compile_std_program_to_wat(source, true);
+        let main = wat.split_once("(func (export \"main\")").unwrap().1;
+        assert!(!main.contains("call $v_reduce"), "{main}");
+        assert!(!main.contains("call $v_sum"), "{main}");
+        assert_eq!(
+            run_program_output_with_std_and_opts(source, true),
+            "{ [1 2 3 4] 10 }"
         );
     }
 

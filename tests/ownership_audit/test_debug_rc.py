@@ -99,6 +99,140 @@ class DebugRc(unittest.TestCase):
                         self.assertEqual(stats["live"], 0)
                         self.assertLessEqual(stats["peak_live"], max_live)
 
+    def test_structural_fusion_renamed_terminals(self):
+        # Each consumer has a different name and different local bindings
+        # from the standard library. Check lowering as well as the result.
+        code = """
+        (let tally (lambda (data)
+          (mut total 0)
+          (loop cursor (< cursor (length data)) (alter! total (+ total (get cursor data))))
+          total))
+        (let avg (lambda (data) (/ (tally data) (length data))))
+        (let exists (lambda (p data)
+          (mut k 0)
+          (let n (length data))
+          (while (and (< k n) (not (p (get k data)))) (alter! k (+ k 1)))
+          (> n k)))
+        (let all-ok (lambda (p data)
+          (mut k 0)
+          (let n (length data))
+          (while (and (< k n) (p (get k data))) (alter! k (+ k 1)))
+          (not (> n k))))
+        (let locate (lambda (p data)
+          (mut k 0)
+          (mut pos -1)
+          (let n (length data))
+          (while (and (< k n) (= pos -1))
+            (if (p (get k data)) (alter! pos k) (alter! k (+ k 1))))
+          pos))
+        (let vals [1 2 3 4 5 6])
+        {[(avg (filter even? vals)) (locate (lambda (x) (> x 3)) (filter even? vals))]
+         [(exists even? (map square vals)) (all-ok even? (map square vals))]}
+        """
+        env = {k: v for k, v in os.environ.items() if not k.startswith("QUE_")}
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "case.que"
+            source.write_text(code)
+            optimized = invoke(QUE, source, "--emit", "opt-source").stdout
+            self.assertEqual(optimized.count("(while "), 4, optimized)
+            self.assertIn("(mut __fuse_sum", optimized)
+            self.assertIn("(mut __fuse_idx_after_filter", optimized)
+            self.assertEqual(optimized.count("(mut __fuse_flag"), 2, optimized)
+            # The shared top-level input itself remains live in Wasm.
+            # Use the same input and result shape without any pipelines.
+            baseline = Path(tmp) / "baseline.que"
+            baseline.write_text("""(let vals [1 2 3 4 5 6])
+                {[(get 3 vals) (get 0 vals)] [true false]}""")
+            for mode in ("opt", "c"):
+                plain = execute(QUE, baseline, mode, env, True)
+                self.assertEqual(plain["status"], "ok", plain)
+                reference = parse_rc(plain["stderr"])
+                for fusion in ("off", "conservative", "aggressive"):
+                    result = execute(QUE, source, mode, dict(env, QUE_FUSION=fusion), True)
+                    self.assertEqual(result["status"], "ok", result)
+                    self.assertEqual(result["stdout"], "{ [4 1] [true false] }", result)
+                    if fusion != "off":
+                        stats = parse_rc(result["stderr"])
+                        for key in ("live", "allocations"):
+                            self.assertLessEqual(stats[key], reference[key], (mode, fusion, key))
+
+    def test_structural_fusion_stage_limit(self):
+        code = """(let twice (lambda (xs) (map (lambda (x) (* 2 x)) xs)))
+        (let total (lambda (xs) (sum xs)))
+        (|> [1 2 3] twice twice twice twice twice twice twice twice total)"""
+        env = {k: v for k, v in os.environ.items() if not k.startswith("QUE_")}
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "case.que"
+            source.write_text(code)
+            for fusion, loops in (("conservative", 2), ("aggressive", 1)):
+                settings = dict(env, QUE_FUSION=fusion)
+                optimized = subprocess.run(
+                    [QUE, source, "--emit", "opt-source"], env=settings,
+                    check=True, capture_output=True, text=True, timeout=15,
+                ).stdout
+                self.assertEqual(optimized.count("(while "), loops, optimized)
+                result = execute(QUE, source, "opt", settings, False)
+                self.assertEqual(result["stdout"], "1536", result)
+
+    def test_structural_fusion_modes(self):
+        programs = [
+            ("""(let double-all (lambda (xs)
+                (let out [])
+                (loop i (< i (length xs)) (push! (* 2 (get i xs)) out))
+                out))
+            (let total (lambda (xs)
+                (mut acc 0)
+                (loop i (< i (length xs)) (alter! acc (+ acc (get i xs))))
+                acc))
+            (|> [1 2 3] double-all total)""", "12", {"opt": 2, "c": 0}),
+            ("""(let twice (lambda (xs) (map (lambda (x) (* 2 x)) xs)))
+            (let positives (lambda (xs) (filter (lambda (x) (> x 0)) xs)))
+            (let total (lambda (xs) (sum xs)))
+            (|> [1 -2 3] twice positives total)""", "8", {"opt": 3, "c": 2}),
+        ]
+        env = {k: v for k, v in os.environ.items() if not k.startswith("QUE_")}
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "case.que"
+            for code, expected, unfused_live in programs:
+                source.write_text(code)
+                for mode in ("opt", "c"):
+                    counts = {}
+                    for fusion in ("off", "conservative", "aggressive"):
+                        result = execute(QUE, source, mode, dict(env, QUE_FUSION=fusion), True)
+                        self.assertEqual(result["status"], "ok", result)
+                        self.assertEqual(result["stdout"], expected, (mode, fusion))
+                        stats = parse_rc(result["stderr"])
+                        # Track the existing unfused ownership gaps as upper
+                        # bounds. Fused loops must release every allocation.
+                        limit = unfused_live[mode] if fusion == "off" else 0
+                        self.assertLessEqual(stats["live"], limit, (mode, fusion))
+                        counts[fusion] = stats["allocations"]
+                    self.assertLess(counts["conservative"], counts["off"], (mode, counts))
+                    self.assertEqual(counts["conservative"], counts["aggressive"])
+
+    def test_fusion_allocates_only_the_result_and_output_formatting(self):
+        # Compare with a literal result to discount Wasm's formatting buffers.
+        expected = "[220 4 2 6 15]"
+        program = """[(sum (map square (filter even? (range 1 10))))
+          (mean (filter even? (range 1 6)))
+          (find (lambda (x) (= x 6)) (filter even? (range 1 10)))
+          (reduce/until + (lambda (a x) (> x 3)) 0 (range 1 6))
+          (sum (map/i (lambda (x i) (+ x i)) (filter even? (range 1 6))))]"""
+        env = {k: v for k, v in os.environ.items() if not k.startswith("QUE_")}
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "case.que"
+            for mode in ("opt", "c"):
+                with self.subTest(mode=mode):
+                    stats = []
+                    for code in (expected, program):
+                        source.write_text(code)
+                        result = execute(QUE, source, mode, env, True)
+                        self.assertEqual(result["status"], "ok", result)
+                        self.assertEqual(result["stdout"], expected)
+                        stats.append(parse_rc(result["stderr"]))
+                    for key in ("allocations", "retains", "live"):
+                        self.assertLessEqual(stats[1][key], stats[0][key], key)
+
     def test_tail_call_releases_managed_locals_after_evaluating_arguments(self):
         # Both scopes own a vector. The swap needs the old a, and the base
         # case reads xs before releasing it. Depth exceeds a normal Wasm stack.

@@ -398,6 +398,51 @@ que program.que --emit types
 
 `split-wat` emits a reusable runtime module and a user module that imports it.
 
+### Pipeline fusion
+
+The optimiser can combine user-defined functions into one loop. For example,
+the following pipeline returns `12` without building the doubled vector.
+
+```lisp
+(let double-all (lambda (xs)
+  (let out [])
+  (loop i (< i (length xs))
+    (push! (* 2 (get i xs)) out))
+  out))
+
+(let total (lambda (xs)
+  (mut acc 0)
+  (loop i (< i (length xs))
+    (alter! acc (+ acc (get i xs))))
+  acc))
+
+(|> [1 2 3] double-all total)
+```
+
+The compiler recognises top-level functions that walk a scalar vector from
+index zero in steps of one, appending values, filtering them or updating a
+local accumulator. It also follows simple wrappers around those functions.
+It recognises an integer mean when a zero-based sum is divided by the length
+of the same input. It can also fuse searches that stop at the first match
+or failure, like `find`, `some?` and `every?`. After a filter, `find` returns
+the index in the filtered sequence, or `-1` if there is no match.
+
+The pass looks for pipelines in function bodies and the program's final
+expression. It skips unfamiliar callbacks, additional writes and changes to
+the traversal order.
+
+Compare the generated code with the other optimisations still enabled.
+
+```bash
+QUE_FUSION=off que program.que --emit opt-source
+QUE_FUSION=conservative que program.que --emit opt-source
+QUE_FUSION=aggressive que program.que --emit opt-source
+```
+
+The default `conservative` mode considers up to eight stages at a time
+for user-defined pipelines. `aggressive` raises that limit to 32 and uses
+the same safety checks.
+
 Use `explain` for an optimization and correctness report:
 
 ```bash
