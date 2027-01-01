@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 usage() {
   echo "Usage: ./scripts/build-transpilers.sh [--native-only | --wasm-only]"
-  echo "Build Clojure, JavaScript and OCaml for the CLI and browser by default."
+  echo "Build Clojure, JavaScript and OCaml for the CLI and browser, plus C and Wasm previews for the browser."
 }
 case "${1:-}" in
   --help|-h) usage; exit 0 ;;
@@ -26,7 +26,7 @@ if [[ ${1:-} != --native-only ]]; then
     echo 'Missing wasm-bindgen. Install wasm-bindgen-cli matching wasm-bindgen in Cargo.lock.' >&2
     exit 1
   fi
-  cargo build "${flags[@]}" --lib --target wasm32-unknown-unknown
+  cargo build "${flags[@]}" --features compiler --lib --target wasm32-unknown-unknown
   wasm-bindgen "$target_dir/wasm32-unknown-unknown/release/que.wasm" \
     --target web --out-dir dist/transpilers --out-name calque_trs
   echo "Built dist/transpilers"

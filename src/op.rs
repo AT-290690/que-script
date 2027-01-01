@@ -104,6 +104,7 @@ enum FuseSink {
     },
     Unzip,
     Some {
+        empty_matches: bool,
         predicate: Expression,
         with_index: bool,
     },
@@ -126,24 +127,20 @@ enum FuseSource {
         left: Expression,
         right: Expression,
     },
-    RangeInt {
+    Range {
         start: Expression,
         end: Expression,
-    },
-    RangeIntExclusive {
-        start: Expression,
-        end: Expression,
-    },
-    RangeFloat {
-        start: Expression,
-        end: Expression,
+        decimal: bool,
+        exclusive: bool,
     },
     Slice {
-        xs: Expression,
-        start: Expression,
-        end: Expression,
+        params: Vec<Expression>,
+        args: Vec<Expression>,
+        offset: Expression,
+        count: Expression,
     },
     Window {
+        slice: String,
         xs: Expression,
         size: Expression,
     },
@@ -300,7 +297,10 @@ pub(crate) fn prepare_for_codegen(node: &TypedExpression, optimize: bool) -> Typ
         return forwarding::lower(node.clone(), false);
     }
     let legacy = lower_data_last_core_forms(node);
-    restore_data_last_core_forms(&forwarding::lower(optimize_typed_ast_legacy(&legacy), true))
+    restore_data_last_core_forms(&forwarding::lower(
+        optimize_typed_ast_legacy(&legacy, true),
+        true,
+    ))
 }
 
 // WAT lowering keeps top-level function bodies in the optimizer's private
@@ -309,10 +309,21 @@ pub(crate) fn prepare_for_codegen(node: &TypedExpression, optimize: bool) -> Typ
 // boundary used for parsed source.
 #[cfg(feature = "compiler")]
 pub(crate) fn optimize_typed_ast_internal(node: &TypedExpression) -> TypedExpression {
-    optimize_typed_ast_legacy(node)
+    optimize_typed_ast_legacy(node, true)
 }
 
-fn optimize_typed_ast_legacy(node: &TypedExpression) -> TypedExpression {
+// Source emitters understand ordinary vector operations, but not the
+// unchecked allocation and storage intrinsics used by C and Wasm.
+#[cfg(feature = "repo-tools")]
+pub(crate) fn optimize_for_transpilation(node: &TypedExpression) -> TypedExpression {
+    let legacy = lower_data_last_core_forms(node);
+    restore_data_last_core_forms(&forwarding::lower(
+        optimize_typed_ast_legacy(&legacy, false),
+        true,
+    ))
+}
+
+fn optimize_typed_ast_legacy(node: &TypedExpression, vector_intrinsics: bool) -> TypedExpression {
     let mut seed = node.clone();
     // A trivially total scalar-only record that is only projected through its
     // generated accessors never needs a runtime identity. Replace its binding
@@ -384,26 +395,26 @@ fn optimize_typed_ast_legacy(node: &TypedExpression) -> TypedExpression {
             }
         }
     }
-    let mut cur = optimize_typed_ast_once(&seed);
+    let mut cur = optimize_typed_ast_once(&seed, vector_intrinsics);
     for _ in 0..MAX_OPT_FIXPOINT_PASSES {
-        let next = optimize_typed_ast_once(&cur);
+        let next = optimize_typed_ast_once(&cur, vector_intrinsics);
         if next.expr.to_lisp() == cur.expr.to_lisp() {
-            let next = run_small_scalar_helper_env_fixpoint(&next);
-            let next = optimize_typed_ast_once(&next);
+            let next = run_small_scalar_helper_env_fixpoint(&next, vector_intrinsics);
+            let next = optimize_typed_ast_once(&next, vector_intrinsics);
             let next = run_tuple_return_destructuring_env_pass(&next);
-            let next = optimize_typed_ast_once(&next);
+            let next = optimize_typed_ast_once(&next, vector_intrinsics);
             let next = run_loop_unroll_pass(&next);
-            let next = optimize_typed_ast_once(&next);
+            let next = optimize_typed_ast_once(&next, vector_intrinsics);
             return dead_code_eliminate_top_level_defs(&next);
         }
         cur = next;
     }
-    let cur = run_small_scalar_helper_env_fixpoint(&cur);
-    let cur = optimize_typed_ast_once(&cur);
+    let cur = run_small_scalar_helper_env_fixpoint(&cur, vector_intrinsics);
+    let cur = optimize_typed_ast_once(&cur, vector_intrinsics);
     let cur = run_tuple_return_destructuring_env_pass(&cur);
-    let cur = optimize_typed_ast_once(&cur);
+    let cur = optimize_typed_ast_once(&cur, vector_intrinsics);
     let cur = run_loop_unroll_pass(&cur);
-    let cur = optimize_typed_ast_once(&cur);
+    let cur = optimize_typed_ast_once(&cur, vector_intrinsics);
     dead_code_eliminate_top_level_defs(&cur)
 }
 
@@ -1130,14 +1141,17 @@ fn run_small_scalar_helper_env_pass(node: &TypedExpression) -> TypedExpression {
     rewrite_small_scalar_helpers_with_env(node, &HashMap::new(), false, &mut state)
 }
 
-fn run_small_scalar_helper_env_fixpoint(node: &TypedExpression) -> TypedExpression {
+fn run_small_scalar_helper_env_fixpoint(
+    node: &TypedExpression,
+    vector_intrinsics: bool,
+) -> TypedExpression {
     let mut cur = node.clone();
     for _ in 0..MAX_INLINE_FIXPOINT_PASSES {
         let next = run_small_scalar_helper_env_pass(&cur);
         if next.expr.to_lisp() == cur.expr.to_lisp() {
             return next;
         }
-        cur = optimize_typed_ast_once(&next);
+        cur = optimize_typed_ast_once(&next, vector_intrinsics);
     }
     cur
 }
@@ -1709,14 +1723,20 @@ fn fuse_terminal_over_map_filter_chain(
     node: Option<&TypedExpression>,
     name_state: &mut FuseNameState,
 ) -> Option<Expression> {
-    if matches!(expr, Expression::Apply(items) if matches!(items.first(), Some(Expression::Word(head)) if name_state.catalog.blocked.contains(head)))
-    {
-        return None;
-    }
-    let (sink, input_expr) = parse_terminal_call(expr)?;
+    let (sink, input_expr) = name_state.catalog.terminal(expr)?;
     let (base, ops, base_node) =
         collect_map_filter_chain(input_expr, node.and_then(|n| n.children.last()), name_state);
     if !ops.iter().all(map_filter_op_is_fusion_safe) {
+        return None;
+    }
+    if matches!(
+        sink,
+        FuseSink::Some { .. }
+            | FuseSink::Every { .. }
+            | FuseSink::Find { .. }
+            | FuseSink::ReduceUntil { .. }
+    ) && !ops.iter().all(|op| name_state.catalog.can_skip(op))
+    {
         return None;
     }
     if !sink_is_fusion_safe(&sink) {
@@ -1727,8 +1747,14 @@ fn fuse_terminal_over_map_filter_chain(
     // opaque wrapper without recursively rewriting the terminal loop itself
     // (and, critically, without revisiting substituted lambda bodies there).
     let base = fuse_map_filter_reduce_chains_expr(&base, base_node, name_state);
-    let source = parse_fuse_source(base);
-    if matches!(source, FuseSource::Zip { .. }) || matches!(sink, FuseSink::Unzip) {
+    let source = name_state.catalog.source(base);
+    // Splitting a newly mapped tuple would evaluate its producer twice.
+    // Only combine projection with filtering of existing pairs.
+    if matches!(source, FuseSource::Zip { .. })
+        || (matches!(sink, FuseSink::Unzip)
+            && !(matches!(source, FuseSource::Vector(_))
+                && matches!(ops.as_slice(), [MapFilterOp::Filter { .. }])))
+    {
         return None;
     }
     build_direct_fused_loop(
@@ -1745,7 +1771,7 @@ fn fuse_map_filter_chain_to_collect(
     node: Option<&TypedExpression>,
     name_state: &mut FuseNameState,
 ) -> Option<Expression> {
-    let (_, _) = parse_map_or_filter_call(expr)?;
+    name_state.catalog.operation(expr)?;
     let (base, ops, _) = collect_map_filter_chain(expr.clone(), node, name_state);
     if ops.is_empty() {
         return None;
@@ -1753,230 +1779,14 @@ fn fuse_map_filter_chain_to_collect(
     if !ops.iter().all(map_filter_op_is_fusion_safe) {
         return None;
     }
-    let source = parse_fuse_source(base);
+    let source = name_state.catalog.source(base);
+    if !structural::fresh_collection(&source, &ops) {
+        return None;
+    }
     if matches!(source, FuseSource::Zip { .. }) && !zip_collect_fusion_is_supported(&ops) {
         return None;
     }
     build_direct_fused_loop(source, &ops, FuseSink::Collect, None, name_state)
-}
-
-fn parse_terminal_call(expr: &Expression) -> Option<(FuseSink, Expression)> {
-    let Expression::Apply(items) = expr else {
-        return None;
-    };
-    let Expression::Word(name) = items.first()? else {
-        return None;
-    };
-    match name.as_str() {
-        // reduce fn init xs
-        "reduce" if items.len() == 4 => Some((
-            FuseSink::Reduce {
-                reduce_fn: items.get(1)?.clone(),
-                init_expr: items.get(2)?.clone(),
-                with_index: false,
-            },
-            items.get(3)?.clone(),
-        )),
-        // reduce/i fn init xs
-        "reduce/i" if items.len() == 4 => Some((
-            FuseSink::Reduce {
-                reduce_fn: items.get(1)?.clone(),
-                init_expr: items.get(2)?.clone(),
-                with_index: true,
-            },
-            items.get(3)?.clone(),
-        )),
-        // reduce/until fn stop? init xs
-        "reduce/until" if items.len() == 5 => Some((
-            FuseSink::ReduceUntil {
-                reduce_fn: items.get(1)?.clone(),
-                stop_fn: items.get(2)?.clone(),
-                init_expr: items.get(3)?.clone(),
-                with_index: false,
-            },
-            items.get(4)?.clone(),
-        )),
-        // reduce/until/i fn stop? init xs
-        "reduce/until/i" if items.len() == 5 => Some((
-            FuseSink::ReduceUntil {
-                reduce_fn: items.get(1)?.clone(),
-                stop_fn: items.get(2)?.clone(),
-                init_expr: items.get(3)?.clone(),
-                with_index: true,
-            },
-            items.get(4)?.clone(),
-        )),
-        // sum xs => reduce + 0 xs
-        "sum" | "sum/int" if items.len() == 2 => Some((
-            FuseSink::Reduce {
-                reduce_fn: Expression::Word("+".to_string()),
-                init_expr: Expression::Int(0),
-                with_index: false,
-            },
-            items.get(1)?.clone(),
-        )),
-        // sum/dec xs => reduce +. 0. xs
-        "sum/dec" if items.len() == 2 => Some((
-            FuseSink::Reduce {
-                reduce_fn: Expression::Word("+.".to_string()),
-                init_expr: Expression::Dec(DecimalLiteral::integer(0)),
-                with_index: false,
-            },
-            items.get(1)?.clone(),
-        )),
-        // product xs => reduce * 1 xs
-        "product" | "product/int" if items.len() == 2 => Some((
-            FuseSink::Reduce {
-                reduce_fn: Expression::Word("*".to_string()),
-                init_expr: Expression::Int(1),
-                with_index: false,
-            },
-            items.get(1)?.clone(),
-        )),
-        // product xs => reduce *. 1. xs
-        "product/dec" if items.len() == 2 => Some((
-            FuseSink::Reduce {
-                reduce_fn: Expression::Word("*.".to_string()),
-                init_expr: Expression::Dec(DecimalLiteral::integer(1)),
-                with_index: false,
-            },
-            items.get(1)?.clone(),
-        )),
-        // mean aliases over vectors
-        "mean" | "mean/int" if items.len() == 2 => {
-            Some((FuseSink::Average { dec: false }, items.get(1)?.clone()))
-        }
-        "mean/dec" if items.len() == 2 => {
-            Some((FuseSink::Average { dec: true }, items.get(1)?.clone()))
-        }
-        // unzip xs => tuple of mapped first/second in one pass
-        "unzip" if items.len() == 2 => Some((FuseSink::Unzip, items.get(1)?.clone())),
-        // some? pred xs
-        "some?" if items.len() == 3 => Some((
-            FuseSink::Some {
-                predicate: items.get(1)?.clone(),
-                with_index: false,
-            },
-            items.get(2)?.clone(),
-        )),
-        // some/i? pred xs
-        "some/i?" if items.len() == 3 => Some((
-            FuseSink::Some {
-                predicate: items.get(1)?.clone(),
-                with_index: true,
-            },
-            items.get(2)?.clone(),
-        )),
-        // every? pred xs
-        "every?" if items.len() == 3 => Some((
-            FuseSink::Every {
-                predicate: items.get(1)?.clone(),
-                with_index: false,
-            },
-            items.get(2)?.clone(),
-        )),
-        // every/i? pred xs
-        "every/i?" if items.len() == 3 => Some((
-            FuseSink::Every {
-                predicate: items.get(1)?.clone(),
-                with_index: true,
-            },
-            items.get(2)?.clone(),
-        )),
-        // find pred xs => first matching index, -1 if none
-        "find" if items.len() == 3 => Some((
-            FuseSink::Find {
-                predicate: items.get(1)?.clone(),
-            },
-            items.get(2)?.clone(),
-        )),
-        // count pred xs => count matching values without allocating filter output
-        "count" if items.len() == 3 => Some((
-            FuseSink::Count {
-                predicate: items.get(1)?.clone(),
-            },
-            items.get(2)?.clone(),
-        )),
-        _ => None,
-    }
-}
-
-fn parse_map_or_filter_call(expr: &Expression) -> Option<(MapFilterOp, Expression)> {
-    let Expression::Apply(items) = expr else {
-        return None;
-    };
-    if items.len() < 2 {
-        return None;
-    }
-    let Expression::Word(name) = items.first()? else {
-        return None;
-    };
-    match name.as_str() {
-        // map fn xs
-        "map" => Some((
-            MapFilterOp::Map {
-                scalar_temp: None,
-                func: items.get(1)?.clone(),
-                with_index: false,
-            },
-            items.get(2)?.clone(),
-        )),
-        // map/i fn xs
-        "map/i" => Some((
-            MapFilterOp::Map {
-                scalar_temp: None,
-                func: items.get(1)?.clone(),
-                with_index: true,
-            },
-            items.get(2)?.clone(),
-        )),
-        // flat-map fn xs
-        "flat-map" if items.len() == 3 => Some((
-            MapFilterOp::FlatMap {
-                func: items.get(1)?.clone(),
-            },
-            items.get(2)?.clone(),
-        )),
-        // flat xs (one-level flatten)
-        "flat" if items.len() == 2 => Some((MapFilterOp::Flat, items.get(1)?.clone())),
-        // filter fn xs
-        "filter" if items.len() == 3 => Some((
-            MapFilterOp::Filter {
-                predicate: items.get(1)?.clone(),
-                keep_when_true: true,
-                with_index: false,
-            },
-            items.get(2)?.clone(),
-        )),
-        // filter/i fn xs
-        "filter/i" if items.len() == 3 => Some((
-            MapFilterOp::Filter {
-                predicate: items.get(1)?.clone(),
-                keep_when_true: true,
-                with_index: true,
-            },
-            items.get(2)?.clone(),
-        )),
-        // select fn xs (same behavior as filter)
-        "select" if items.len() == 3 => Some((
-            MapFilterOp::Filter {
-                predicate: items.get(1)?.clone(),
-                keep_when_true: true,
-                with_index: false,
-            },
-            items.get(2)?.clone(),
-        )),
-        // exclude fn xs (inverse filter)
-        "exclude" if items.len() == 3 => Some((
-            MapFilterOp::Filter {
-                predicate: items.get(1)?.clone(),
-                keep_when_true: false,
-                with_index: false,
-            },
-            items.get(2)?.clone(),
-        )),
-        _ => None,
-    }
 }
 
 fn collect_map_filter_chain<'a>(
@@ -1985,11 +1795,7 @@ fn collect_map_filter_chain<'a>(
     names: &mut FuseNameState,
 ) -> (Expression, Vec<MapFilterOp>, Option<&'a TypedExpression>) {
     let mut ops = Vec::new();
-    while let Some((mut op, next)) = parse_map_or_filter_call(&current) {
-        if matches!(&current, Expression::Apply(items) if matches!(items.first(), Some(Expression::Word(head)) if names.catalog.blocked.contains(head)))
-        {
-            break;
-        }
+    while let Some((mut op, next)) = names.catalog.operation(&current) {
         if let MapFilterOp::Map { scalar_temp, .. } = &mut op {
             if let Some(Type::List(item)) = node.and_then(|n| n.typ.as_ref()) {
                 if fusion_scalar(item) {
@@ -2003,139 +1809,6 @@ fn collect_map_filter_chain<'a>(
         node = node.and_then(|n| n.children.last());
     }
     (current, ops, node)
-}
-
-fn parse_fuse_source(base_expr: Expression) -> FuseSource {
-    match &base_expr {
-        Expression::Apply(items)
-            if items.len() == 2
-                && matches!(items.first(), Some(Expression::Word(w)) if w == "zip") =>
-        {
-            if let Some((left, right)) = parse_zip_pair_expr(&items[1]) {
-                FuseSource::Zip { left, right }
-            } else {
-                FuseSource::Vector(base_expr)
-            }
-        }
-        Expression::Apply(items)
-            if items.len() == 3
-                && matches!(items.first(), Some(Expression::Word(w)) if w == "range") =>
-        {
-            FuseSource::RangeInt {
-                start: items[1].clone(),
-                end: items[2].clone(),
-            }
-        }
-        Expression::Apply(items)
-            if items.len() == 3
-                && matches!(items.first(), Some(Expression::Word(w)) if w == "range/int") =>
-        {
-            FuseSource::RangeInt {
-                start: items[1].clone(),
-                end: items[2].clone(),
-            }
-        }
-        Expression::Apply(items)
-            if items.len() == 3
-                && matches!(items.first(), Some(Expression::Word(w)) if w == "range/exclusive") =>
-        {
-            FuseSource::RangeIntExclusive {
-                start: items[1].clone(),
-                end: items[2].clone(),
-            }
-        }
-        Expression::Apply(items)
-            if items.len() == 3
-                && matches!(items.first(), Some(Expression::Word(w)) if w == "range/dec") =>
-        {
-            FuseSource::RangeFloat {
-                start: items[1].clone(),
-                end: items[2].clone(),
-            }
-        }
-        Expression::Apply(items)
-            if items.len() == 4
-                && matches!(items.first(), Some(Expression::Word(w)) if w == "slice") =>
-        {
-            FuseSource::Slice {
-                start: items[1].clone(),
-                end: items[2].clone(),
-                xs: items[3].clone(),
-            }
-        }
-        Expression::Apply(items)
-            if items.len() == 3
-                && matches!(items.first(), Some(Expression::Word(w)) if w == "window") =>
-        {
-            FuseSource::Window {
-                size: items[1].clone(),
-                xs: items[2].clone(),
-            }
-        }
-        // take/first n xs => slice 0 n xs
-        Expression::Apply(items)
-            if items.len() == 3
-                && matches!(items.first(), Some(Expression::Word(w)) if w == "take/first") =>
-        {
-            FuseSource::Slice {
-                start: Expression::Int(0),
-                end: items[1].clone(),
-                xs: items[2].clone(),
-            }
-        }
-        // drop/first n xs => slice n (length xs) xs
-        Expression::Apply(items)
-            if items.len() == 3
-                && matches!(items.first(), Some(Expression::Word(w)) if w == "drop/first") =>
-        {
-            FuseSource::Slice {
-                start: items[1].clone(),
-                end: Expression::Apply(vec![
-                    Expression::Word("length".to_string()),
-                    items[2].clone(),
-                ]),
-                xs: items[2].clone(),
-            }
-        }
-        // take/last n xs => slice (length xs - n) (length xs) xs
-        Expression::Apply(items)
-            if items.len() == 3
-                && matches!(items.first(), Some(Expression::Word(w)) if w == "take/last") =>
-        {
-            let len_expr = Expression::Apply(vec![
-                Expression::Word("length".to_string()),
-                items[2].clone(),
-            ]);
-            FuseSource::Slice {
-                start: Expression::Apply(vec![
-                    Expression::Word("-".to_string()),
-                    len_expr.clone(),
-                    items[1].clone(),
-                ]),
-                end: len_expr,
-                xs: items[2].clone(),
-            }
-        }
-        // drop/last n xs => slice 0 (length xs - n) xs
-        Expression::Apply(items)
-            if items.len() == 3
-                && matches!(items.first(), Some(Expression::Word(w)) if w == "drop/last") =>
-        {
-            FuseSource::Slice {
-                start: Expression::Int(0),
-                end: Expression::Apply(vec![
-                    Expression::Word("-".to_string()),
-                    Expression::Apply(vec![
-                        Expression::Word("length".to_string()),
-                        items[2].clone(),
-                    ]),
-                    items[1].clone(),
-                ]),
-                xs: items[2].clone(),
-            }
-        }
-        _ => FuseSource::Vector(base_expr),
-    }
 }
 
 fn build_direct_fused_loop(
@@ -2181,13 +1854,30 @@ fn build_direct_fused_loop(
         hoist_fusion_callables(ops_outer_to_inner, sink, &suffix);
     let fused = (match hoisted_sink {
         FuseSink::Some {
+            empty_matches,
             predicate,
             with_index,
-        } => build_some_every_loop(source, &hoisted_ops, predicate, with_index, true, &suffix),
+        } => build_some_every_loop(
+            source,
+            &hoisted_ops,
+            predicate,
+            with_index,
+            true,
+            empty_matches,
+            &suffix,
+        ),
         FuseSink::Every {
             predicate,
             with_index,
-        } => build_some_every_loop(source, &hoisted_ops, predicate, with_index, false, &suffix),
+        } => build_some_every_loop(
+            source,
+            &hoisted_ops,
+            predicate,
+            with_index,
+            false,
+            false,
+            &suffix,
+        ),
         FuseSink::Collect => build_collect_loop(source, &hoisted_ops, &suffix),
         FuseSink::Reduce {
             reduce_fn,
@@ -2505,13 +2195,22 @@ fn build_collect_loop(
     ops_outer_to_inner: &[MapFilterOp],
     suffix: &str,
 ) -> Option<Expression> {
+    let zipped = matches!(&source, FuseSource::Zip { .. });
     let (mut setup_bindings, start_expr, end_expr, value_expr_for_i) =
         make_loop_source_bindings(source, suffix)?;
 
     let out_name = fuse_tmp_name("__fuse_out", suffix);
     let i_name = fuse_tmp_name("__fuse_i", suffix);
     let i_word = Expression::Word(i_name.clone());
-    let x_expr = value_expr_for_i(&i_word);
+    // Give projection elimination a single row binding even when the
+    // callback reads both fields or uses a field more than once.
+    let row = value_expr_for_i(&i_word);
+    let pair = fuse_tmp_name("__fuse_pair", suffix);
+    let x_expr = if zipped {
+        Expression::Word(pair.clone())
+    } else {
+        row.clone()
+    };
     let process_body = if ops_outer_to_inner
         .iter()
         .any(|op| matches!(op, MapFilterOp::Flat | MapFilterOp::FlatMap { .. }))
@@ -2548,6 +2247,19 @@ fn build_collect_loop(
             &mut setup_bindings,
             &sink_builder,
         )?
+    };
+    let process_body = if zipped {
+        Expression::Apply(vec![
+            Expression::Word("do".into()),
+            Expression::Apply(vec![
+                Expression::Word("let".into()),
+                Expression::Word(pair),
+                row,
+            ]),
+            process_body,
+        ])
+    } else {
+        process_body
     };
     setup_bindings.push(Expression::Apply(vec![
         Expression::Word("let".to_string()),
@@ -2922,12 +2634,17 @@ fn build_some_every_loop(
     predicate: Expression,
     with_index: bool,
     is_some: bool,
+    empty_matches: bool,
     suffix: &str,
 ) -> Option<Expression> {
     let (mut setup_bindings, index_name, cond_bound_expr, value_for_index) =
         make_short_circuit_source_bindings(source, suffix)?;
 
     let flag_name = fuse_tmp_name("__fuse_flag", suffix);
+    // Some scans explicitly accept an empty stream. Record visits after
+    // filtering, since the source length alone cannot establish emptiness.
+    let seen = fuse_tmp_name("__fuse_seen", suffix);
+    let mark_seen = fusion_update(&seen, Expression::Word("true".into()));
     let index = Expression::Word(index_name.clone());
     let x_expr = value_for_index(&index);
 
@@ -2964,7 +2681,15 @@ fn build_some_every_loop(
                     set_flag_false_for_sink.clone(),
                 ])
             };
-            Some(action)
+            if empty_matches {
+                Some(Expression::Apply(vec![
+                    Expression::Word("do".into()),
+                    mark_seen.clone(),
+                    action,
+                ]))
+            } else {
+                Some(action)
+            }
         }),
     )?;
     let idx_inc = fusion_increment(&index_name);
@@ -2988,6 +2713,9 @@ fn build_some_every_loop(
         ])
     };
 
+    if empty_matches {
+        setup_bindings.push(fusion_local(&seen, Expression::Word("false".into())));
+    }
     setup_bindings.push(fusion_local(
         &flag_name,
         Expression::Word((if is_some { "false" } else { "true" }).to_string()),
@@ -2997,7 +2725,15 @@ fn build_some_every_loop(
         continue_cond,
         step_body,
     ]));
-    setup_bindings.push(Expression::Word(flag_name));
+    setup_bindings.push(if empty_matches {
+        Expression::Apply(vec![
+            Expression::Word("or".into()),
+            Expression::Apply(vec![Expression::Word("not".into()), Expression::Word(seen)]),
+            flag_get,
+        ])
+    } else {
+        flag_get
+    });
 
     let mut do_items = vec![Expression::Word("do".to_string())];
     do_items.extend(setup_bindings);
@@ -3143,156 +2879,99 @@ fn make_loop_source_bindings(
             });
             Some((setup, start_expr, end_expr, value))
         }
-        FuseSource::RangeInt { start, end } => {
-            let from_name = fuse_tmp_name("__fuse_from", suffix);
-            let to_name = fuse_tmp_name("__fuse_to", suffix);
-            let from_word = Expression::Word(from_name.clone());
-            let to_word = Expression::Word(to_name.clone());
+        FuseSource::Range {
+            start,
+            end,
+            decimal,
+            exclusive,
+        } => {
+            use Expression::{Apply, Int, Word};
+            let from = Word(fuse_tmp_name("__fuse_from", suffix));
+            let to = Word(fuse_tmp_name("__fuse_to", suffix));
+            let setup = vec![
+                Apply(vec![Word("let".into()), from.clone(), start]),
+                Apply(vec![Word("let".into()), to.clone(), end]),
+            ];
+            // Test for an empty interval before subtracting. Reversed
+            // endpoints can otherwise wrap around to a positive count.
+            let empty = Apply(vec![
+                Word(if exclusive { ">=" } else { ">" }.into()),
+                from.clone(),
+                to.clone(),
+            ]);
+            let distance = Apply(vec![Word("-".into()), to, from.clone()]);
+            let count = if exclusive {
+                distance
+            } else {
+                Apply(vec![Word("+".into()), distance, Int(1)])
+            };
+            let limit = Apply(vec![Word("if".into()), empty, Int(0), count]);
+            let value = Box::new(move |i: &Expression| {
+                let x = Apply(vec![Word("+".into()), from.clone(), i.clone()]);
+                if decimal {
+                    Apply(vec![Word("Int->Dec".into()), x])
+                } else {
+                    x
+                }
+            });
+            Some((setup, Int(0), limit, value))
+        }
+        FuseSource::Slice {
+            params,
+            args,
+            offset,
+            count,
+        } => {
+            use Expression::{Apply, Int, Word};
             let mut setup = Vec::new();
-            setup.push(Expression::Apply(vec![
-                Expression::Word("let".to_string()),
-                Expression::Word(from_name),
-                start,
-            ]));
-            setup.push(Expression::Apply(vec![
-                Expression::Word("let".to_string()),
-                Expression::Word(to_name),
-                end,
-            ]));
-            // Use a normalized 0-based loop counter for consistent /i semantics.
-            let start_expr = Expression::Int(0);
-            // range is inclusive in user language, loop end is exclusive; normalize to count.
-            let end_expr = Expression::Apply(vec![
-                Expression::Word("+".to_string()),
-                Expression::Apply(vec![
-                    Expression::Word("-".to_string()),
-                    to_word,
-                    from_word.clone(),
+            // Bind each argument once, in source order. A length in a
+            // derived bound must refer to the saved vector, not its producer.
+            let mut names = HashMap::new();
+            for (idx, (param, value)) in params.iter().zip(args).enumerate() {
+                let Word(name) = param else { return None };
+                let local = Word(fuse_tmp_name(
+                    if idx + 1 == params.len() {
+                        "__fuse_xs"
+                    } else if idx == 0 {
+                        "__fuse_from"
+                    } else {
+                        "__fuse_to"
+                    },
+                    suffix,
+                ));
+                setup.push(Apply(vec![Word("let".into()), local.clone(), value]));
+                names.insert(name.as_str(), local);
+            }
+            fn instantiate(expr: &Expression, names: &HashMap<&str, Expression>) -> Expression {
+                match expr {
+                    Word(w) => names.get(w.as_str()).unwrap_or(expr).clone(),
+                    Apply(items) => Apply(items.iter().map(|x| instantiate(x, names)).collect()),
+                    _ => expr.clone(),
+                }
+            }
+            let xs = instantiate(params.last()?, &names);
+            let offset = instantiate(&offset, &names);
+            let limit = Apply(vec![
+                Word("if".into()),
+                Apply(vec![
+                    Word("=".into()),
+                    Apply(vec![Word("length".into()), xs.clone()]),
+                    Int(0),
                 ]),
-                Expression::Int(1),
+                Int(0),
+                instantiate(&count, &names),
             ]);
-            let value = Box::new(move |i_expr: &Expression| {
-                Expression::Apply(vec![
-                    Expression::Word("+".to_string()),
-                    from_word.clone(),
-                    i_expr.clone(),
-                ])
+            let value = Box::new(move |i: &Expression| {
+                let pos = if matches!(offset, Int(0)) {
+                    i.clone()
+                } else {
+                    Apply(vec![Word("+".into()), offset.clone(), i.clone()])
+                };
+                Apply(vec![Word("get".into()), xs.clone(), pos])
             });
-            Some((setup, start_expr, end_expr, value))
+            Some((setup, Int(0), limit, value))
         }
-        FuseSource::RangeIntExclusive { start, end } => {
-            let from_name = fuse_tmp_name("__fuse_from", suffix);
-            let to_name = fuse_tmp_name("__fuse_to", suffix);
-            let from_word = Expression::Word(from_name.clone());
-            let to_word = Expression::Word(to_name.clone());
-            let mut setup = Vec::new();
-            setup.push(Expression::Apply(vec![
-                Expression::Word("let".to_string()),
-                Expression::Word(from_name),
-                start,
-            ]));
-            setup.push(Expression::Apply(vec![
-                Expression::Word("let".to_string()),
-                Expression::Word(to_name),
-                end,
-            ]));
-            // range/exclusive emits start through end - 1; the fused loop end is exclusive.
-            let start_expr = Expression::Int(0);
-            let end_expr = Expression::Apply(vec![
-                Expression::Word("-".to_string()),
-                to_word,
-                from_word.clone(),
-            ]);
-            let value = Box::new(move |i_expr: &Expression| {
-                Expression::Apply(vec![
-                    Expression::Word("+".to_string()),
-                    from_word.clone(),
-                    i_expr.clone(),
-                ])
-            });
-            Some((setup, start_expr, end_expr, value))
-        }
-        FuseSource::RangeFloat { start, end } => {
-            let from_name = fuse_tmp_name("__fuse_from", suffix);
-            let to_name = fuse_tmp_name("__fuse_to", suffix);
-            let from_word = Expression::Word(from_name.clone());
-            let to_word = Expression::Word(to_name.clone());
-            let mut setup = Vec::new();
-            setup.push(Expression::Apply(vec![
-                Expression::Word("let".to_string()),
-                Expression::Word(from_name),
-                start,
-            ]));
-            setup.push(Expression::Apply(vec![
-                Expression::Word("let".to_string()),
-                Expression::Word(to_name),
-                end,
-            ]));
-            let start_expr = Expression::Int(0);
-            let end_expr = Expression::Apply(vec![
-                Expression::Word("+".to_string()),
-                Expression::Apply(vec![
-                    Expression::Word("-".to_string()),
-                    to_word,
-                    from_word.clone(),
-                ]),
-                Expression::Int(1),
-            ]);
-            let value = Box::new(move |i_expr: &Expression| {
-                Expression::Apply(vec![
-                    Expression::Word("Int->Dec".to_string()),
-                    Expression::Apply(vec![
-                        Expression::Word("+".to_string()),
-                        from_word.clone(),
-                        i_expr.clone(),
-                    ]),
-                ])
-            });
-            Some((setup, start_expr, end_expr, value))
-        }
-        FuseSource::Slice { xs, start, end } => {
-            let xs_name = fuse_tmp_name("__fuse_xs", suffix);
-            let from_name = fuse_tmp_name("__fuse_from", suffix);
-            let to_name = fuse_tmp_name("__fuse_to", suffix);
-            let xs_word = Expression::Word(xs_name.clone());
-            let from_word = Expression::Word(from_name.clone());
-            let to_word = Expression::Word(to_name.clone());
-            let mut setup = Vec::new();
-            setup.push(Expression::Apply(vec![
-                Expression::Word("let".to_string()),
-                Expression::Word(xs_name),
-                xs,
-            ]));
-            setup.push(Expression::Apply(vec![
-                Expression::Word("let".to_string()),
-                Expression::Word(from_name),
-                start,
-            ]));
-            setup.push(Expression::Apply(vec![
-                Expression::Word("let".to_string()),
-                Expression::Word(to_name),
-                end,
-            ]));
-            let start_expr = Expression::Int(0);
-            let end_expr = Expression::Apply(vec![
-                Expression::Word("-".to_string()),
-                to_word,
-                from_word.clone(),
-            ]);
-            let value = Box::new(move |i_expr: &Expression| {
-                Expression::Apply(vec![
-                    Expression::Word("get".to_string()),
-                    xs_word.clone(),
-                    Expression::Apply(vec![
-                        Expression::Word("+".to_string()),
-                        from_word.clone(),
-                        i_expr.clone(),
-                    ]),
-                ])
-            });
-            Some((setup, start_expr, end_expr, value))
-        }
-        FuseSource::Window { xs, size } => {
+        FuseSource::Window { xs, size, slice } => {
             let xs_name = fuse_tmp_name("__fuse_xs", suffix);
             let size_name = fuse_tmp_name("__fuse_window_size", suffix);
             let len_name = fuse_tmp_name("__fuse_window_len", suffix);
@@ -3304,13 +2983,13 @@ fn make_loop_source_bindings(
             let mut setup = Vec::new();
             setup.push(Expression::Apply(vec![
                 Expression::Word("let".to_string()),
-                Expression::Word(xs_name),
-                xs,
+                Expression::Word(size_name),
+                size,
             ]));
             setup.push(Expression::Apply(vec![
                 Expression::Word("let".to_string()),
-                Expression::Word(size_name),
-                size,
+                Expression::Word(xs_name),
+                xs,
             ]));
             setup.push(Expression::Apply(vec![
                 Expression::Word("let".to_string()),
@@ -3328,8 +3007,8 @@ fn make_loop_source_bindings(
             let start_expr = Expression::Int(0);
             let end_expr = end_word;
             let value = Box::new(move |i_expr: &Expression| {
-                Expression::Apply(vec![
-                    Expression::Word("slice".to_string()),
+                let part = Expression::Apply(vec![
+                    Expression::Word(slice.clone()),
                     i_expr.clone(),
                     Expression::Apply(vec![
                         Expression::Word("+".to_string()),
@@ -3337,6 +3016,17 @@ fn make_loop_source_bindings(
                         size_word.clone(),
                     ]),
                     xs_word.clone(),
+                ]);
+                // A full-width window contains the original vector.
+                Expression::Apply(vec![
+                    Expression::Word("if".into()),
+                    Expression::Apply(vec![
+                        Expression::Word("=".into()),
+                        size_word.clone(),
+                        len_word.clone(),
+                    ]),
+                    xs_word.clone(),
+                    part,
                 ])
             });
             Some((setup, start_expr, end_expr, value))
@@ -3383,7 +3073,7 @@ fn build_window_end_expr(len_expr: Expression, size_expr: Expression) -> Express
         Expression::Apply(vec![
             Expression::Word("if".to_string()),
             Expression::Apply(vec![
-                Expression::Word("=".to_string()),
+                Expression::Word("<=".to_string()),
                 size_expr.clone(),
                 Expression::Int(0),
             ]),
@@ -3896,7 +3586,7 @@ fn sink_is_fusion_safe(sink: &FuseSink) -> bool {
             reduce_fn, stop_fn, ..
         } => is_fusion_safe_callable(reduce_fn) && is_fusion_safe_callable(stop_fn),
         FuseSink::Average { .. } => true,
-        FuseSink::Unzip => false,
+        FuseSink::Unzip => true,
         FuseSink::Some { predicate, .. } | FuseSink::Every { predicate, .. } => {
             is_fusion_safe_callable(predicate)
         }
@@ -4114,9 +3804,11 @@ fn hoist_fusion_callables(
         FuseSink::Average { dec } => FuseSink::Average { dec },
         FuseSink::Unzip => FuseSink::Unzip,
         FuseSink::Some {
+            empty_matches,
             predicate,
             with_index,
         } => FuseSink::Some {
+            empty_matches,
             predicate: hoist_fusion_callable_expr(
                 predicate,
                 suffix,
@@ -4160,6 +3852,15 @@ fn hoist_fusion_callables(
 #[cfg(all(test, feature = "compiler"))]
 pub(crate) fn fuse_map_filter_reduce_for_test(expr: &Expression) -> Expression {
     let mut name_state = FuseNameState::default();
+    // These expression-only tests omit the definitions that the production
+    // pass sees. Resolve dependencies from the actual baked library.
+    let Expression::Apply(std) = crate::baked::load_ast() else {
+        unreachable!()
+    };
+    let program = crate::parser::merge_std_and_program(&expr.to_lisp(), std[1..].to_vec())
+        .expect("fusion test should expand with the standard library");
+    name_state.catalog =
+        structural::Catalog::discover(&lower_data_last_core_expression(&program), false);
     // Fusion builders intentionally use the optimiser's private
     // receiver-first representation.  Tests exercise this helper at the
     // language boundary, so return valid source-order Calque.
@@ -4170,11 +3871,11 @@ pub(crate) fn fuse_map_filter_reduce_for_test(expr: &Expression) -> Expression {
     ))
 }
 
-fn optimize_typed_ast_once(node: &TypedExpression) -> TypedExpression {
+fn optimize_typed_ast_once(node: &TypedExpression, vector_intrinsics: bool) -> TypedExpression {
     let optimized_children = node
         .children
         .iter()
-        .map(optimize_typed_ast_once)
+        .map(|child| optimize_typed_ast_once(child, vector_intrinsics))
         .collect::<Vec<_>>();
     let rebuilt_expr = rebuild_expr_from_children(&node.expr, &optimized_children);
     let rebuilt_node = TypedExpression {
@@ -4184,7 +3885,7 @@ fn optimize_typed_ast_once(node: &TypedExpression) -> TypedExpression {
         children: optimized_children,
     };
     let rebuilt_node = canonicalize_push_to_set_append(rebuilt_node);
-    fold_constants(rebuilt_node)
+    fold_constants(rebuilt_node, vector_intrinsics)
 }
 
 fn rebuild_expr_from_children(expr: &Expression, children: &[TypedExpression]) -> Expression {
@@ -4247,7 +3948,7 @@ fn is_vector_push_name(name: &str) -> bool {
     name == "push!"
 }
 
-fn fold_constants(node: TypedExpression) -> TypedExpression {
+fn fold_constants(node: TypedExpression, vector_intrinsics: bool) -> TypedExpression {
     let items = match &node.expr {
         Expression::Apply(items) => items.clone(),
         _ => {
@@ -4262,7 +3963,7 @@ fn fold_constants(node: TypedExpression) -> TypedExpression {
     };
 
     match op.as_str() {
-        "do" => fold_do(node, &items),
+        "do" => fold_do(node, &items, vector_intrinsics),
         "if" => fold_if(node, &items),
         "and" => fold_and(node, &items),
         "or" => fold_or(node, &items),
@@ -4361,7 +4062,11 @@ fn beta_reduce_immediate_lambda_call(
     ))
 }
 
-fn fold_do(node: TypedExpression, items: &[Expression]) -> TypedExpression {
+fn fold_do(
+    node: TypedExpression,
+    items: &[Expression],
+    vector_intrinsics: bool,
+) -> TypedExpression {
     if items.len() <= 1 {
         return node;
     }
@@ -4407,13 +4112,14 @@ fn fold_do(node: TypedExpression, items: &[Expression]) -> TypedExpression {
         effect: rebuilt_after_inline.effect,
         children: rewritten_children.clone(),
     };
-    if let Some(lowered) = lower_scalar_builder_do(&rebuilt_after_inline) {
-        return lowered;
+    if vector_intrinsics {
+        if let Some(lowered) = lower_scalar_builder_do(&rebuilt_after_inline) {
+            return lowered;
+        }
+        if let Some(lowered) = lower_scalar_fill_prefix_do(&rebuilt_after_inline) {
+            return lowered;
+        }
     }
-    if let Some(lowered) = lower_scalar_fill_prefix_do(&rebuilt_after_inline) {
-        return lowered;
-    }
-
     // Always collapse single-item do, even if no cleanup happened.
     if rewritten_items.len() == 2 {
         return rewritten_children

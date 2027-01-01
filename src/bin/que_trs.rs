@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 
 fn usage() -> String {
-    "Usage: que-trs (--ml | --js | --clj) --s <source.que> [--d <output>]\n\
+    "Usage: que-trs (--ml | --js | --clj) --s <source.que> [--opt] [--d <output>]\n\
      Transpiles a Calque program after std merge, macro expansion, tree-shaking, and desugaring.\n\
      Examples:\n\
        que-trs --ml --s ./example/main.que --d ./example/dist/main.ml\n\
@@ -22,9 +22,14 @@ fn main() -> Result<(), String> {
     let mut src: Option<String> = None;
     let mut dst: Option<String> = None;
 
+    let mut optimize = false;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
+            "--opt" => {
+                optimize = true;
+                i += 1;
+            }
             "--ml" => {
                 target = Some("ml");
                 i += 1;
@@ -64,7 +69,11 @@ fn main() -> Result<(), String> {
     let program =
         fs::read_to_string(&src).map_err(|e| format!("failed to read '{}': {}", src, e))?;
 
-    let output = que::transpilers::transpile(&program, target)?;
+    let output = if optimize {
+        que::transpilers::transpile_optimized(&program, target)?
+    } else {
+        que::transpilers::transpile(&program, target)?
+    };
 
     if let Some(path) = dst {
         if let Some(parent) = Path::new(&path).parent() {

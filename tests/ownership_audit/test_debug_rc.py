@@ -156,6 +156,33 @@ class DebugRc(unittest.TestCase):
                         for key in ("live", "allocations"):
                             self.assertLessEqual(stats[key], reference[key], (mode, fusion, key))
 
+    def test_structural_fusion_collection_owners(self):
+        programs = [
+            ("(some/i? (lambda (x i) (= x i)) (filter even? [1 3 5]))", "true"),
+            ("(sum (map length (window 2 [1 2 3 4])))", "6"),
+            ("(map (lambda (p) (+ (fst p) (snd p))) (zip {[1 2] [3 4]}))", "[4 6]"),
+            ("(unzip (filter (lambda (p) (> (fst p) 0)) [{1 2} {0 3} {4 5}]))",
+             "{ [1 4] [2 5] }"),
+            ("""(let row [1])
+                (let observe (lambda (out) (push! 2 out) (length row)))
+                (observe (flat-map (lambda (x) row) [4]))""", "2"),
+        ]
+        env = {k: v for k, v in os.environ.items() if not k.startswith("QUE_")}
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "case.que"
+            for code, expected in programs:
+                source.write_text(code)
+                for mode in ("opt", "c"):
+                    for fusion in ("off", "conservative", "aggressive"):
+                        result = execute(QUE, source, mode, dict(env, QUE_FUSION=fusion), True)
+                        self.assertEqual(result["status"], "ok", result)
+                        self.assertEqual(result["stdout"], expected, (mode, fusion, code))
+                        stats = parse_rc(result["stderr"])
+                        if fusion == "off":
+                            baseline = stats
+                        else:
+                            self.assertLessEqual(stats["live"], baseline["live"], (mode, fusion, code))
+
     def test_structural_fusion_stage_limit(self):
         code = """(let twice (lambda (xs) (map (lambda (x) (* 2 x)) xs)))
         (let total (lambda (xs) (sum xs)))

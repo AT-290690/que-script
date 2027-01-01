@@ -6164,6 +6164,33 @@ out"#,
     }
 
     #[test]
+    fn fusion_preserves_indexed_exits_source_evaluation_and_aliases() {
+        for (source, expected) in [
+            ("(some/i? (lambda (x i) (= x i)) (range 1 0))", "true"),
+            ("(some/i? (lambda (x i) (= x i)) (filter even? [1 3 5]))", "true"),
+            ("(some/i? (lambda (x i) (= x i)) [2 3])", "false"),
+            ("(reduce/until/i (lambda (a x i) (+ a x i)) (lambda (a x i) (= i 2))
+                0 (filter even? (range 1 6)))", "7"),
+            ("(&mut calls 0)
+              (let next (lambda () (&alter! calls (+ (&get calls) 1)) [1 2 3 4]))
+              {(sum (drop/first 1 (next))) (&get calls)}", "{ 9 1 }"),
+            ("(let row [1]) (let observe (lambda (out) (push! 2 out) (length row)))
+              (observe (flat [row]))", "2"),
+            ("(let row [1]) (let observe (lambda (out) (push! 2 out) (length row)))
+              (observe (flat-map (lambda (x) row) [4]))", "2"),
+            ("(let xs []) (let observe (lambda (out) (push! 2 out) (length xs)))
+              (observe (filter even? xs))", "1"),
+            ("(unzip (filter (lambda (p) (> (fst p) 0)) [{1 2} {0 3} {4 5}]))", "{ [1 4] [2 5] }"),
+            ("(sum (range 2147483647 -2147483647))", "0"),
+            ("(sum (map length (window 2 [1 2 3 4])))", "6"),
+        ] {
+            for opt in [false, true] {
+                assert_eq!(run_program_output_with_std_and_opts(source, opt), expected, "{source}");
+            }
+        }
+    }
+
+    #[test]
     fn fusion_preserves_search_and_mean_edge_cases() {
         for (source, expected) in [
             ("(let xs (filter even? [1 3 5]))
@@ -6202,6 +6229,34 @@ out"#,
     }
 
     #[test]
+    fn fusion_resolves_aliased_kernels_with_a_nonliteral_seed() {
+        // A runtime seed rules out the closed scalar pipeline shortcut.
+        let source = "(let transform (lambda (f xs)
+            (let out [])
+            (mut i 0)
+            (while (< i (length xs))
+              (do (push! (f (get i xs)) out) (alter! i (+ i 1))))
+            out))
+            (let accumulate (lambda (f seed xs)
+            (mut result seed)
+            (mut i 0)
+            (while (< i (length xs))
+              (do (alter! result (f result (get i xs))) (alter! i (+ i 1))))
+            result))
+            (let convert transform)
+            (let combine accumulate)
+            (let xs [1 2 3])
+            (combine (lambda (a x) (- a x)) (length xs)
+              (convert (lambda (x) (* 2 x)) xs))";
+        let optimized = crate::op::optimize_typed_ast(&infer_typed_built(source))
+            .expr
+            .to_lisp();
+        assert_eq!(optimized.matches("(while ").count(), 1, "{optimized}");
+        assert!(optimized.contains("(- __fuse_out"), "{optimized}");
+        assert_eq!(run_program_output(source), "-9");
+    }
+
+    #[test]
     fn fusion_recognizes_user_loops_and_preserves_the_reducer() {
         let program = "(let twice (lambda (xs)
             (let out [])
@@ -6228,7 +6283,10 @@ out"#,
             let optimized = crate::op::optimize_typed_ast(&infer_typed_built(&changed))
                 .expr
                 .to_lisp();
-            assert!(!optimized.contains("__fuse_"), "{optimized}");
+            // The reducer can still lower independently, but the producer
+            // must complete its own traversal before the reduction starts.
+            assert_eq!(optimized.matches("(while ").count(), 2, "{optimized}");
+            assert!(optimized.contains("(twice (vector 1 2 3))"), "{optimized}");
         }
     }
 
@@ -6337,7 +6395,7 @@ out"#,
     }
 
     #[test]
-    fn test_typed_optimization_select_exclude_sum_range_fuses_with_whitelist_names() {
+    fn test_typed_optimization_select_exclude_sum_range_fuses() {
         let expr = crate::parser::parse(
             "(sum (map (lambda x (+ x 1))
                   (select (lambda x (> x 2))
@@ -6670,7 +6728,7 @@ out"#,
     }
 
     #[test]
-    fn test_typed_optimization_indexed_variants_fuse_with_whitelist() {
+    fn test_typed_optimization_indexed_variants_fuse() {
         let expr = crate::parser::parse(
             "(reduce/i (lambda a x i (+ a (+ x i))) 0
                 (map/i (lambda x i (+ x i))

@@ -215,6 +215,8 @@ pub struct CompiledWatModule {
 }
 
 struct WatBuildOutput {
+    #[cfg(feature = "repo-tools")]
+    program: std::ops::Range<usize>,
     monolithic_wat: String,
     split: SplitWatModules,
     exports: Vec<ModuleExport>,
@@ -20794,9 +20796,13 @@ fn compile_program_to_wat_build_typed_with_opts(
     if debug_rc {
         monolithic_wat.push_str(&rc_stats::runtime());
     }
+    #[cfg(feature = "repo-tools")]
+    let program_start = monolithic_wat.len();
     monolithic_wat.push_str(&emitted_funcs_body);
     monolithic_wat.push_str(&main_func);
     monolithic_wat.push_str(&module_export_decls);
+    #[cfg(feature = "repo-tools")]
+    let program_end = monolithic_wat.len();
     monolithic_wat.push_str(")\n");
 
     let mut runtime_wat = String::new();
@@ -20824,6 +20830,8 @@ fn compile_program_to_wat_build_typed_with_opts(
     user_wat.push_str(")\n");
 
     Ok(WatBuildOutput {
+        #[cfg(feature = "repo-tools")]
+        program: program_start..program_end,
         monolithic_wat,
         split: SplitWatModules {
             runtime_wat,
@@ -20837,6 +20845,15 @@ fn compile_program_to_wat_build_typed_with_opts(
 pub(crate) fn compile_wasi_with_rc(typed: &TypedExpression) -> Result<String, String> {
     compile_program_to_wat_build_typed_with_opts(typed, true, &[], true)
         .map(|output| output.monolithic_wat)
+}
+
+#[cfg(feature = "repo-tools")]
+pub(crate) fn compile_wat_source(
+    typed: &TypedExpression,
+    optimize: bool,
+) -> Result<(String, std::ops::Range<usize>), String> {
+    let out = compile_program_to_wat_build_typed_with_opts(typed, optimize, &[], false)?;
+    Ok((out.monolithic_wat, out.program))
 }
 
 pub fn compile_program_to_wat_typed_with_opts(

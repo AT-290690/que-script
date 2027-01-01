@@ -2,6 +2,8 @@
 // boundary between the producer and consumer. All expressions here use the
 // optimiser's receiver-first core forms.
 use super::*;
+mod traversals;
+use traversals::Source;
 use Expression::{Apply, Int, Word};
 
 #[derive(Clone)]
@@ -14,21 +16,32 @@ enum Stage {
 
 #[derive(Clone, Copy)]
 enum Search {
-    Some,
-    Every,
+    Some { indexed: bool, empty_matches: bool },
+    Every { indexed: bool },
     Find,
 }
 
 impl Search {
+    fn arity(self) -> usize {
+        match self {
+            Self::Some { indexed: true, .. } | Self::Every { indexed: true } => 2,
+            _ => 1,
+        }
+    }
+
     fn sink(self, predicate: Expression) -> FuseSink {
         match self {
-            Self::Some => FuseSink::Some {
+            Self::Some {
+                indexed,
+                empty_matches,
+            } => FuseSink::Some {
                 predicate,
-                with_index: false,
+                with_index: indexed,
+                empty_matches,
             },
-            Self::Every => FuseSink::Every {
+            Self::Every { indexed } => FuseSink::Every {
                 predicate,
-                with_index: false,
+                with_index: indexed,
             },
             Self::Find => FuseSink::Find { predicate },
         }
@@ -38,9 +51,16 @@ impl Search {
 #[derive(Clone)]
 enum Rule {
     // Higher-order loops whose callback and seed come from the call site.
-    Map,
-    Filter,
-    Fold,
+    Map { indexed: bool },
+    Filter { indexed: bool, inverted: bool },
+    Fold { indexed: bool },
+    Until { indexed: bool },
+    Empty,
+    Count,
+    Flat,
+    FlatMap,
+    Unzip,
+    Source(Source),
     Search(Search),
     // A unary function with its callback(s) already resolved. Outer first.
     Pipeline(Vec<Stage>),
@@ -50,7 +70,6 @@ enum Rule {
 pub(super) struct Catalog {
     rules: HashMap<String, Rule>,
     callbacks: HashMap<String, Expression>,
-    pub(super) blocked: HashSet<String>,
     budget: usize,
 }
 
@@ -91,13 +110,15 @@ fn append<'a>(expr: &'a Expression, out: &str) -> Option<&'a Expression> {
 fn scalar(expr: &Expression, args: &[Expression]) -> bool {
     match expr {
         Word(w) => matches!(w.as_str(), "true" | "false") || args.iter().any(|a| is(a, w)),
-        Int(_) => true,
+        Int(_) | Expression::Dec(_) => true,
         Apply(items) => match &items[..] {
             [Word(op), x, Int(n)] if op == "%" && *n > 0 => scalar(x, args),
             [Word(op), rest @ ..]
                 if matches!(
                     op.as_str(),
-                    "+" | "-"
+                    "+" | "+."
+                        | "*."
+                        | "-"
                         | "*"
                         | "="
                         | "<"
@@ -116,7 +137,6 @@ fn scalar(expr: &Expression, args: &[Expression]) -> bool {
             }
             _ => false,
         },
-        _ => false,
     }
 }
 
@@ -181,14 +201,27 @@ fn search(params: &[Expression], body: &Expression) -> Option<Rule> {
         Some([action, end]) if is(end, "nil") => action,
         _ => step,
     };
-    let tests_item = |expr| matches!(call(expr,pred), Some([x]) if element(x,xs,i));
+    let tests_item = |expr| match call(expr, pred)? {
+        [x, rest @ ..] if element(x, xs, i) => index_arg(rest, i),
+        _ => None,
+    };
     let remaining = |expr| matches!(call(expr,">"), Some([a,b]) if is(a,len) && is(b,i));
     let kind = match extra {
         [] if increments(step, i) => {
-            if matches!(call(guard,"not"), Some([p]) if tests_item(p)) && remaining(result) {
-                Search::Some
-            } else if tests_item(guard) && matches!(call(result,"not"), Some([p]) if remaining(p)) {
-                Search::Every
+            if let Some([p]) = call(guard, "not") {
+                let empty_matches = matches!(call(result,"or"), Some([empty,rest])
+                    if matches!(call(empty,"="),Some([n,Int(0)]) if is(n,len)) && remaining(rest));
+                if !empty_matches && !remaining(result) {
+                    return None;
+                }
+                Search::Some {
+                    indexed: tests_item(p)?,
+                    empty_matches,
+                }
+            } else if matches!(call(result,"not"), Some([p]) if remaining(p)) {
+                Search::Every {
+                    indexed: tests_item(guard)?,
+                }
             } else {
                 return None;
             }
@@ -203,7 +236,7 @@ fn search(params: &[Expression], body: &Expression) -> Option<Rule> {
             if [i, len, pred, xs].contains(&pos)
                 || !is(result, pos)
                 || !matches!(call(guard,"="), Some([a,Int(-1)]) if is(a,pos))
-                || !tests_item(condition)
+                || tests_item(condition) != Some(false)
                 || !increments(no, i)
                 || !matches!(call(yes,"alter!"), Some([a,b]) if is(a,pos) && is(b,i))
             {
@@ -216,23 +249,67 @@ fn search(params: &[Expression], body: &Expression) -> Option<Rule> {
     Some(Rule::Search(kind))
 }
 
-fn binary_fold(rule: Option<&Rule>, op: &str, seed: i32) -> bool {
-    let Some(Rule::Pipeline(stages)) = rule else {
-        return false;
+fn average(body: &Expression, xs: &str, rules: &HashMap<String, Rule>) -> Option<Rule> {
+    let (numerator, divisor, op, dec) = match body {
+        Apply(items) => match items.as_slice() {
+            [Word(div), sum, len] if div == "/" => (sum, len, "+", false),
+            [Word(div), sum, cast] if div == "/." => {
+                let [len] = call(cast, "Int->Dec")? else {
+                    return None;
+                };
+                (sum, len, "+.", true)
+            }
+            _ => return None,
+        },
+        _ => return None,
     };
-    matches!(stages.as_slice(), [Stage::Fold(f, Int(n))]
-        if *n == seed && matches!(call(f, "lambda"), Some([Word(a), Word(x), body])
-            if matches!(call(body, op), Some([lhs, rhs]) if is(lhs,a) && is(rhs,x))))
+    let Apply(items) = numerator else { return None };
+    let [Word(f), input] = items.as_slice() else {
+        return None;
+    };
+    let Rule::Pipeline(stages) = rules.get(f)? else {
+        return None;
+    };
+    let [Stage::Fold(reducer, seed)] = stages.as_slice() else {
+        return None;
+    };
+    let [Word(a), Word(x), update] = call(reducer, "lambda")? else {
+        return None;
+    };
+    let zero = if dec {
+        matches!(seed, Expression::Dec(n) if n.is_zero())
+    } else {
+        matches!(seed, Int(0))
+    };
+    if zero
+        && is(input, xs)
+        && length(divisor, xs)
+        && matches!(call(update,op), Some([lhs,rhs]) if is(lhs,a) && is(rhs,x))
+    {
+        Some(Rule::Pipeline(vec![Stage::Terminal(FuseSink::Average {
+            dec,
+        })]))
+    } else {
+        None
+    }
 }
 
-fn kernel(params: &[Expression], body: &Expression, empty_is_length: bool) -> Option<Rule> {
+fn index_arg(rest: &[Expression], i: &str) -> Option<bool> {
+    match rest {
+        [] => Some(false),
+        [idx] if is(idx, i) => Some(true),
+        _ => None,
+    }
+}
+
+fn kernel(params: &[Expression], body: &Expression, catalog: &Catalog) -> Option<Rule> {
     let Word(xs) = params.last()? else {
         return None;
     };
     let mut empty = None;
     let mut body = body;
     if let Some([test, yes, no]) = call(body, "if") {
-        if !empty_is_length || !matches!(call(test,"empty?"),Some([v]) if is(v,xs)) {
+        if !catalog.empty_test(test, xs) {
             return None;
         }
         empty = Some(yes);
@@ -316,14 +393,17 @@ fn kernel(params: &[Expression], body: &Expression, empty_is_length: bool) -> Op
         }
         let value = replace_element(update, xs, i, alias);
         if let [Word(f), seed, _] = params {
-            if matches!(initial, Word(w) if is(seed,w))
-                && matches!(call(&value,f),Some([a,x]) if is(a,out) && is(x,ITEM))
-            {
-                return Some(Rule::Fold);
+            let [a, x, rest @ ..] = call(&value, f)? else {
+                return None;
+            };
+            if matches!(initial, Word(w) if is(seed,w)) && is(a, out) && is(x, ITEM) {
+                return Some(Rule::Fold {
+                    indexed: index_arg(rest, i)?,
+                });
             }
         }
         if params.len() != 1
-            || !matches!(initial, Int(_))
+            || !matches!(initial, Int(_) | Expression::Dec(_))
             || !scalar(&value, &[Word(out.clone()), item.clone()])
         {
             return None;
@@ -350,8 +430,19 @@ fn kernel(params: &[Expression], body: &Expression, empty_is_length: bool) -> Op
     }
     let value = replace_element(value, xs, i, alias);
     if let [Word(f), _] = params {
-        if matches!(call(&value,f),Some([x]) if is(x,ITEM)) {
-            return Some(if filter { Rule::Filter } else { Rule::Map });
+        let [x, rest @ ..] = call(&value, f)? else {
+            return None;
+        };
+        if is(x, ITEM) {
+            let indexed = index_arg(rest, i)?;
+            return Some(if filter {
+                Rule::Filter {
+                    indexed,
+                    inverted: false,
+                }
+            } else {
+                Rule::Map { indexed }
+            });
         }
     }
     if params.len() != 1 || !scalar(&value, std::slice::from_ref(&item)) {
@@ -400,42 +491,31 @@ impl Catalog {
         let mut repeated = HashSet::new();
         let mut seen = HashSet::new();
         bindings(root, &mut seen, &mut repeated);
-        let mut empty_is_length = false;
         for (name, rhs) in forms.iter().filter_map(top_level_let_def) {
             if repeated.contains(name) {
+                continue;
+            }
+            if let Word(target) = rhs {
+                if let Some(rule) = catalog.rules.get(target).cloned() {
+                    catalog.rules.insert(name.clone(), rule);
+                }
                 continue;
             }
             let Some([params @ .., body]) = call(rhs, "lambda") else {
                 continue;
             };
-            if name == "empty?" && params.len() == 1 {
-                empty_is_length = matches!(call(body,"="),Some([len,Int(0)]) if matches!(&params[0],Word(xs) if length(len,xs)));
-            }
             if matches!(params.len(), 1 | 2) && closed_callback(rhs, params.len()) {
                 catalog.callbacks.insert(name.clone(), rhs.clone());
             }
-            if let Some(rule) =
-                search(params, body).or_else(|| kernel(params, body, empty_is_length))
+            if let Some(rule) = search(params, body)
+                .or_else(|| kernel(params, body, &catalog))
+                .or_else(|| catalog.traversal(params, body))
             {
                 catalog.rules.insert(name.clone(), rule);
             } else if let [Word(xs)] = params {
-                // Mean is a finalisation of an additive fold on the same
-                // input. A nonzero seed or a different denominator is observable.
-                if let Some([Apply(numerator), divisor]) = call(body, "/") {
-                    if let [Word(f), input] = numerator.as_slice() {
-                        if is(input, xs)
-                            && length(divisor, xs)
-                            && binary_fold(catalog.rules.get(f), "+", 0)
-                        {
-                            catalog.rules.insert(
-                                name.clone(),
-                                Rule::Pipeline(vec![Stage::Terminal(FuseSink::Average {
-                                    dec: false,
-                                })]),
-                            );
-                            continue;
-                        }
-                    }
+                if let Some(rule) = average(body, xs, &catalog.rules) {
+                    catalog.rules.insert(name.clone(), rule);
+                    continue;
                 }
                 if let Some((stages, base, _)) = catalog.chain(body, None) {
                     if is(base, xs) && !word_used_as_call_head(body, xs) {
@@ -444,28 +524,86 @@ impl Catalog {
                 }
             }
         }
-        // The older specialised lowering must also respect shadowing.
-        for name in ["map", "filter", "reduce", "sum", "product"] {
-            let compatible = match (name, catalog.rules.get(name)) {
-                ("map", Some(Rule::Map))
-                | ("filter", Some(Rule::Filter))
-                | ("reduce", Some(Rule::Fold)) => true,
-                ("sum", rule) => binary_fold(rule, "+", 0),
-                ("product", rule) => binary_fold(rule, "*", 1),
-                _ => false,
-            };
-            if seen.contains(name) && !compatible {
-                catalog.blocked.insert(name.to_string());
-            }
-        }
-        // For these terminals the typed path requires a verified definition
-        // and a closed predicate. Never retry by spelling after a failed check.
-        for name in ["mean", "find", "some?", "every?"] {
-            if seen.contains(name) {
-                catalog.blocked.insert(name.into());
-            }
-        }
         catalog
+    }
+
+    // Mixed pipelines and managed reductions use the general loop builders.
+    // Resolve the kernel structurally but keep its actual callback and seed
+    // so partial applications and managed values retain their original types.
+    pub(super) fn terminal(&self, expr: &Expression) -> Option<(FuseSink, Expression)> {
+        let Apply(items) = expr else { return None };
+        let [Word(name), args @ .., input] = items.as_slice() else {
+            return None;
+        };
+        let sink = match (self.rules.get(name)?, args) {
+            (Rule::Fold { indexed }, [f, seed]) => FuseSink::Reduce {
+                reduce_fn: f.clone(),
+                init_expr: seed.clone(),
+                with_index: *indexed,
+            },
+            (Rule::Until { indexed }, [f, stop, seed]) => FuseSink::ReduceUntil {
+                reduce_fn: f.clone(),
+                stop_fn: stop.clone(),
+                init_expr: seed.clone(),
+                with_index: *indexed,
+            },
+            (Rule::Count, [f]) => FuseSink::Count {
+                predicate: f.clone(),
+            },
+            (Rule::Unzip, []) => FuseSink::Unzip,
+            (Rule::Pipeline(stages), []) => match stages.as_slice() {
+                [Stage::Fold(f, seed)] => FuseSink::Reduce {
+                    reduce_fn: f.clone(),
+                    init_expr: seed.clone(),
+                    with_index: false,
+                },
+                [Stage::Terminal(sink)] => sink.clone(),
+                _ => return None,
+            },
+            (Rule::Search(kind), [f]) => kind.sink(self.callback(f, kind.arity())?),
+            _ => return None,
+        };
+        Some((sink, input.clone()))
+    }
+
+    pub(super) fn operation(&self, expr: &Expression) -> Option<(MapFilterOp, Expression)> {
+        let Apply(items) = expr else { return None };
+        let [Word(name), args @ .., input] = items.as_slice() else {
+            return None;
+        };
+        let op = match (self.rules.get(name)?, args) {
+            (Rule::Map { indexed }, [f]) => MapFilterOp::Map {
+                func: f.clone(),
+                scalar_temp: None,
+                with_index: *indexed,
+            },
+            (Rule::Filter { indexed, inverted }, [f]) => MapFilterOp::Filter {
+                predicate: f.clone(),
+                keep_when_true: !*inverted,
+                with_index: *indexed,
+            },
+            (Rule::Flat, []) => MapFilterOp::Flat,
+            (Rule::FlatMap, [f]) => MapFilterOp::FlatMap { func: f.clone() },
+            _ => return None,
+        };
+        Some((op, input.clone()))
+    }
+
+    // A short-circuit consumer may skip the tail of each preceding
+    // traversal. Require the same closed callbacks as the scalar path.
+    pub(super) fn can_skip(&self, op: &MapFilterOp) -> bool {
+        match op {
+            MapFilterOp::Map {
+                func, with_index, ..
+            }
+            | MapFilterOp::Filter {
+                predicate: func,
+                with_index,
+                ..
+            } => self.callback(func, 1 + usize::from(*with_index)).is_some(),
+            MapFilterOp::Flat => true,
+            MapFilterOp::FlatMap { .. } => false,
+        }
     }
 
     fn callback(&self, arg: &Expression, arity: usize) -> Option<Expression> {
@@ -494,13 +632,21 @@ impl Catalog {
                 break;
             };
             match (self.rules.get(name), args) {
-                (Some(Rule::Map), [f]) => stages.push(Stage::Map(self.callback(f, 1)?)),
-                (Some(Rule::Filter), [f]) => stages.push(Stage::Filter(self.callback(f, 1)?)),
-                (Some(Rule::Fold), [f, init @ Int(_)]) if stages.is_empty() => {
+                (Some(Rule::Map { indexed: false }), [f]) => {
+                    stages.push(Stage::Map(self.callback(f, 1)?))
+                }
+                (
+                    Some(Rule::Filter {
+                        indexed: false,
+                        inverted: false,
+                    }),
+                    [f],
+                ) => stages.push(Stage::Filter(self.callback(f, 1)?)),
+                (Some(Rule::Fold { indexed: false }), [f, init @ Int(_)]) if stages.is_empty() => {
                     stages.push(Stage::Fold(self.callback(f, 2)?, init.clone()))
                 }
                 (Some(Rule::Search(kind)), [f]) if stages.is_empty() => {
-                    stages.push(Stage::Terminal(kind.sink(self.callback(f, 1)?)));
+                    stages.push(Stage::Terminal(kind.sink(self.callback(f, kind.arity())?)));
                 }
                 (Some(Rule::Pipeline(p)), []) => {
                     if !stages.is_empty()
@@ -575,7 +721,7 @@ pub(super) fn fuse(
     // An opaque call ends this segment. Optimise its independent input
     // before embedding it, without revisiting the generated loop.
     let base = fuse_map_filter_reduce_chains_expr(base, Some(input), names);
-    let source = parse_fuse_source(base);
+    let source = names.catalog.source(base);
     if matches!(
         source,
         FuseSource::Zip { .. } | FuseSource::Slice { .. } | FuseSource::Window { .. }
@@ -583,4 +729,37 @@ pub(super) fn fuse(
         return None;
     }
     build_direct_fused_loop(source, &ops, sink, node.typ.as_ref(), names)
+}
+
+// Collecting always creates a new vector. Filtering an empty input can
+// return that input, and flattening a singleton can return the row itself.
+// Stop at the first stage that proves the returned storage is private.
+pub(super) fn fresh_collection(source: &FuseSource, ops: &[MapFilterOp]) -> bool {
+    fn fresh_row(f: &Expression) -> bool {
+        matches!(call(f,"lambda"),Some([..,body]) if call(body,"vector").is_some())
+    }
+    for (idx, op) in ops.iter().enumerate() {
+        match op {
+            MapFilterOp::Filter { .. } => continue,
+            MapFilterOp::Map { .. } => return true,
+            MapFilterOp::FlatMap { func } if fresh_row(func) => return true,
+            MapFilterOp::Flat | MapFilterOp::FlatMap { .. } => {
+                let inner = &ops[idx + 1..];
+                if matches!(op, MapFilterOp::Flat)
+                    && matches!(inner.first(),Some(MapFilterOp::Map{func,..}) if fresh_row(func))
+                {
+                    return true;
+                }
+                return inner
+                    .iter()
+                    .all(|stage| matches!(stage, MapFilterOp::Map { .. }))
+                    && matches!(source,FuseSource::Vector(v) if call(v,"vector").is_some_and(|xs|xs.len()!=1));
+            }
+        }
+    }
+    match source {
+        FuseSource::Vector(v) => call(v, "vector").is_some(),
+        FuseSource::Slice { .. } => false,
+        _ => true,
+    }
 }

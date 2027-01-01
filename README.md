@@ -422,10 +422,19 @@ the following pipeline returns `12` without building the doubled vector.
 The compiler recognises top-level functions that walk a scalar vector from
 index zero in steps of one, appending values, filtering them or updating a
 local accumulator. It also follows simple wrappers around those functions.
-It recognises an integer mean when a zero-based sum is divided by the length
-of the same input. It can also fuse searches that stop at the first match
-or failure, like `find`, `some?` and `every?`. After a filter, `find` returns
-the index in the filtered sequence, or `-1` if there is no match.
+The compiler identifies `map`, `filter`, `reduce`, `sum` and `product` by their
+definitions, so aliases and equivalent user functions can use the same loops.
+It recognises integer and decimal means when a sum starting at zero is
+divided by the length of the same input. It can also fuse searches that stop
+at the first match or failure, like `find`, `some?` and `every?`. After a filter,
+`find` returns the index in the filtered sequence, or `-1` if there is no match.
+
+Indexed stages count elements at their position in the pipeline. For example,
+`(map/i (lambda (x i) i) (filter even? [1 2 3 4]))` returns `[0 1]`.
+The optimiser also recognises early exits, counting, flattening, ranges,
+slices and windows. It can combine `zip` with a map that only reads the
+pair's fields, or `unzip` with a filter over existing pairs. It keeps
+intermediate collections when their identity matters to later mutations.
 
 The pass looks for pipelines in function bodies and the program's final
 expression. It skips unfamiliar callbacks, additional writes and changes to

@@ -708,7 +708,7 @@ pub fn compile_program_to_js(top: &Expression) -> String {
                         }
                         stmts
                     } else {
-                        panic!("Unreachable!")
+                        vec![format!("return {};", compile_expr_to_js(expr))]
                     }
                 } else {
                     // not a do block: compile as single return expr;
